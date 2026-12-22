@@ -80,6 +80,7 @@ class GeometryRequirements:
     needs_spatial_coord: bool
     is_affine: bool
     can_precompute_qdata: bool
+    needs_cell_vertices: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +272,7 @@ def lower_integral_to_ir(
     needs_jinv = False
     needs_jdet = False
     needs_x = False
+    needs_verts = False
     has_qdata_invariant = False
 
     for node in qpoint_graph.nodes:
@@ -286,6 +288,8 @@ def lower_integral_to_ir(
             needs_jdet = True
         elif node.op == OpKind.SPATIAL_COORD:
             needs_x = True
+        elif node.op == OpKind.CELL_VERTEX:
+            needs_verts = True
 
         if (
             node.dep == DependencyKind.QDATA_INVARIANT
@@ -320,6 +324,7 @@ def lower_integral_to_ir(
         needs_jacobian_inv=needs_jinv,
         needs_jacobian_det=needs_jdet,
         needs_spatial_coord=needs_x,
+        needs_cell_vertices=needs_verts,
         is_affine=form_spec.is_affine,
         can_precompute_qdata=(has_qdata_invariant or not form_spec.is_affine),
     )

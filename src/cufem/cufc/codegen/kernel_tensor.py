@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import numpy.typing as npt
 
@@ -66,7 +68,17 @@ def _needs_geometry(ir: KernelIR) -> bool:
         or g.needs_jacobian_inv
         or g.needs_jacobian_det
         or g.needs_spatial_coord
+        or g.needs_cell_vertices
     )
+
+
+def _build_vertex_expr_fn(sf: SumFactPlan, gdim: int) -> Callable[[int, int, int], str]:
+    """Map Basix vertex index ``(v, comp, side)`` to tensor-product ``s_coords`` slot."""
+    perm = sf.coord_tp.dof_permutation
+    if perm is not None:
+        inv_perm = {int(basix_i): int(tp_i) for tp_i, basix_i in enumerate(perm)}
+        return lambda v, r, _side: f"s_coords[{inv_perm[v]} * {gdim} + {r}]"
+    return lambda v, r, _side: f"s_coords[{v} * {gdim} + {r}]"
 
 
 def _emit_1d_tables(
@@ -159,7 +171,9 @@ def _emit_tp_geometry_at_qpoint(
     indent: str,
 ) -> list[str]:
     """Emit 1D-factorized Jacobian, inverse, detJ, and spatial coords at ``(qx, qy[, qz])``."""
-    if not _needs_geometry(ir):
+    geom = ir.geometry
+    needs_jac = geom.needs_jacobian or geom.needs_jacobian_inv or geom.needs_jacobian_det
+    if not (needs_jac or geom.needs_spatial_coord):
         return []
     ctype = cpp_scalar_type(scalar_type)
     zero = format_literal(0.0, scalar_type)
@@ -167,7 +181,6 @@ def _emit_tp_geometry_at_qpoint(
     pc = sf.coord_tp.num_dofs_1d[0]
     dim = sf.dim
     gdim = ir.gdim
-    geom = ir.geometry
     lines: list[str] = []
 
     if dim == 2:
@@ -530,6 +543,7 @@ def _emit_2d_quad_kernel(
         scalar_type,
         q_expr=f"(qx * {Q} + qy)",
         quad_weight_expr="q_weight",
+        vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
         indent="        ",
     )
     lines.extend(dag_lines)
@@ -1095,6 +1109,7 @@ def _emit_3d_hex_kernel(
         scalar_type,
         q_expr=f"((qx * {Q} + qy) * {Q} + qz)",
         quad_weight_expr="q_weight",
+        vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
         indent="            ",
     )
     lines.extend(dag_lines)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
+import basix
 import ufl
 from ufl.algebra import Abs, Division, Power, Product, Sum
 from ufl.classes import (
@@ -17,11 +18,15 @@ from ufl.classes import (
     LT,
     NE,
     Argument,
+    CellEdgeVectors,
     CellFacetJacobian,
+    CellVertices,
+    CellVolume,
     Coefficient,
     ComponentTensor,
     Conditional,
     Constant,
+    FacetArea,
     Identity,
     Indexed,
     IndexSum,
@@ -35,6 +40,8 @@ from ufl.classes import (
     PermutationSymbol,
     PositiveRestricted,
     QuadratureWeight,
+    ReferenceCellVolume,
+    ReferenceFacetVolume,
     ReferenceGrad,
     ReferenceNormal,
     ReferenceValue,
@@ -73,6 +80,7 @@ class OpKind(IntEnum):
     ARG_GRAD = 10
     REF_NORMAL = 11
     CELL_FACET_JAC = 12
+    CELL_VERTEX = 13
 
     # Arithmetic
     ADD = 20
@@ -137,6 +145,7 @@ _TERMINAL_OPS: frozenset[OpKind] = frozenset(
         OpKind.ARG_GRAD,
         OpKind.REF_NORMAL,
         OpKind.CELL_FACET_JAC,
+        OpKind.CELL_VERTEX,
     }
 )
 
@@ -349,6 +358,16 @@ class _UFLScalarLowerer:
         for c in form_spec.constants:
             self._const_map[c] = const_offset
             const_offset += math.prod(int(s) for s in c.ufl_shape)
+        self._cell_edges: list[list[int]] = [
+            list(e) for e in basix.topology(form_spec.cell_type)[1]
+        ]
+        self._ref_cell_vol: float = float(basix.cell.volume(form_spec.cell_type))
+        ft = basix.cell.sub_entity_type(
+            form_spec.cell_type, form_spec.topological_dimension - 1, 0
+        )
+        self._ref_facet_vol: float = (
+            1.0 if ft == basix.CellType.point else float(basix.cell.volume(ft))
+        )
 
     def lower(self, expr: Any, index_env: dict[Any, int] | None = None) -> int:
         env = index_env if index_env is not None else {}
@@ -431,6 +450,23 @@ class _UFLScalarLowerer:
             return self.graph.terminal(
                 OpKind.CELL_FACET_JAC, (row, col), DependencyKind.PIECEWISE, side=side
             )
+
+        if isinstance(expr, CellVertices):
+            v_idx, comp = indices
+            return self.graph.terminal(
+                OpKind.CELL_VERTEX, (int(v_idx), int(comp)), DependencyKind.PIECEWISE, side=side
+            )
+
+        if isinstance(expr, CellEdgeVectors):
+            e_idx, comp = indices
+            v0, v1 = self._cell_edges[int(e_idx)]
+            v_end = self.graph.terminal(
+                OpKind.CELL_VERTEX, (int(v1), int(comp)), DependencyKind.PIECEWISE, side=side
+            )
+            v_start = self.graph.terminal(
+                OpKind.CELL_VERTEX, (int(v0), int(comp)), DependencyKind.PIECEWISE, side=side
+            )
+            return self.graph.op(OpKind.SUB, v_end, v_start)
 
         if isinstance(expr, SpatialCoordinate):
             (comp,) = indices
@@ -565,6 +601,148 @@ class _UFLScalarLowerer:
                 DependencyKind.PIECEWISE if self.spec.is_affine else DependencyKind.QDATA_INVARIANT
             )
             return self.graph.terminal(OpKind.JACOBIAN_DET, (), dep, side=side)
+
+        if isinstance(expr, ReferenceCellVolume):
+            return self.graph.literal(self._ref_cell_vol)
+
+        if isinstance(expr, ReferenceFacetVolume):
+            return self.graph.literal(self._ref_facet_vol)
+
+        if isinstance(expr, CellVolume):
+            if self.spec.cell_type == basix.CellType.quadrilateral:
+                gdim = self.spec.geometric_dimension
+                d1 = [
+                    self.graph.op(
+                        OpKind.SUB,
+                        self.graph.terminal(
+                            OpKind.CELL_VERTEX, (3, r), DependencyKind.PIECEWISE, side=side
+                        ),
+                        self.graph.terminal(
+                            OpKind.CELL_VERTEX, (0, r), DependencyKind.PIECEWISE, side=side
+                        ),
+                    )
+                    for r in range(gdim)
+                ]
+                d2 = [
+                    self.graph.op(
+                        OpKind.SUB,
+                        self.graph.terminal(
+                            OpKind.CELL_VERTEX, (2, r), DependencyKind.PIECEWISE, side=side
+                        ),
+                        self.graph.terminal(
+                            OpKind.CELL_VERTEX, (1, r), DependencyKind.PIECEWISE, side=side
+                        ),
+                    )
+                    for r in range(gdim)
+                ]
+                half = self.graph.literal(0.5)
+                if gdim == 2:
+                    cross = self.graph.op(
+                        OpKind.SUB,
+                        self.graph.op(OpKind.MUL, d1[0], d2[1]),
+                        self.graph.op(OpKind.MUL, d1[1], d2[0]),
+                    )
+                    return self.graph.op(OpKind.MUL, half, self.graph.op(OpKind.ABS, cross))
+                cx = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, d1[1], d2[2]),
+                    self.graph.op(OpKind.MUL, d1[2], d2[1]),
+                )
+                cy = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, d1[2], d2[0]),
+                    self.graph.op(OpKind.MUL, d1[0], d2[2]),
+                )
+                cz = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, d1[0], d2[1]),
+                    self.graph.op(OpKind.MUL, d1[1], d2[0]),
+                )
+                n2 = self.graph.op(
+                    OpKind.ADD,
+                    self.graph.op(
+                        OpKind.ADD,
+                        self.graph.op(OpKind.MUL, cx, cx),
+                        self.graph.op(OpKind.MUL, cy, cy),
+                    ),
+                    self.graph.op(OpKind.MUL, cz, cz),
+                )
+                return self.graph.op(OpKind.MUL, half, self.graph.op(OpKind.SQRT, n2))
+            j_dep = (
+                DependencyKind.PIECEWISE if self.spec.is_affine else DependencyKind.QDATA_INVARIANT
+            )
+            jdet = self.graph.terminal(OpKind.JACOBIAN_DET, (), j_dep, side=side)
+            if self.spec.cell_type == basix.CellType.hexahedron:
+                return self.graph.op(OpKind.ABS, jdet)
+            return self.graph.op(
+                OpKind.ABS,
+                self.graph.op(OpKind.MUL, self.graph.literal(self._ref_cell_vol), jdet),
+            )
+
+        if isinstance(expr, FacetArea):
+            j_dep = (
+                DependencyKind.PIECEWISE if self.spec.is_affine else DependencyKind.QDATA_INVARIANT
+            )
+            if self.spec.cell_type == basix.CellType.quadrilateral:
+                norm_sq = self.graph.literal(0.0)
+                for r in range(self.spec.geometric_dimension):
+                    tr = self.graph.literal(0.0)
+                    for c in range(2):
+                        j_rc = self.graph.terminal(OpKind.JACOBIAN, (r, c), j_dep, side=side)
+                        cfj_c0 = self.graph.terminal(
+                            OpKind.CELL_FACET_JAC, (c, 0), DependencyKind.PIECEWISE, side=side
+                        )
+                        tr = self.graph.op(OpKind.ADD, tr, self.graph.op(OpKind.MUL, j_rc, cfj_c0))
+                    norm_sq = self.graph.op(
+                        OpKind.ADD, norm_sq, self.graph.op(OpKind.MUL, tr, tr)
+                    )
+                return self.graph.op(OpKind.SQRT, norm_sq)
+            if self.spec.cell_type == basix.CellType.hexahedron:
+                t0: list[int] = []
+                t1: list[int] = []
+                for r in range(3):
+                    s0 = self.graph.literal(0.0)
+                    s1 = self.graph.literal(0.0)
+                    for c in range(3):
+                        j_rc = self.graph.terminal(OpKind.JACOBIAN, (r, c), j_dep, side=side)
+                        cfj_c0 = self.graph.terminal(
+                            OpKind.CELL_FACET_JAC, (c, 0), DependencyKind.PIECEWISE, side=side
+                        )
+                        cfj_c1 = self.graph.terminal(
+                            OpKind.CELL_FACET_JAC, (c, 1), DependencyKind.PIECEWISE, side=side
+                        )
+                        s0 = self.graph.op(OpKind.ADD, s0, self.graph.op(OpKind.MUL, j_rc, cfj_c0))
+                        s1 = self.graph.op(OpKind.ADD, s1, self.graph.op(OpKind.MUL, j_rc, cfj_c1))
+                    t0.append(s0)
+                    t1.append(s1)
+                cx = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, t0[1], t1[2]),
+                    self.graph.op(OpKind.MUL, t0[2], t1[1]),
+                )
+                cy = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, t0[2], t1[0]),
+                    self.graph.op(OpKind.MUL, t0[0], t1[2]),
+                )
+                cz = self.graph.op(
+                    OpKind.SUB,
+                    self.graph.op(OpKind.MUL, t0[0], t1[1]),
+                    self.graph.op(OpKind.MUL, t0[1], t1[0]),
+                )
+                norm_sq = self.graph.op(
+                    OpKind.ADD,
+                    self.graph.op(
+                        OpKind.ADD,
+                        self.graph.op(OpKind.MUL, cx, cx),
+                        self.graph.op(OpKind.MUL, cy, cy),
+                    ),
+                    self.graph.op(OpKind.MUL, cz, cz),
+                )
+                return self.graph.op(OpKind.SQRT, norm_sq)
+            raise NotImplementedError(
+                f"FacetArea lowering not supported for cell type {self.spec.cell_type}."
+            )
 
         if isinstance(expr, Constant):
             c_idx = self._const_map[expr]

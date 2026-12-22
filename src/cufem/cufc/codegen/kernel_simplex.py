@@ -212,6 +212,7 @@ def _emit_one_thread_per_cell(
         or ir.geometry.needs_jacobian_inv
         or ir.geometry.needs_jacobian_det
         or ir.geometry.needs_spatial_coord
+        or ir.geometry.needs_cell_vertices
     ):
         for a in range(n_coord):
             lines.append(f"{b}const int cv_{a} = coord_dofmap[{a} * num_cells + cell];")
@@ -311,6 +312,7 @@ def _emit_one_thread_per_cell(
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
+        vertex_expr_fn=lambda v, r, _side: f"X_{v}_{r}",
         indent=f"{b}    ",
     )
     lines.extend(dag_lines)
@@ -436,6 +438,7 @@ def _emit_cooperative_cell_kernel(
         or ir.geometry.needs_jacobian_inv
         or ir.geometry.needs_jacobian_det
         or ir.geometry.needs_spatial_coord
+        or ir.geometry.needs_cell_vertices
     )
     n_outputs = (
         0
@@ -635,6 +638,7 @@ def _emit_cooperative_cell_kernel(
             plan.scheduled_graph,
             scalar_type,
             q_expr="q",
+            vertex_expr_fn=lambda v, r, _side: f"s_coords[{v} * {gdim} + {r}]",
             indent="            ",
         )
         lines.extend(dag_lines)
@@ -662,6 +666,7 @@ def _emit_cooperative_cell_kernel(
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
+        vertex_expr_fn=lambda v, r, _side: f"s_coords[{v} * {gdim} + {r}]",
         indent="            ",
         root_sinks=root_sinks,
     )

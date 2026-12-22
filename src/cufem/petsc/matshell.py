@@ -9,6 +9,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
+from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc.block_jacobi import BlockJacobiPC
@@ -157,6 +158,7 @@ class MatShell:
         # Auxiliary coefficient, dofmap, and constant buffers resident on GPU
         self._owned_buffers: list[Any] = []
         self._coeff_dms_by_obj: dict[ufl.Coefficient, dict[DofmapLayout, Any]] = {}
+        self._coeff_bufs_by_obj: dict[ufl.Coefficient, Any] = {}
         self._action_coeff_buffers: dict[int, Any] = {}
         self._diag_coeff_buffers: dict[int, Any] = {}
         self._action_coeff_dms: dict[int, Any] = {}
@@ -290,6 +292,7 @@ class MatShell:
                 stream=self._stream,
             )
             self._owned_buffers.append(buf)
+            self._coeff_bufs_by_obj[c_obj] = buf
             uploaded[c_obj] = buf
 
         # Bind buffers to reduced coefficient indices in action_op and diagonal_op
@@ -310,6 +313,59 @@ class MatShell:
         self._owned_buffers.append(buf)
         self._constants_buffer = buf
         self._invalidate_bindings()
+
+    def update_coefficient(
+        self,
+        key: int | ufl.Coefficient,
+        arr: npt.NDArray[Any],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update an already-registered coefficient buffer in-place (zero reallocation)."""
+        c_obj = self._resolve_coeff_key(key)
+        buf = self._coeff_bufs_by_obj.get(c_obj)
+        if buf is None:
+            raise KeyError(
+                f"Coefficient {key!r} was not registered via `coeff_arrays`/`set_coefficients`."
+            )
+        host = np.ascontiguousarray(arr, dtype=self.mesh.dtype)
+        if host.nbytes != buf.size:
+            raise ValueError(
+                f"Coefficient array size ({host.nbytes} bytes) does not match "
+                f"GPU buffer ({buf.size} bytes)."
+            )
+        cc = _import_cuda_core()
+        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+        buf.copy_from(hbuf, stream=self._stream)
+        if sync:
+            self._stream.sync()
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
+        self._mat.stateIncrease()
+
+    def update_constants(
+        self,
+        constants: npt.NDArray[Any] | list[float],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update the UFL constants buffer in-place on GPU (zero reallocation)."""
+        if self._constants_buffer is None:
+            raise RuntimeError("No `constants` buffer was allocated at init.")
+        host = np.ascontiguousarray(constants, dtype=self.mesh.dtype)
+        if host.nbytes != self._constants_buffer.size:
+            raise ValueError(
+                f"Constants array size ({host.nbytes} bytes) does not match "
+                f"GPU buffer ({self._constants_buffer.size} bytes)."
+            )
+        cc = _import_cuda_core()
+        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+        self._constants_buffer.copy_from(hbuf, stream=self._stream)
+        if sync:
+            self._stream.sync()
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
+        self._mat.stateIncrease()
 
     def create_vecs(self) -> tuple[Any, Any]:
         """Return a pair ``(x, y)`` of GPU-resident ``VECCUDA`` vectors compatible with this Mat."""

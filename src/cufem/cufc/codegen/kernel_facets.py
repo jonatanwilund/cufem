@@ -76,7 +76,11 @@ def _emit_side_geometry(
     if not (geom.needs_jacobian_inv or geom.needs_jacobian_det):
         return lines
 
-    if tdim == 2:
+    if tdim == 1:
+        lines.append(f"{indent}const {ctype} detJ{sfx} = J{sfx}_0_0;")
+        if geom.needs_jacobian_inv:
+            lines.append(f"{indent}const {ctype} K{sfx}_0_0 = {one} / detJ{sfx};")
+    elif tdim == 2:
         lines.append(
             f"{indent}const {ctype} detJ{sfx} = "
             f"J{sfx}_0_0 * J{sfx}_1_1 - J{sfx}_0_1 * J{sfx}_1_0;"
@@ -383,6 +387,26 @@ def generate_facet_cuda_source(
                     f"c_cfj[({lf_v} * {tdim} + {r}) * {fdim} + {c}];"
                 )
 
+    # Preload referenced cell vertex coordinates once per facet
+    used_verts_by_side: dict[int, set[int]] = {}
+    for node in ir.qpoint_graph.nodes:
+        if node.op == OpKind.CELL_VERTEX:
+            used_verts_by_side.setdefault(node.side, set()).add(int(node.meta[0]))
+    if used_verts_by_side:
+        n_coord = ir.facet_coord_table.scalar_num_dofs
+        gdim = ir.gdim
+        for side in sorted(used_verts_by_side):
+            sfx = "_m" if side == 1 else ""
+            cell_v = "cell_m" if side == 1 else "cell_p"
+            for v in sorted(used_verts_by_side[side]):
+                lines.append(
+                    f"{b}const int cv{sfx}_{v} = coord_dofmap[{cell_v} * {n_coord} + {v}];"
+                )
+                for r in range(gdim):
+                    lines.append(
+                        f"{b}const {ctype} Xv{sfx}_{v}_{r} = coords[cv{sfx}_{v} * {gdim} + {r}];"
+                    )
+
     # Quadrature loop over facet quadrature points
     lines.append(f"{b}for (int q = 0; q < {n_qf}; ++q) {{")
     if is_interior:
@@ -443,6 +467,7 @@ def generate_facet_cuda_source(
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
+        vertex_expr_fn=lambda v, r, side: f"Xv{'_m' if side == 1 else ''}_{v}_{r}",
         indent=f"{b}    ",
     )
     lines.extend(dag_lines)

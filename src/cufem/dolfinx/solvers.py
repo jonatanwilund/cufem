@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
+from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.dolfinx.forms import (
@@ -22,7 +23,9 @@ from cufem.dolfinx.mesh import extract_bcs, mesh_from_dolfinx
 from cufem.dolfinx.vectors import (
     _comm_size,
     cuda_vec_to_function,
+    function_to_cuda_vec,
 )
+from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
 from cufem.petsc.ghost_scatter import DistributedMatShell
 from cufem.petsc.matshell import MatShell
@@ -41,6 +44,7 @@ from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import MatrixFreeOperator, compile_form
 
 _LP_PREFIX_COUNTER = itertools.count(1)
+_NLP_PREFIX_COUNTER = itertools.count(1)
 
 
 def _require_serial(comm: Any, caller: str) -> None:
@@ -401,6 +405,11 @@ class LinearProblem:
             self.mesh_gpu = mesh_gpu
 
         self._owned_rhs_bufs: list[Any] = []
+        self._bc_dofs = extract_bcs(self.V, self.bcs, dtype=np_dtype).local_dofs
+        self._all_coeff_objs: tuple[Any, ...] = tuple(
+            dict.fromkeys((*self._info_a.coeff_arrays.keys(), *self._info_L.coeff_arrays.keys()))
+        )
+        self._rhs_coeff_bufs_by_obj: dict[ufl.Coefficient, Any] = {}
         self._destroyed = False
         self._prefix = (
             petsc_options_prefix
@@ -438,6 +447,10 @@ class LinearProblem:
                 self._rhs_const_buf,
                 self._owned_rhs_bufs,
             ) = _upload_op_bindings(self.rhs_op, self.mesh_gpu, self._info_L, self._stream)
+            self._rhs_coeff_bufs_by_obj = {
+                self.rhs_op.form_spec.coefficients[idx]: buf
+                for idx, buf in self._rhs_cbufs.items()
+            }
 
             self.x_vec, self.b_vec = self.shell.create_vecs()
 
@@ -461,7 +474,60 @@ class LinearProblem:
             self.destroy()
             raise
 
-    def solve(self) -> Any:
+    def update_coefficients(self, coeffs: Sequence[Any] | None = None) -> None:
+        """Re-upload DOLFINx ``Function`` coefficients in-place on GPU (zero reallocation)."""
+        targets = self._all_coeff_objs if coeffs is None else tuple(coeffs)
+        cc = _import_cuda_core()
+        for c in targets:
+            arr = np.ascontiguousarray(c.x.array, dtype=self.mesh_gpu.dtype)
+            if c in self.shell._coeff_bufs_by_obj:
+                self.shell.update_coefficient(c, arr, sync=False)
+            rhs_buf = self._rhs_coeff_bufs_by_obj.get(c)
+            if rhs_buf is not None:
+                if arr.nbytes != rhs_buf.size:
+                    raise ValueError(
+                        f"RHS coefficient array size ({arr.nbytes} bytes) does not match "
+                        f"GPU buffer ({rhs_buf.size} bytes)."
+                    )
+                hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+                rhs_buf.copy_from(hbuf, stream=self._stream)
+        self._stream.sync()
+
+    def update_constants(self) -> None:
+        """Re-pack DOLFINx/UFL ``Constant`` values in-place on GPU (zero reallocation)."""
+        if self.shell._constants_buffer is not None:
+            c_a = pack_form_constants(self.a.constants(), dtype=self.mesh_gpu.dtype)
+            assert c_a is not None
+            self.shell.update_constants(c_a, sync=False)
+        if self._rhs_const_buf is not None:
+            c_L = pack_form_constants(
+                self.rhs_op.form_spec.constants, dtype=self.mesh_gpu.dtype
+            )
+            assert c_L is not None
+            if c_L.nbytes != self._rhs_const_buf.size:
+                raise ValueError(
+                    f"RHS constants size ({c_L.nbytes} bytes) does not match "
+                    f"GPU buffer ({self._rhs_const_buf.size} bytes)."
+                )
+            cc = _import_cuda_core()
+            hbuf = cc.Buffer.from_handle(c_L.ctypes.data, c_L.nbytes, owner=c_L)
+            self._rhs_const_buf.copy_from(hbuf, stream=self._stream)
+        self._stream.sync()
+
+    def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
+        """Re-evaluate Dirichlet BC values in-place on GPU (DOF set must remain unchanged)."""
+        if bcs is not None:
+            self.bcs = list(bcs)
+        bc_data = extract_bcs(self.V, self.bcs, dtype=self.mesh_gpu.dtype)
+        if not np.array_equal(bc_data.local_dofs, self._bc_dofs):
+            raise ValueError(
+                "BC DOF set changed; construct a new LinearProblem when constrained DOFs change."
+            )
+        if bc_data.values is not None:
+            self.mesh_gpu.set_bc_values(bc_data.values, stream=self._stream)
+            self._stream.sync()
+
+    def solve(self, *, warm_start: bool = False) -> Any:
         """Assemble RHS, apply GPU Dirichlet lifting, solve on GPU, and populate ``self.u``."""
         saved_mask = self.mesh_gpu.d_bc_mask
         self.mesh_gpu.d_bc_mask = None
@@ -489,7 +555,12 @@ class LinearProblem:
                     self.b_vec, np.zeros(self.mesh_gpu.num_bc_dofs, dtype=self.mesh_gpu.dtype)
                 )
 
-        self.x_vec.set(0.0)
+        if warm_start:
+            function_to_cuda_vec(self.u, self.x_vec)
+            self.ksp.setInitialGuessNonzero(True)
+        else:
+            self.x_vec.set(0.0)
+            self.ksp.setInitialGuessNonzero(False)
         self.ksp.solve(self.b_vec, self.x_vec)
         cuda_vec_to_function(self.x_vec, self.u, scatter_forward=True)
         return self.u
@@ -519,6 +590,182 @@ class LinearProblem:
             self.mesh_gpu.close()
 
     def __enter__(self) -> LinearProblem:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()
+
+
+class NonlinearProblem:
+    """DOLFINx-idiomatic context manager for GPU-resident matrix-free nonlinear solves.
+
+    Compiles the residual ``F(u; v)``, exact Jacobian action ``J(u) * dx``, and Jacobian
+    diagonal ``diag(J(u))`` via ``SNESProblem``, applies isolated PETSc options (defaulting
+    ``pc_type="jacobi"``), enforces Dirichlet BCs on GPU, and synchronizes ``self.u``.
+    """
+
+    def __init__(
+        self,
+        F: ufl.Form,
+        u: Any,
+        *,
+        bcs: Sequence[Any] | None = None,
+        petsc_options: Mapping[str, Any] | None = None,
+        petsc_options_prefix: str | None = None,
+        cell_tags: Any | None = None,
+        facet_tags: Any | None = None,
+        mesh_gpu: MeshGPU | None = None,
+        max_regs_32bit: int = 64,
+        compile_options: CompileOptions | None = None,
+        warn_on_spills: bool = True,
+        device_id: int = 0,
+    ) -> None:
+        PETSc = _import_petsc()
+        st = petsc_scalar_type()
+        np_dtype = np.float32 if st == "float32" else np.float64
+
+        self.F = F
+        self.u = u
+        self.V = u.function_space
+        self.bcs = list(bcs) if bcs is not None else []
+        comm = getattr(self.V.mesh, "comm", None)
+        _require_serial(comm, "NonlinearProblem")
+        self.comm = comm if comm is not None else PETSc.COMM_SELF
+
+        self._info = extract_form_data(
+            F,
+            V=self.V,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=(u,),
+            dtype=np_dtype,
+        )
+        self._bc_dofs = extract_bcs(self.V, self.bcs, dtype=np_dtype).local_dofs
+        self._owns_mesh = mesh_gpu is None
+        if mesh_gpu is None:
+            self.mesh_gpu = _mesh_for_extracted(
+                self.V,
+                self._info,
+                bcs=self.bcs,
+                scalar_type=st,
+                device_id=device_id,
+            )
+        else:
+            self.mesh_gpu = mesh_gpu
+
+        self._destroyed = False
+        self._prefix = (
+            petsc_options_prefix
+            if petsc_options_prefix is not None
+            else f"cufem_nlp_{next(_NLP_PREFIX_COUNTER)}_"
+        )
+        self._applied_option_keys: list[str] = []
+
+        try:
+            self.problem = SNESProblem(
+                F,
+                u,
+                self.mesh_gpu,
+                comm=self.comm,
+                coeff_arrays=self._info.coeff_arrays or None,
+                coeff_dofmaps=self._info.coeff_dofmaps or None,
+                constants=self._info.constants_map or None,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
+            self.snes = self.problem.snes
+            self.u_vec = self.problem.create_vec()
+            self._stream = get_petsc_stream()
+
+            self.snes.setOptionsPrefix(self._prefix)
+            opts = PETSc.Options()
+            effective_opts: dict[str, Any] = dict(petsc_options) if petsc_options else {}
+            if "pc_type" not in effective_opts:
+                effective_opts["pc_type"] = "jacobi"
+            for key, val in effective_opts.items():
+                full_key = f"{self._prefix}{key}"
+                self._applied_option_keys.append(full_key)
+                if val is None or val is True:
+                    opts[full_key] = ""
+                else:
+                    opts[full_key] = str(val)
+            self.snes.setFromOptions()
+        except Exception:
+            self.destroy()
+            raise
+
+    def attach_block_jacobi(self) -> BlockJacobiPC:
+        """Lazily compile & attach a GPU Point-Block Jacobi PC to the SNES KSP."""
+        return self.problem.attach_block_jacobi(self.snes.getKSP().getPC())
+
+    def update_coefficients(self, coeffs: Sequence[Any] | None = None) -> None:
+        """Re-upload auxiliary DOLFINx ``Function`` coefficients in-place on GPU."""
+        targets: tuple[Any, ...] = (
+            tuple(self._info.coeff_arrays.keys()) if coeffs is None else tuple(coeffs)
+        )
+        for c in targets:
+            if c in self.problem._coeff_bufs_by_obj:
+                arr = np.ascontiguousarray(c.x.array, dtype=self.mesh_gpu.dtype)
+                self.problem.update_coefficient(c, arr, sync=False)
+        self._stream.sync()
+
+    def update_constants(self) -> None:
+        """Re-upload DOLFINx/UFL ``Constant`` values in-place across residual/Jacobian."""
+        if not self._info.constants_map:
+            return
+        updated = {
+            c: np.asarray(getattr(c, "value"), dtype=self.mesh_gpu.dtype).ravel()  # noqa: B009
+            for c in self._info.constants_map
+        }
+        self.problem.update_constants(updated, sync=True)
+
+    def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
+        """Re-evaluate Dirichlet BC values in-place on GPU (DOF set must remain unchanged)."""
+        if bcs is not None:
+            self.bcs = list(bcs)
+        bc_data = extract_bcs(self.V, self.bcs, dtype=self.mesh_gpu.dtype)
+        if not np.array_equal(bc_data.local_dofs, self._bc_dofs):
+            raise ValueError(
+                "BC DOF set changed; construct a new NonlinearProblem when constrained DOFs change."
+            )
+        if bc_data.values is not None:
+            self.mesh_gpu.set_bc_values(bc_data.values, stream=self._stream)
+            if self.problem._d_g_bc is not None:
+                self.problem.update_g_bc(bc_data.values, sync=False)
+            else:
+                self.problem._bc_res_g = self.mesh_gpu.d_bc_values
+            self._stream.sync()
+
+    def solve(self) -> Any:
+        """Solve ``F(u; v) = 0`` on GPU starting from ``self.u`` and return updated ``self.u``."""
+        function_to_cuda_vec(self.u, self.u_vec)
+        self.problem.apply_bc_to_vec(self.u_vec)
+        self.snes.solve(None, self.u_vec)
+        cuda_vec_to_function(self.u_vec, self.u, scatter_forward=True)
+        return self.u
+
+    def destroy(self) -> None:
+        """Release PETSc SNES/Vecs, GPU buffers, and internally owned ``MeshGPU``."""
+        if self._destroyed:
+            return
+        self._destroyed = True
+        PETSc = _import_petsc()
+        opts = PETSc.Options()
+        for k in self._applied_option_keys:
+            if k in opts:
+                del opts[k]
+        self._applied_option_keys.clear()
+        u_vec = getattr(self, "u_vec", None)
+        if u_vec is not None:
+            u_vec.destroy()
+        prob = getattr(self, "problem", None)
+        if prob is not None:
+            prob.destroy()
+        if self._owns_mesh and hasattr(self, "mesh_gpu"):
+            self.mesh_gpu.close()
+
+    def __enter__(self) -> NonlinearProblem:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -628,7 +875,7 @@ def snes_problem(
             comm=comm,
             coeff_arrays=coeff_arrays_idx or None,
             coeff_dofmaps=coeff_dms_idx or None,
-            constants=info.constants_flat,
+            constants=info.constants_map or None,
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,

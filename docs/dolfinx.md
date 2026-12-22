@@ -43,6 +43,14 @@ with cdx.LinearProblem(
 ) as prob:
     prob.solve()  # 100% GPU-resident lifting + Krylov solve; copies result into uh + scatter_forward()
 
+    # Zero-reallocation continuation / parameter sweeps (also supports warm_start=True)
+    beta.value = np.array([0.5, -0.1], dtype=np.float64)
+    kappa.interpolate(lambda x: 2.0 + 0.5 * x[0])
+    prob.update_constants()
+    prob.update_coefficients()
+    prob.update_bcs()
+    prob.solve(warm_start=True)
+
 # Rank-0 GPU scalar functional evaluation (supports dx, ds, dS, MeshTags, and MPI allreduce)
 energy = cdx.assemble_scalar(ufl.inner(ufl.grad(uh), ufl.grad(uh)) * ufl.dx)
 
@@ -53,22 +61,36 @@ with io.VTXWriter(msh.comm, "solution.bp", [uh]) as vtx:
 
 ---
 
-## 2. Nonlinear (`snes_problem`) and Time-Dependent (`ts_problem`) Solves
+## 2. Nonlinear (`NonlinearProblem` / `snes_problem`) and Time-Dependent (`ts_problem`) Solves
 
-### Nonlinear Newton–Krylov (`SNES`)
+### Nonlinear Newton–Krylov (`NonlinearProblem` & `SNES`)
 
 ```python
 u = fem.Function(V)
 v = ufl.TestFunction(V)
-F = (1.0 + ufl.inner(ufl.grad(u), ufl.grad(u))) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx - f * v * ufl.dx
+alpha = fem.Constant(msh, 1.0)
+lam = fem.Constant(msh, 2.0)  # RHS-only constant handled automatically via per-operator constant tables
+F = (1.0 + alpha * u * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx - lam * f * v * ufl.dx
 
-with cdx.snes_problem(F, u, bcs=bcs) as prob:
-    u_vec = cdx.function_to_cuda_vec(u)
-    prob.apply_bc_to_vec(u_vec)  # Put initial guess on the Dirichlet manifold for exact symmetric J(u)
-    prob.snes.solve(None, u_vec)
-    cdx.cuda_vec_to_function(u_vec, u)
-    u_vec.destroy()
+with cdx.NonlinearProblem(
+    F,
+    u,
+    bcs=bcs,
+    petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+) as prob:
+    # Optional for coupled vector PDEs: prob.attach_block_jacobi()
+    prob.solve()
+
+    # Zero-reallocation continuation updates
+    alpha.value = 3.0
+    lam.value = 0.5
+    prob.update_constants()
+    prob.update_coefficients()
+    prob.update_bcs()
+    prob.solve()
 ```
+
+For lower-level control over the PETSc `SNES` object and `VECCUDA` vectors, `cdx.snes_problem(F, u, bcs=bcs)` returns the underlying `SNESProblem` directly (with per-operator constant mapping via `info.constants_map`).
 
 ### Implicit & IMEX Time Integration (`TS`)
 
@@ -105,10 +127,11 @@ with cdx.ts_problem(
 | `mat_shell(a, bcs=...)` | `MatShell` | GPU matrix-free linear operator with auto-extracted `Function` coefficients, cross-space `coeff_dofmaps`, `Constant`s, and `MeshTags`. |
 | `assemble_vector(L, ...)` | `PETSc.Vec` (`VECCUDA`) | GPU assembly of rank-1 linear form `L(v)` (unmasked by default to match `dolfinx.fem.assemble_vector`). |
 | `assemble_scalar(J, ...)` | `float` | GPU `mode="scalar"` reduction across `dx`/`ds`/`dS` + `MeshTags` with `MPI_SUM` across ranks. |
-| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with automatic `lift_rhs`, isolated PETSc options prefix, and `cuda_vec_to_function`. |
+| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with automatic `lift_rhs`, isolated PETSc options prefix, `warm_start=True`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `cuda_vec_to_function`. |
+| `NonlinearProblem(F, u, ...)` | Context manager | End-to-end GPU nonlinear Newton–Krylov solve wrapping `SNESProblem` (default `pc_type="jacobi"`, `attach_block_jacobi()`, per-operator constants, and zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`). |
 | `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) for `PCFIELDSPLIT`. |
 | `p_multigrid(a_levels, spaces, bcs=...)` | `PMultigrid` | Matrix-free GPU $p$-multigrid V-cycle hierarchy from coarse-to-fine DOLFINx spaces. |
-| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians on GPU. |
+| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians and per-operator constant tables on GPU. |
 | `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, shift updates, and GPU `bc_updater`. |
 | `distributed_mat_shell(a, bcs=...)` | `DistributedMatShell` | MPI-parallel GPU linear operator overlapping ghost `VecScatter` with interior-cell kernels. |
 | `function_to_cuda_vec` / `cuda_vec_to_function` | `PETSc.Vec` / `Function` | Explicit host↔GPU transfers at setup and I/O boundaries (with `u.x.scatter_forward()`). |

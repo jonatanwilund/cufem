@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -266,6 +267,7 @@ def _terminal_expr(
     scalar_type: ScalarTypeName,
     q_expr: str,
     quad_weight_expr: str | None = None,
+    vertex_expr_fn: Callable[[int, int, int], str] | None = None,
 ) -> str:
     sfx = "_m" if node.side == 1 else ""
     if node.op == OpKind.LITERAL:
@@ -293,6 +295,11 @@ def _terminal_expr(
     if node.op == OpKind.CELL_FACET_JAC:
         r, c = int(node.meta[0]), int(node.meta[1])
         return f"cfj{sfx}_{r}_{c}"
+    if node.op == OpKind.CELL_VERTEX:
+        v_idx, comp = int(node.meta[0]), int(node.meta[1])
+        if vertex_expr_fn is None:
+            raise RuntimeError("CELL_VERTEX terminal emitted without vertex_expr_fn.")
+        return vertex_expr_fn(v_idx, comp, node.side)
     if node.op == OpKind.COEFF_VAL:
         c_idx, comp = int(node.meta[0]), int(node.meta[1])
         return f"w{c_idx}{sfx}_val_{comp}"
@@ -359,6 +366,7 @@ def emit_scheduled_dag(
     *,
     q_expr: str,
     quad_weight_expr: str | None = None,
+    vertex_expr_fn: Callable[[int, int, int], str] | None = None,
     indent: str = "        ",
     root_sinks: dict[int, list[str]] | None = None,
 ) -> tuple[list[str], dict[int, str]]:
@@ -381,7 +389,9 @@ def emit_scheduled_dag(
     for nid in scheduled.order:
         node = graph.node(nid)
         if node.is_terminal:
-            expr_map[nid] = _terminal_expr(node, scalar_type, q_expr, quad_weight_expr)
+            expr_map[nid] = _terminal_expr(
+                node, scalar_type, q_expr, quad_weight_expr, vertex_expr_fn
+            )
             if root_sinks and nid in root_sinks:
                 for tmpl in root_sinks[nid]:
                     lines.append(f"{indent}{tmpl.format(expr=expr_map[nid])}")

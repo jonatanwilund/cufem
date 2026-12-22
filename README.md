@@ -4,16 +4,16 @@
 
 ## Key Features
 
-- **Register-Aware UFL → CUDA Compilation (`cufem.cufc`)**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
+- **Register-Aware UFL → CUDA Compilation (`cufem.cufc`)**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, geometric quantities `CellDiameter`/`CellVolume`/`FacetArea`/`Circumradius`/`MinCellEdgeLength`/`MaxCellEdgeLength`, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
 - **Multi-Strategy Code Generation**:
   - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Disk Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
-- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident `LinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and `distributed_mat_shell` (see [docs/dolfinx.md](docs/dolfinx.md)).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident `LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and `distributed_mat_shell`, with zero-reallocation `update_coefficients()`, `update_constants()`, `update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
-  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`)
-  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with dynamic GPU BC updates)
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, in-place `update_coefficient`/`update_constants`)
+  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with per-operator constant tables and dynamic GPU BC updates)
   - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, plus 100% GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
   - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with GPU `lift_rhs`)

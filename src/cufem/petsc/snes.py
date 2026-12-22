@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ from cufem.cufc.frontend.ufl_analysis import prepare_jacobian_action_form
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.petsc._constants import _const_flat_size, _ConstantTable
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.matshell import _operator_total_flops
 from cufem.petsc.vec_interop import (
@@ -74,9 +76,9 @@ class SNESProblem:
         *,
         comm: Any | None = None,
         g_bc: npt.NDArray[Any] | None = None,
-        coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
-        coeff_dofmaps: dict[int, npt.NDArray[Any]] | None = None,
-        constants: npt.NDArray[Any] | list[float] | None = None,
+        coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
+        coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
+        constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
@@ -160,16 +162,18 @@ class SNESProblem:
         self._jac_coeff_bufs: dict[int, Any] = {}
         self._diag_coeff_bufs: dict[int, Any] = {}
         self._orig_coeff_bufs: dict[int, Any] = {}
-        orig_coeffs = residual_form.coefficients()
+        self._coeff_bufs_by_obj: dict[ufl.Coefficient, Any] = {}
         if coeff_arrays:
-            uploaded: dict[Any, Any] = {}
-            for orig_idx, arr in coeff_arrays.items():
+            uploaded: dict[ufl.Coefficient, Any] = {}
+            for key, arr in coeff_arrays.items():
+                orig_idx, c_obj = self._resolve_coeff_key(key)
                 buf = to_device(
                     np.asarray(arr, dtype=mesh.dtype), device=mesh.device, stream=self._stream
                 )
                 self._owned_buffers.append(buf)
                 self._orig_coeff_bufs[orig_idx] = buf
-                uploaded[orig_coeffs[orig_idx]] = buf
+                self._coeff_bufs_by_obj[c_obj] = buf
+                uploaded[c_obj] = buf
             for op, target in (
                 (self.residual_op, self._res_coeff_bufs),
                 (self.jac_action_op, self._jac_coeff_bufs),
@@ -184,13 +188,14 @@ class SNESProblem:
         self._diag_coeff_dms: dict[int, Any] = {}
         self._orig_coeff_dms_by_obj: dict[Any, dict[DofmapLayout, Any]] = {}
         if coeff_dofmaps:
-            for orig_idx, dm_arr in coeff_dofmaps.items():
+            for key, dm_arr in coeff_dofmaps.items():
+                _, c_obj = self._resolve_coeff_key(key)
                 dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
                 dm_soa = np.ascontiguousarray(dm_aos.T)
                 b_aos = to_device(dm_aos, device=mesh.device, stream=self._stream)
                 b_soa = to_device(dm_soa, device=mesh.device, stream=self._stream)
                 self._owned_buffers.extend((b_aos, b_soa))
-                self._orig_coeff_dms_by_obj[orig_coeffs[orig_idx]] = {
+                self._orig_coeff_dms_by_obj[c_obj] = {
                     DofmapLayout.AOS: b_aos,
                     DofmapLayout.SOA: b_soa,
                 }
@@ -203,12 +208,39 @@ class SNESProblem:
                     if c_obj in self._orig_coeff_dms_by_obj:
                         target[idx] = self._orig_coeff_dms_by_obj[c_obj]
 
+        self._const_table: _ConstantTable | None = None
+        self._res_const_buf: Any | None = None
+        self._jac_const_buf: Any | None = None
+        self._diag_const_buf: Any | None = None
         self._constants_buf: Any | None = None
         if constants is not None:
-            self._constants_buf = to_device(
-                np.asarray(constants, dtype=mesh.dtype), device=mesh.device, stream=self._stream
-            )
-            self._owned_buffers.append(self._constants_buf)
+            if isinstance(constants, Mapping):
+                self._const_table = _ConstantTable(mesh, self._stream)
+                for const_obj, val in constants.items():
+                    self._const_table.set_initial(const_obj, val)
+            else:
+                arr = np.asarray(constants, dtype=mesh.dtype).ravel()
+                form_consts = residual_form.constants()
+                expected = sum(_const_flat_size(c) for c in form_consts)
+                if form_consts and expected == arr.size:
+                    self._const_table = _ConstantTable(mesh, self._stream)
+                    offset = 0
+                    for const_obj in form_consts:
+                        sz = _const_flat_size(const_obj)
+                        self._const_table.set_initial(const_obj, arr[offset : offset + sz])
+                        offset += sz
+                else:
+                    self._constants_buf = to_device(arr, device=mesh.device, stream=self._stream)
+                    self._owned_buffers.append(self._constants_buf)
+                    self._res_const_buf = self._constants_buf
+                    self._jac_const_buf = self._constants_buf
+                    self._diag_const_buf = self._constants_buf
+
+            if self._const_table is not None:
+                self._res_const_buf = self._const_table.register_operator(self.residual_op)
+                self._jac_const_buf = self._const_table.register_operator(self.jac_action_op)
+                self._diag_const_buf = self._const_table.register_operator(self.jac_diag_op)
+                self._constants_buf = self._res_const_buf
 
         # BC residual helper kernel
         ctype = "float" if scalar_type == "float32" else "double"
@@ -256,13 +288,14 @@ class SNESProblem:
             bj = BlockJacobiPC(
                 self._jac_form,
                 self.mesh,
-                constants_buffer=self._constants_buf,
+                constants_buffer=None if self._const_table is not None else self._constants_buf,
                 max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
                 warn_on_spills=self._warn_on_spills,
             )
-            orig_coeffs = self.residual_form.coefficients()
-            by_obj = {orig_coeffs[i]: buf for i, buf in self._orig_coeff_bufs.items()}
+            if self._const_table is not None:
+                bj._constants_buf = self._const_table.register_operator(bj.block_diag_op)
+            by_obj = self._coeff_bufs_by_obj
             for idx, c_obj in enumerate(bj.block_diag_op.form_spec.coefficients):
                 if c_obj in by_obj:
                     bj._coeff_bufs[idx] = by_obj[c_obj]
@@ -283,6 +316,15 @@ class SNESProblem:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
 
+    def _resolve_coeff_key(self, key: int | ufl.Coefficient) -> tuple[int, ufl.Coefficient]:
+        orig_coeffs = self.residual_form.coefficients()
+        if isinstance(key, int):
+            return key, orig_coeffs[key]
+        for idx, c_obj in enumerate(orig_coeffs):
+            if c_obj == key:
+                return idx, c_obj
+        raise KeyError(f"Coefficient {key!r} does not belong to residual_form.")
+
     def _get_bound_res(self) -> BoundOperator:
         if self._bound_res is None:
             dyn = (self._res_state_idx,) if self._res_state_idx is not None else ()
@@ -290,7 +332,7 @@ class SNESProblem:
                 self.mesh,
                 coeff_buffers=self._res_coeff_bufs,
                 coeff_dofmaps=self._res_coeff_dms or None,
-                constants_buffer=self._constants_buf,
+                constants_buffer=self._res_const_buf,
                 apply_bc_identity=False,
                 dynamic_coeff_indices=dyn,
             )
@@ -303,7 +345,7 @@ class SNESProblem:
                 self.mesh,
                 coeff_buffers=self._jac_coeff_bufs,
                 coeff_dofmaps=self._jac_coeff_dms or None,
-                constants_buffer=self._constants_buf,
+                constants_buffer=self._jac_const_buf,
                 apply_bc_identity=True,
                 dynamic_coeff_indices=dyn,
             )
@@ -316,7 +358,7 @@ class SNESProblem:
                 self.mesh,
                 coeff_buffers=self._diag_coeff_bufs,
                 coeff_dofmaps=self._diag_coeff_dms or None,
-                constants_buffer=self._constants_buf,
+                constants_buffer=self._diag_const_buf,
                 apply_bc_identity=True,
                 dynamic_coeff_indices=dyn,
             )
@@ -417,35 +459,47 @@ class SNESProblem:
         with petsc_vec_buffer(u_vec, "rw") as d_u:
             self.mesh.apply_bc_values(d_u, d_values=vals, stream=self._stream)
 
-    def get_coefficient_buffer(self, orig_idx: int) -> Any:
-        """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``orig_idx``."""
+    def get_coefficient_buffer(self, key: int | ufl.Coefficient) -> Any:
+        """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``key``."""
+        orig_idx, _ = self._resolve_coeff_key(key)
         if orig_idx not in self._orig_coeff_bufs:
             raise KeyError(
-                f"Coefficient index {orig_idx} was not registered in `coeff_arrays` at init."
+                f"Coefficient {key!r} was not registered in `coeff_arrays` at init."
             )
         return self._orig_coeff_bufs[orig_idx]
 
-    def update_coefficient(self, orig_idx: int, arr: npt.NDArray[Any]) -> None:
+    def update_coefficient(
+        self,
+        key: int | ufl.Coefficient,
+        arr: npt.NDArray[Any],
+        *,
+        sync: bool = True,
+    ) -> None:
         """Update an auxiliary coefficient buffer in-place from a host NumPy array."""
-        buf = self.get_coefficient_buffer(orig_idx)
+        buf = self.get_coefficient_buffer(key)
         cc = _import_cuda_core()
         host = np.ascontiguousarray(arr, dtype=self.mesh.dtype)
         hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
         buf.copy_from(hbuf, stream=self._stream)
-        self._stream.sync()
+        if sync:
+            self._stream.sync()
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
 
-    def update_coefficient_device(self, orig_idx: int, src_buf: Any) -> None:
+    def update_coefficient_device(self, key: int | ufl.Coefficient, src_buf: Any) -> None:
         """Update an auxiliary coefficient buffer GPU-to-GPU (zero host sync / copies)."""
-        buf = self.get_coefficient_buffer(orig_idx)
+        buf = self.get_coefficient_buffer(key)
         buf.copy_from(src_buf, stream=self._stream)
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
 
-    def set_coefficient_buffer(self, orig_idx: int, d_buf: Any) -> None:
-        """Bind an externally owned GPU ``Buffer`` directly to coefficient ``orig_idx``."""
-        orig_coeffs = self.residual_form.coefficients()
-        c_obj = orig_coeffs[orig_idx]
+    def set_coefficient_buffer(self, key: int | ufl.Coefficient, d_buf: Any) -> None:
+        """Bind an externally owned GPU ``Buffer`` directly to coefficient ``key``."""
+        orig_idx, c_obj = self._resolve_coeff_key(key)
         self._orig_coeff_bufs[orig_idx] = d_buf
+        self._coeff_bufs_by_obj[c_obj] = d_buf
         for op, target in (
             (self.residual_op, self._res_coeff_bufs),
             (self.jac_action_op, self._jac_coeff_bufs),
@@ -460,15 +514,42 @@ class SNESProblem:
                     self._block_jacobi_pc._coeff_bufs[idx] = d_buf
         self._invalidate_bindings()
 
-    def update_constants(self, constants: npt.NDArray[Any] | list[float]) -> None:
-        """Update the UFL constants buffer in-place on GPU (zero reallocation)."""
-        if self._constants_buf is None:
+    def update_constants(
+        self,
+        constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update UFL constants in-place on GPU (zero reallocation)."""
+        if self._const_table is not None:
+            if isinstance(constants, Mapping):
+                self._const_table.update_many(constants, sync=sync)
+            else:
+                arr = np.asarray(constants, dtype=self.mesh.dtype).ravel()
+                form_consts = self.residual_form.constants()
+                expected = sum(_const_flat_size(c) for c in form_consts)
+                if arr.size != expected:
+                    raise ValueError(
+                        f"Expected {expected} scalar constant value(s), got {arr.size}."
+                    )
+                updates: dict[ufl.Constant, Any] = {}
+                offset = 0
+                for c_obj in form_consts:
+                    sz = _const_flat_size(c_obj)
+                    updates[c_obj] = arr[offset : offset + sz]
+                    offset += sz
+                self._const_table.update_many(updates, sync=sync)
+        elif self._constants_buf is not None:
+            cc = _import_cuda_core()
+            host = np.ascontiguousarray(constants, dtype=self.mesh.dtype)
+            hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+            self._constants_buf.copy_from(hbuf, stream=self._stream)
+            if sync:
+                self._stream.sync()
+        else:
             raise RuntimeError("No `constants` buffer was allocated at init.")
-        cc = _import_cuda_core()
-        host = np.ascontiguousarray(constants, dtype=self.mesh.dtype)
-        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        self._constants_buf.copy_from(hbuf, stream=self._stream)
-        self._stream.sync()
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
 
     def _eval_residual(self, snes: Any, u_vec: Any, f_vec: Any) -> None:
@@ -562,6 +643,9 @@ class SNESProblem:
         self._jac_mat.destroy()
         self._r_vec.destroy()
         self._u_jac_vec.destroy()
+        if self._const_table is not None:
+            self._const_table.destroy()
+            self._const_table = None
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()

@@ -167,7 +167,7 @@ def extract_form_data(
     const_seq = tuple(form.constants())
     for k in const_seq:
         if hasattr(k, "value"):
-            constants_map[k] = np.asarray(k.value, dtype=np_dtype).ravel()
+            constants_map[k] = np.array(k.value, dtype=np_dtype, copy=True).ravel()
 
     constants_flat = (
         pack_form_constants(const_seq, dtype=np_dtype)

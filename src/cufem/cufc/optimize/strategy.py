@@ -135,6 +135,7 @@ def _score_direct_strategies(
         or kernel_ir.geometry.needs_jacobian_inv
         or kernel_ir.geometry.needs_jacobian_det
         or kernel_ir.geometry.needs_spatial_coord
+        or kernel_ir.geometry.needs_cell_vertices
     )
     if is_scalar:
         n_outputs = 1
@@ -302,6 +303,7 @@ def _build_and_score_sumfact_candidate(
         or kernel_ir.geometry.needs_jacobian_inv
         or kernel_ir.geometry.needs_jacobian_det
         or kernel_ir.geometry.needs_spatial_coord
+        or kernel_ir.geometry.needs_cell_vertices
     )
     n_coord = kernel_ir.coord_table.scalar_num_dofs
     gdim = kernel_ir.gdim

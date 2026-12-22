@@ -22,7 +22,9 @@ Every integrand is an immutable **expression tree (DAG)** whose leaves (`Termina
      - Rank 2: Bilinear form (matrix — in `cufc`, converted to rank-1 action or rank-1 diagonal!)
 2. **`Coefficient`**: Discrete finite element functions (e.g., current solution $u_k$, velocity field, spatially varying material parameter, or the input vector $x$ in a matrix-free matvec $y = A x$).
 3. **`Constant`**: Spatially uniform parameters (e.g., $\Delta t$, viscosity $\nu$, penalty parameter $\alpha$) — ideal candidates for CUDA **kernel arguments** or **`__constant__` memory**.
-4. **`GeometricQuantity`**: `SpatialCoordinate`, `FacetNormal`, `CellDiameter`, `Jacobian`, `JacobianInverse`, `JacobianDeterminant`, `CellVolume`, etc.
+4. **`GeometricQuantity`**: `SpatialCoordinate`, `FacetNormal`, `CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, `Jacobian`, `JacobianInverse`, `JacobianDeterminant`, `CellFacetJacobian`, `ReferenceNormal`, `ReferenceCellVolume`, `ReferenceFacetVolume`, `CellVertices`, and `CellEdgeVectors`.
+   - On `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` across `dx`, `ds`, and `dS` (including restricted `h('+')` / `h('-')` in DG SIPG forms), `cufem.cufc` lowers `CellVertices` and `CellEdgeVectors` to `OpKind.CELL_VERTEX` terminals (`s_coords` with inverse `dof_permutation` mapping in sum-factorized quad/hex kernels; per-facet register preload `Xv_{v}_{r}` / `Xv_m_{v}_{r}` in facet kernels) and lowers `ReferenceCellVolume` / `ReferenceFacetVolume` directly to scalar literals.
+   - Because UFL leaves `CellVolume` and `FacetArea` unlowered on non-affine `quadrilateral` and `hexahedron` cells, `graph.py` lowers them directly: exact planar diagonal cross-product area for quads, `|det J|` for hexes, and `||J · CFJ||` / `||(J · CFJ[:,0]) × (J · CFJ[:,1])||` for quad/hex `FacetArea`.
 
 ---
 

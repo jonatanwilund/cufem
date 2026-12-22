@@ -168,20 +168,23 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg(tmp_path: Path) -> N
 
     np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10)
 
-    # Part B: 2D DG1 SIPG Poisson (dx + dS + ds)
+    # Part B: 2D DG1 SIPG Poisson (dx + dS + ds) with native ufl.CellDiameter penalty
     Vdg = fem.functionspace(msh, ("DG", 1))
     ud, vd = ufl.TrialFunction(Vdg), ufl.TestFunction(Vdg)
     n = ufl.FacetNormal(msh)
-    gamma = fem.Constant(msh, 80.0)  # Penalty alpha / h
+    h = ufl.CellDiameter(msh)
+    h_avg = 0.5 * (h("+") + h("-"))
+    gamma_int = 10.0 / h_avg
+    gamma_ext = 10.0 / h
 
     a_dg = (
         ufl.inner(ufl.grad(ud), ufl.grad(vd)) * ufl.dx
         - ufl.inner(ufl.avg(ufl.grad(ud)), ufl.jump(vd, n)) * ufl.dS
         - ufl.inner(ufl.jump(ud, n), ufl.avg(ufl.grad(vd))) * ufl.dS
-        + gamma * ufl.dot(ufl.jump(ud, n), ufl.jump(vd, n)) * ufl.dS
+        + gamma_int * ufl.dot(ufl.jump(ud, n), ufl.jump(vd, n)) * ufl.dS
         - ufl.inner(ufl.grad(ud), vd * n) * ufl.ds
         - ufl.inner(ud * n, ufl.grad(vd)) * ufl.ds
-        + gamma * ud * vd * ufl.ds
+        + gamma_ext * ud * vd * ufl.ds
     )
     L_dg = 1.0 * vd * ufl.dx
 
@@ -497,3 +500,245 @@ def test_dolfinx_equivalence_stokes_block_and_distributed(tmp_path: Path) -> Non
         y_d.destroy()
         d_s.destroy()
         d_d.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_geometry_quantities_equivalence(tmp_path: Path) -> None:
+    """Compare cufem.dolfinx.assemble_scalar vs DOLFINx CPU for geometric quantities."""
+    opts = CompileOptions(cache_dir=tmp_path)
+
+    for cell_type in (
+        mesh.CellType.triangle,
+        mesh.CellType.quadrilateral,
+        mesh.CellType.tetrahedron,
+        mesh.CellType.hexahedron,
+    ):
+        if cell_type in (mesh.CellType.triangle, mesh.CellType.quadrilateral):
+            msh = mesh.create_rectangle(
+                MPI.COMM_SELF, [(0.0, 0.0), (2.0, 1.0)], [4, 3], cell_type
+            )
+        else:
+            msh = mesh.create_box(
+                MPI.COMM_SELF, [(0.0, 0.0, 0.0), (2.0, 1.5, 1.0)], [2, 2, 2], cell_type
+            )
+        V = fem.functionspace(msh, ("Lagrange", 1))
+        forms = [
+            ufl.CellDiameter(msh) * ufl.dx,
+            ufl.MinCellEdgeLength(msh) * ufl.dx,
+            ufl.MaxCellEdgeLength(msh) * ufl.dx,
+        ]
+        if cell_type in (mesh.CellType.triangle, mesh.CellType.tetrahedron):
+            forms.extend(
+                [
+                    ufl.CellVolume(msh) * ufl.dx,
+                    ufl.Circumradius(msh) * ufl.dx,
+                    ufl.FacetArea(msh) * ufl.ds,
+                    ufl.FacetArea(msh)("+") * ufl.dS,
+                ]
+            )
+        for J in forms:
+            ref = float(fem.assemble_scalar(fem.form(J)))
+            gpu = cdx.assemble_scalar(J, V=V, compile_options=opts, warn_on_spills=False)
+            assert gpu == pytest.approx(ref, rel=1e-11, abs=1e-11)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_linear_problem_dynamic_updates(tmp_path: Path) -> None:
+    """Verify zero-reallocation LinearProblem updates and warm_start=True."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 10, 10, mesh.CellType.quadrilateral)
+    V = fem.functionspace(msh, ("Lagrange", 2))
+    msh.topology.create_connectivity(1, 2)
+    bdry = mesh.locate_entities_boundary(
+        msh,
+        1,
+        lambda x: np.isclose(x[0], 0.0)
+        | np.isclose(x[0], 1.0)
+        | np.isclose(x[1], 0.0)
+        | np.isclose(x[1], 1.0),
+    )
+    bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
+
+    kappa = fem.Function(V)
+    rhs_f = fem.Function(V)
+    c_scale = fem.Constant(msh, 1.0)
+    c_rhs = fem.Constant(msh, 1.0)
+    g_fun = fem.Function(V)
+
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a = (c_scale * kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+    L = (c_rhs * rhs_f + kappa * 0.1) * v * ufl.dx
+    bcs = [fem.dirichletbc(g_fun, bc_dofs)]
+
+    # Set step 0 data
+    kappa.interpolate(lambda x: 1.0 + 0.5 * x[0])
+    rhs_f.interpolate(lambda x: 1.0 + x[1])
+    g_fun.interpolate(lambda x: 0.2 * x[0] + 0.1 * x[1])
+
+    u_gpu = fem.Function(V)
+    with cdx.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        u=u_gpu,
+        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        n_shell_bufs = len(prob.shell._owned_buffers)
+        n_rhs_bufs = len(prob._owned_rhs_bufs)
+
+        for step in range(3):
+            if step == 1:
+                c_scale.value = 2.5
+                c_rhs.value = -0.7
+                kappa.interpolate(lambda x: 1.5 + 0.8 * x[1])
+                rhs_f.interpolate(lambda x: np.sin(np.pi * x[0]) * np.sin(np.pi * x[1]))
+                g_fun.interpolate(lambda x: 0.5 - 0.3 * x[0] * x[1])
+                prob.update_constants()
+                prob.update_coefficients()
+                prob.update_bcs()
+            elif step == 2:
+                # Tiny perturbation -> warm_start should require far fewer iterations
+                c_rhs.value = -0.71
+                prob.update_constants()
+
+            u_ref = fem_petsc.LinearProblem(
+                a,
+                L,
+                bcs=bcs,
+                petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+                petsc_options_prefix=f"ref_dyn_{step}_",
+            ).solve()
+
+            prob.solve(warm_start=(step == 2))
+            its_used = int(prob.ksp.getIterationNumber())
+            assert prob.ksp.getConvergedReason() > 0
+            np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10)
+            assert len(prob.shell._owned_buffers) == n_shell_bufs
+            assert len(prob._owned_rhs_bufs) == n_rhs_bufs
+
+            if step == 2:
+                warm_its = its_used
+                prob.solve(warm_start=False)
+                cold_its = int(prob.ksp.getIterationNumber())
+                assert warm_its < cold_its
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_nonlinear_problem_continuation(tmp_path: Path) -> None:
+    """Verify NonlinearProblem with RHS-only constant, updates, and zero reallocation."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
+    V = fem.functionspace(msh, ("Lagrange", 1))
+    msh.topology.create_connectivity(1, 2)
+    bdry = mesh.locate_entities_boundary(
+        msh,
+        1,
+        lambda x: np.isclose(x[0], 0.0)
+        | np.isclose(x[0], 1.0)
+        | np.isclose(x[1], 0.0)
+        | np.isclose(x[1], 1.0),
+    )
+    bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
+
+    u = fem.Function(V)
+    v = ufl.TestFunction(V)
+    alpha = fem.Constant(msh, 1.0)  # Appears in both F and dF/du
+    lam = fem.Constant(msh, 2.0)  # RHS-only constant dropped by ufl.derivative(F, u)!
+    f_src = fem.Function(V)
+    f_src.interpolate(lambda x: 1.0 + 0.5 * x[0] * x[1])
+    g_bc = fem.Function(V)
+    g_bc.interpolate(lambda x: 0.3 * x[0] + 0.2 * x[1])
+    bcs = [fem.dirichletbc(g_bc, bc_dofs)]
+
+    F = (
+        (1.0 + alpha * u * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+        - lam * f_src * v * ufl.dx
+    )
+
+    with cdx.NonlinearProblem(
+        F,
+        u,
+        bcs=bcs,
+        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        n_owned = len(prob.problem._owned_buffers)
+        for step, (a_val, l_val, s_f, s_g) in enumerate(
+            [(1.0, 2.0, 1.0, 1.0), (3.0, 0.5, 2.0, -0.5), (0.2, 4.0, -1.0, 0.25)]
+        ):
+            if step > 0:
+                alpha.value = a_val
+                lam.value = l_val
+                f_src.interpolate(lambda x, s=s_f: s * (1.0 + 0.5 * x[0] * x[1]))
+                g_bc.interpolate(lambda x, s=s_g: s * (0.3 * x[0] + 0.2 * x[1]))
+                prob.update_constants()
+                prob.update_coefficients()
+                prob.update_bcs()
+
+            prob.solve()
+            assert prob.snes.getConvergedReason() > 0
+            assert len(prob.problem._owned_buffers) == n_owned
+
+            # Verify DOLFINx CPU residual norm on interior DOFs is zero
+            r_ref = fem.assemble_vector(fem.form(F))
+            r_arr = np.asarray(r_ref.array, dtype=np.float64)
+            r_arr[bc_dofs] = 0.0
+            assert np.linalg.norm(r_arr) < 1e-10
+            np.testing.assert_allclose(u.x.array[bc_dofs], g_bc.x.array[bc_dofs], atol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_nonlinear_problem_block_jacobi(tmp_path: Path) -> None:
+    """Verify NonlinearProblem.attach_block_jacobi() on a coupled 2D vector nonlinear PDE."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.triangle)
+    V = fem.functionspace(msh, ("Lagrange", 1, (2,)))
+    msh.topology.create_connectivity(1, 2)
+    bdry = mesh.locate_entities_boundary(
+        msh,
+        1,
+        lambda x: np.isclose(x[0], 0.0)
+        | np.isclose(x[0], 1.0)
+        | np.isclose(x[1], 0.0)
+        | np.isclose(x[1], 1.0),
+    )
+    bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
+
+    u = fem.Function(V)
+    v = ufl.TestFunction(V)
+    alpha = fem.Constant(msh, 0.5)
+    lam = fem.Constant(msh, 1.5)  # RHS-only constant
+    bcs = [fem.dirichletbc(np.array([0.0, 0.0], dtype=np.float64), bc_dofs, V)]
+
+    F = (
+        ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+        + alpha * ufl.inner(u, u) * ufl.inner(u, v) * ufl.dx
+        - lam * ufl.inner(ufl.as_vector([1.0, -0.5]), v) * ufl.dx
+    )
+    with cdx.NonlinearProblem(
+        F,
+        u,
+        bcs=bcs,
+        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.attach_block_jacobi()
+        prob.solve()
+        assert prob.snes.getConvergedReason() > 0
+
+        r_ref = fem.assemble_vector(fem.form(F))
+        r_arr = np.asarray(r_ref.array, dtype=np.float64).reshape(-1, 2)
+        r_arr[bc_dofs] = 0.0
+        assert np.linalg.norm(r_arr) < 1e-10

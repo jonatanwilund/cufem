@@ -81,7 +81,7 @@ cufem/
 │   │   │   └── basix_tables.py     # 1D & ND Basix tabulation, facet tables, GLL detection
 │   │   ├── ir/
 │   │   │   ├── gpu_ir.py           # Fused G → B → D → B^T → G^T KernelIR dataclasses
-│   │   │   ├── graph.py            # Scalar DAG builder, algebraic/COND simplification
+│   │   │   ├── graph.py            # Scalar DAG builder, geometric quantity lowering, COND folding
 │   │   │   ├── sum_factorization.py# 2D/3D tensor-product contraction planner
 │   │   │   └── diagonal.py         # Exact scalar diagonal & b×b nodal block-diagonal IR
 │   │   ├── optimize/
@@ -104,8 +104,9 @@ cufem/
 │   │   ├── nvtx.py                 # Optional NVTX range helpers
 │   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner + disk cache
 │   ├── petsc/
+│   │   ├── _constants.py           # Shared per-operator GPU constant buffer table (SNES/TS)
 │   │   ├── vec_interop.py          # Zero-copy PETSc VECCUDA getCUDAHandle / stream interop
-│   │   ├── matshell.py             # MatShell (KSP: mult, multAdd, multTranspose, getDiagonal, lift_rhs)
+│   │   ├── matshell.py             # MatShell (KSP: mult, multAdd, multTranspose, getDiagonal, lift_rhs, update_*)
 │   │   ├── snes.py                 # SNESProblem (GPU-resident Newton-Krylov SNES)
 │   │   ├── ts.py                   # TSProblem (GPU-resident implicit & IMEX PETSc TS)
 │   │   ├── block_jacobi.py         # BlockJacobiPC (nodal b×b block-diagonal PC)
@@ -116,7 +117,7 @@ cufem/
 │       ├── mesh.py                 # mesh_from_dolfinx, facets, MeshTags, DirichletBC extraction
 │       ├── vectors.py              # function_to_cuda_vec, cuda_vec_to_function, GPU BC sync
 │       ├── forms.py                # Auto-discovery of Function coeffs, dofmaps, Constants, MeshTags
-│       └── solvers.py              # LinearProblem, mat_shell, assemble_*, snes/ts/block/pmg/dist
+│       └── solvers.py              # LinearProblem, NonlinearProblem, mat_shell, assemble_*, snes/ts/block/pmg/dist
 ├── tests/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
@@ -155,9 +156,9 @@ cufem/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 257 Tests + Live DOLFINx 0.11 + `compute-sanitizer`)
-- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, and cross-space coefficient DOF maps — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
-- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, `distributed_mat_shell`, and explicit `Function` ↔ `VECCUDA` transfers; see [dolfinx.md](./dolfinx.md)).
+### Implemented (Verified with 269 Tests + Live DOLFINx 0.11 + `compute-sanitizer`)
+- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, cross-space coefficient DOF maps, and UFL geometric quantities (`CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, including non-affine quads/hexes and restricted `dS` usage) — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
+- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `warm_start` & zero-reallocation `update_*`, `NonlinearProblem` with `attach_block_jacobi` & zero-reallocation `update_*`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, `distributed_mat_shell`, and explicit `Function` ↔ `VECCUDA` transfers; see [dolfinx.md](./dolfinx.md)).
 - Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, `MatShell.lift_rhs`, `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
