@@ -131,11 +131,21 @@ with cdx.ts_problem(
 
 ## 5. Installing DOLFINx Alongside `cufem` + CUDA PETSc
 
-Because `dolfinx`, `basix`, `mpi4py`, and CUDA-enabled `petsc4py` must share the **same MPI library and nanobind ABI** in one Python environment, avoid mixing `apt`/`conda` CPU-only DOLFINx packages with a separately built CUDA `libpetsc.so`. Three clean options:
+Because `dolfinx`, `basix`, `mpi4py`, and CUDA-enabled `petsc4py` must share the **same MPI library and nanobind ABI** in one Python environment, avoid mixing `apt`/`conda` CPU-only DOLFINx packages with a separately built CUDA `libpetsc.so`. Two clean options:
 
-1. **Container (Docker / Apptainer — easiest)**: Start from a CUDA + DOLFINx + CUDA-PETSc image (such as `benpachev/cudolfinx`) and install `cufem` with `pip install --no-deps ".[cu12]"`. Zero ABI or MPI mismatch issues on workstations or HPC (via `apptainer pull`).
-2. **Spack (recommended on HPC)**: Create a Spack environment combining `petsc+cuda` and `py-fenics-dolfinx` so Spack builds `basix`, `dolfinx`, `mpi4py`, and `petsc4py` against the exact same MPI, CUDA PETSc, and `nanobind`.
-3. **Native source build into `.venv`** (workstations with an existing CUDA PETSc at `$PETSC_PREFIX`):
+1. **Spack (recommended for native workstations & HPC)**: Use the portable environment template [spack/spack.yaml](../spack/spack.yaml) so Spack builds `basix`, `dolfinx`, `mpi4py`, and CUDA-enabled `petsc4py` in a single unified dependency graph:
+   ```bash
+   spack env create cufem-env spack/spack.yaml
+   spack env activate cufem-env
+   # Optional (recommended when CUDA is already installed, e.g., on HPC):
+   # spack external find cuda
+   spack concretize -f && spack install
+
+   pip install "cuda-core[cu12]"   # or "cuda-core[cu13]" on CUDA 13 (e.g., Arrhenius)
+   pip install --no-deps -e .      # preserves Spack's ABI-matched basix/dolfinx/petsc4py
+   ```
+   Edit `cuda_arch=` in `spack/spack.yaml` (or inside `cufem-env`) to match your GPU: `80` (A100), `86` (RTX 30xx, default), `89` (RTX 40xx / L40), or `90` (H100 / GH200). Both HDF5 (`XDMFFile` / `VTKHDFFile`) and ADIOS2 (`VTXWriter`) are enabled by default in `spack/spack.yaml`.
+2. **Native source build into `.venv`** (workstations with an existing CUDA PETSc at `$PETSC_PREFIX`):
    - Build `basix` (C++ & Python) and `dolfinx` (C++ & Python) with the **same** `nanobind` version (e.g., `nanobind>=2.0,<3.0` — note that PyPI `fenics-basix` wheels use nanobind's `abi3` stable ABI and cannot share type registries with non-stable `dolfinx`).
    - Build `mpi4py` with `LDSHARED="$PETSC_PREFIX/bin/mpicc -shared -L$PETSC_PREFIX/lib -Wl,-rpath,$PETSC_PREFIX/lib"` so `-lmpi` links PETSc's MPICH rather than a system OpenMPI in `/usr/lib`.
    - Pass `-DPython3_EXECUTABLE="$PWD/.venv/bin/python"` to CMake when configuring C++ `dolfinx`, and use `.venv/bin/python` / `uv run --no-sync` afterward so `uv` does not overwrite the matching local `basix` build.

@@ -30,3 +30,7 @@ output/
 # Local-only examples / notes (not tracked on GitHub)
 examples/vlasov_poisson_two_stream.py
 examples/vlasov_poisson_two_stream.md
+
+# Spack environments
+.spack-env/
+spack/spack.lock

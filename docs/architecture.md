@@ -125,7 +125,10 @@ cufem/
 │   └── problems/                   # 8 canonical end-to-end PDE problem verification suites
 ├── benchmarks/
 │   └── ceed_bp.py                  # CEED BP1–BP6 GPU throughput & roofline benchmarks
+├── spack/
+│   └── spack.yaml                  # Portable Spack env (DOLFINx 0.11 + CUDA PETSc)
 └── examples/
+    ├── dolfinx_poisson_gpu.py      # DOLFINx + cufem.dolfinx advection-diffusion example
     └── sod_shock_tube_bdf_rv.py    # 100% GPU 2D compressible Euler Sod shock tube (TS + RV)
 ```
 

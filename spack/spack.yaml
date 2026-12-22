@@ -1,0 +1,21 @@
+# Spack environment for cufem + DOLFINx + CUDA-enabled PETSc.
+#
+# Usage:
+#   spack env create cufem-env spack/spack.yaml
+#   spack env activate cufem-env
+#   # Optional (recommended when CUDA is already installed, e.g., on HPC):
+#   #   spack external find cuda
+#   spack concretize -f && spack install
+#   pip install "cuda-core[cu12]"        # or "cuda-core[cu13]" on CUDA 13 (e.g., Arrhenius)
+#   pip install --no-deps -e .           # preserves Spack's ABI-matched basix/dolfinx/petsc4py
+#
+# Set cuda_arch below to match your GPU:
+#   80 = A100, 86 = RTX 30xx, 89 = RTX 40xx / L40, 90 = H100 / GH200 (Arrhenius)
+spack:
+  specs:
+    - py-fenics-dolfinx@0.11:+petsc4py ^fenics-dolfinx+adios2 ^adios2+python ^petsc+cuda cuda_arch=86 +hypre+mumps+scalapack
+    - py-pip
+    - py-pytest
+  view: true
+  concretizer:
+    unify: true

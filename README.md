@@ -41,6 +41,22 @@ PETSC_DIR=/path/to/petsc PETSC_ARCH=arch-linux-c-opt \
 
 On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH`), make sure the module's `libstdc++.so.6` precedes `/lib64` in `LD_LIBRARY_PATH`, and optionally set `CUFEM_CACHE_DIR` to fast project/scratch storage so NVRTC cubins and auto-tune results persist across jobs.
 
+### DOLFINx + CUDA PETSc via Spack (`spack/spack.yaml`)
+
+For a unified `cufem` + DOLFINx + CUDA PETSc environment (matching MPI, CUDA, and `nanobind` ABIs automatically):
+
+```bash
+spack env create cufem-env spack/spack.yaml
+spack env activate cufem-env
+# Optional: spack external find cuda
+spack concretize -f && spack install
+
+pip install "cuda-core[cu12]"   # or cu13 on CUDA 13 systems
+pip install --no-deps -e .
+```
+
+See [docs/dolfinx.md](docs/dolfinx.md) for `cuda_arch` options (ADIOS2/`VTXWriter` and HDF5 are both enabled by default) and manual `.venv` build notes.
+
 ## Quickstart
 
 ### 1. Matrix-Free Linear Operator & Auto-Tuning
