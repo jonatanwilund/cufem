@@ -10,6 +10,8 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
+from cufem.petsc.vec_interop import comm_size
+
 
 @dataclass(frozen=True, slots=True)
 class ExtractedFormData:
@@ -144,41 +146,6 @@ def extract_form_data(
     test_space, trial_space = _infer_spaces(form, V)
     np_dtype = np.dtype(dtype)
 
-    topology = test_space.mesh.topology
-    tdim = int(topology.dim)
-    n_owned_cells = int(topology.index_map(tdim).size_local)
-    base_dm = np.asarray(test_space.dofmap.list[:n_owned_cells], dtype=np.int32)
-
-    excluded = set(exclude_coefficients)
-    coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
-    coeff_dofmaps: dict[ufl.Coefficient, npt.NDArray[np.int32]] = {}
-    for c in form.coefficients():
-        if c in excluded:
-            continue
-        if hasattr(c, "x") and hasattr(c.x, "array"):
-            coeff_arrays[c] = np.ascontiguousarray(c.x.array, dtype=np_dtype)
-            V_c = getattr(c, "function_space", None)
-            if V_c is not None and V_c is not test_space:
-                c_dm = np.ascontiguousarray(V_c.dofmap.list[:n_owned_cells], dtype=np.int32)
-                if c_dm.shape != base_dm.shape or not np.array_equal(c_dm, base_dm):
-                    coeff_dofmaps[c] = c_dm
-
-    constants_map: dict[ufl.Constant, npt.NDArray[Any]] = {}
-    const_seq = tuple(form.constants())
-    for k in const_seq:
-        if hasattr(k, "value"):
-            constants_map[k] = np.array(k.value, dtype=np_dtype, copy=True).ravel()
-
-    constants_flat = (
-        pack_form_constants(const_seq, dtype=np_dtype)
-        if const_seq and len(constants_map) == len(const_seq)
-        else None
-    )
-
-    disc_cell_tags, disc_facet_tags = _discover_subdomain_tags(
-        form, cell_tags=cell_tags, facet_tags=facet_tags
-    )
-
     needs_ext = False
     needs_int = False
     cell_sd: set[int] = set()
@@ -199,6 +166,47 @@ def extract_form_data(
                 int_sd.update(tags)
             else:
                 needs_int = True
+
+    topology = test_space.mesh.topology
+    tdim = int(topology.dim)
+    cell_imap = topology.index_map(tdim)
+    n_owned_cells = int(cell_imap.size_local)
+    n_ghost_cells = int(cell_imap.num_ghosts)
+    n_slice_cells = (n_owned_cells + n_ghost_cells) if (needs_int or int_sd) else n_owned_cells
+    base_dm = np.asarray(test_space.dofmap.list[:n_slice_cells], dtype=np.int32)
+    is_dist = comm_size(getattr(test_space.mesh, "comm", None)) > 1
+
+    excluded = set(exclude_coefficients)
+    coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+    coeff_dofmaps: dict[ufl.Coefficient, npt.NDArray[np.int32]] = {}
+    for c in form.coefficients():
+        if c in excluded:
+            continue
+        if hasattr(c, "x") and hasattr(c.x, "array"):
+            if is_dist and hasattr(c.x, "scatter_forward"):
+                c.x.scatter_forward()
+            coeff_arrays[c] = np.ascontiguousarray(c.x.array, dtype=np_dtype)
+            V_c = getattr(c, "function_space", None)
+            if V_c is not None and V_c is not test_space:
+                c_dm = np.ascontiguousarray(V_c.dofmap.list[:n_slice_cells], dtype=np.int32)
+                if c_dm.shape != base_dm.shape or not np.array_equal(c_dm, base_dm):
+                    coeff_dofmaps[c] = c_dm
+
+    constants_map: dict[ufl.Constant, npt.NDArray[Any]] = {}
+    const_seq = tuple(form.constants())
+    for k in const_seq:
+        if hasattr(k, "value"):
+            constants_map[k] = np.array(k.value, dtype=np_dtype, copy=True).ravel()
+
+    constants_flat = (
+        pack_form_constants(const_seq, dtype=np_dtype)
+        if const_seq and len(constants_map) == len(const_seq)
+        else None
+    )
+
+    disc_cell_tags, disc_facet_tags = _discover_subdomain_tags(
+        form, cell_tags=cell_tags, facet_tags=facet_tags
+    )
 
     return ExtractedFormData(
         function_space=test_space,

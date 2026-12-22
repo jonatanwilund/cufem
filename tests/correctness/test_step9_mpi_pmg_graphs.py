@@ -21,7 +21,6 @@ from cufem.petsc import (
     PMultigrid,
     PTransferMat,
     create_cuda_vec,
-    partition_cells_for_overlap,
 )
 from tests.correctness.test_simplex_mvp import _unit_square_quads
 from tests.correctness.test_sum_factorization import _build_element_dofmap, _unit_cube_hexes
@@ -359,36 +358,17 @@ def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Distributed MPI ghost-exchange overlap (2 ranks)
+# 3. Distributed MPI MatShell via PETSc VecScatter (2 ranks)
 # ---------------------------------------------------------------------------
 
 
-def test_partition_cells_for_overlap_unit() -> None:
-    """partition_cells_for_overlap cleanly separates owned-only vs ghost-touching cells."""
-    dm = np.array(
-        [
-            [0, 1, 2, 3],
-            [1, 4, 2, 5],
-            [2, 3, 6, 7],  # touches ghosts 6, 7
-            [0, 2, 4, 5],
-            [4, 5, 7, 8],  # touches ghosts 7, 8
-        ],
-        dtype=np.int32,
-    )
-    part = partition_cells_for_overlap(dm, num_owned_scalar_dofs=6)
-    np.testing.assert_array_equal(part.interior_cells, np.array([0, 1, 3], dtype=np.int32))
-    np.testing.assert_array_equal(part.boundary_cells, np.array([2, 4], dtype=np.int32))
-    assert part.num_owned_scalar_dofs == 6
-    assert part.num_ghost_scalar_dofs == 3
-
-
-def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
-    """Real 2-rank MPI GPU solve with dual-stream interior/boundary overlap matches serial."""
+def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
+    """Real 2-rank MPI GPU MatShell matches serial on mult/multAdd/multT/diag/lift_rhs/CG."""
     mpirun = _find_mpirun()
     if mpirun is None:
         pytest.skip("mpirun not found")
 
-    worker = tmp_path / "mpi_overlap_worker.py"
+    worker = tmp_path / "mpi_matshell_worker.py"
     worker.write_text(
         textwrap.dedent(
             """
@@ -403,7 +383,7 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
             from petsc4py import PETSc
 
             from cufem import CompileOptions, MeshGPU
-            from cufem.petsc import MatShell, DistributedMatShell
+            from cufem.petsc import MatShell
             from tests.correctness.test_simplex_mvp import _unit_square_quads
             from tests.correctness.test_sum_factorization import _build_element_dofmap
 
@@ -425,6 +405,7 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                     (dof_coords < 1e-10) | (dof_coords > 1.0 - 1e-10), axis=1
                 )
                 bc_global = np.where(bc_mask_global)[0].astype(np.int32)
+                g_global = 1.0 + 0.5 * dof_coords[:, 0] - 0.3 * dof_coords[:, 1]
 
                 mesh_el = basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,))
                 domain = ufl.Mesh(mesh_el)
@@ -448,12 +429,10 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                 r0_only = sorted(r0_dofs_set - r1_dofs_set)
                 r1_only = sorted(r1_dofs_set - r0_dofs_set)
 
-                # Alternate ownership along shared seam so BOTH ranks have ghost DOFs
                 r0_owned_orig = r0_only + shared_dofs[0::2]
                 r1_owned_orig = r1_only + shared_dofs[1::2]
 
-                # Build contiguous global PETSc numbering: [r0_owned | r1_owned]
-                perm_to_petsc = np.empty(n_global_dofs, dtype=np.int32)
+                perm_to_petsc = np.empty(n_global_dofs, dtype=np.int64)
                 for idx, orig in enumerate(r0_owned_orig):
                     perm_to_petsc[orig] = idx
                 offset1 = len(r0_owned_orig)
@@ -464,81 +443,95 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                 my_all_orig = sorted(set(dofmap[my_cells].ravel().tolist()))
                 my_owned_set = set(my_owned_orig)
                 my_ghost_orig = [d for d in my_all_orig if d not in my_owned_set]
+                assert len(my_ghost_orig) > 0
 
-                # Local numbering: [0 .. n_owned-1] owned, [n_owned .. n_local-1] ghosts
                 local_orig = my_owned_orig + my_ghost_orig
                 orig_to_local = {orig: loc for loc, orig in enumerate(local_orig)}
                 local_dofmap = np.vectorize(orig_to_local.__getitem__)(
                     dofmap[my_cells]
                 ).astype(np.int32)
-                global_dof_indices = perm_to_petsc[local_orig].astype(np.int32)
+                global_dof_indices = perm_to_petsc[local_orig]
 
-                owned_bc = np.array(
-                    [i for i, orig in enumerate(my_owned_orig) if bc_mask_global[orig]],
-                    dtype=np.int32,
-                )
                 local_bc = np.array(
                     [i for i, orig in enumerate(local_orig) if bc_mask_global[orig]],
                     dtype=np.int32,
                 )
+                local_g = g_global[local_orig]
 
                 cache_dir = Path(sys.argv[1]) / f"rank{rank}"
                 opts = CompileOptions(cache_dir=cache_dir)
 
-                with DistributedMatShell(
-                    a,
-                    coords,
-                    cells[my_cells],
-                    local_dofmap,
-                    len(my_owned_orig),
-                    global_dof_indices,
-                    comm=comm,
-                    owned_bc_dofs=owned_bc,
-                    local_bc_dofs=local_bc,
-                    compile_options=opts,
-                ) as dist_shell:
-                    # Verify BOTH ranks exercise both streams (interior + boundary) & ghosts!
-                    assert dist_shell.partition.interior_cells.size > 0
-                    assert dist_shell.partition.boundary_cells.size > 0
-                    assert dist_shell.partition.num_ghost_scalar_dofs > 0
-
-                    # Build exact serial reference on rank 0 (and broadcast vectors to check)
+                with (
+                    MeshGPU(
+                        coords,
+                        cells[my_cells],
+                        local_dofmap,
+                        num_dofs=len(local_orig),
+                        num_owned_cells=len(my_cells),
+                        num_owned_dofs=len(my_owned_orig),
+                        global_dof_indices=global_dof_indices,
+                        bc_dofs=local_bc,
+                        bc_values=local_g,
+                    ) as dist_mesh,
+                    MatShell(a, dist_mesh, comm=comm, compile_options=opts) as dist_shell,
+                ):
                     u_exact_orig = (
                         np.sin(np.pi * dof_coords[:, 0]) * np.sin(np.pi * dof_coords[:, 1])
                     )
-                    u_exact_orig[bc_global] = 0.0
+                    u_exact_orig[bc_global] = g_global[bc_global]
+                    v_add_orig = np.cos(2.0 * np.pi * dof_coords[:, 0]) + 0.25 * dof_coords[:, 1]
 
-                    with MeshGPU(coords, cells, dofmap, bc_dofs=bc_global) as serial_mesh:
+                    with MeshGPU(
+                        coords, cells, dofmap, bc_dofs=bc_global, bc_values=g_global
+                    ) as serial_mesh:
                         with MatShell(a, serial_mesh, compile_options=opts) as ser_shell:
                             sx, sy = ser_shell.create_vecs()
-                            sd = sx.duplicate()
+                            sv, sya = ser_shell.create_vecs()
+                            syt, sd = ser_shell.create_vecs()
+                            sb = ser_shell.create_vecs()[1]
                             sx.setArray(u_exact_orig)
+                            sv.setArray(v_add_orig)
                             ser_shell.mat.mult(sx, sy)
+                            ser_shell.mat.multAdd(sx, sv, sya)
+                            ser_shell.mat.multTranspose(sx, syt)
                             ser_shell.mat.getDiagonal(sd)
-                            y_ref_orig = sy.getArray(readonly=True).copy()
-                            d_ref_orig = sd.getArray(readonly=True).copy()
-                            sx.destroy()
-                            sy.destroy()
-                            sd.destroy()
+                            sb.set(0.5)
+                            ser_shell.lift_rhs(sb)
+                            y_ref = sy.getArray(readonly=True).copy()
+                            ya_ref = sya.getArray(readonly=True).copy()
+                            yt_ref = syt.getArray(readonly=True).copy()
+                            d_ref = sd.getArray(readonly=True).copy()
+                            b_ref = sb.getArray(readonly=True).copy()
+                            for obj in (sx, sy, sv, sya, syt, sd, sb):
+                                obj.destroy()
 
-                    # Check distributed MatMult and MatGetDiagonal against serial reference
                     dx, dy = dist_shell.create_vecs()
-                    dd = dx.duplicate()
+                    dv, dya = dist_shell.create_vecs()
+                    dyt, dd = dist_shell.create_vecs()
+                    db = dist_shell.create_vecs()[1]
                     dx.setArray(u_exact_orig[my_owned_orig])
+                    dv.setArray(v_add_orig[my_owned_orig])
                     dist_shell.mat.mult(dx, dy)
+                    dist_shell.mat.multAdd(dx, dv, dya)
+                    dist_shell.mat.multTranspose(dx, dyt)
                     dist_shell.mat.getDiagonal(dd)
+                    db.set(0.5)
+                    dist_shell.lift_rhs(db)
 
                     np.testing.assert_allclose(
-                        dy.getArray(readonly=True),
-                        y_ref_orig[my_owned_orig],
-                        rtol=1e-12,
-                        atol=1e-12,
+                        dy.getArray(readonly=True), y_ref[my_owned_orig], rtol=1e-12, atol=1e-12
                     )
                     np.testing.assert_allclose(
-                        dd.getArray(readonly=True),
-                        d_ref_orig[my_owned_orig],
-                        rtol=1e-12,
-                        atol=1e-12,
+                        dya.getArray(readonly=True), ya_ref[my_owned_orig], rtol=1e-12, atol=1e-12
+                    )
+                    np.testing.assert_allclose(
+                        dyt.getArray(readonly=True), yt_ref[my_owned_orig], rtol=1e-12, atol=1e-12
+                    )
+                    np.testing.assert_allclose(
+                        dd.getArray(readonly=True), d_ref[my_owned_orig], rtol=1e-12, atol=1e-12
+                    )
+                    np.testing.assert_allclose(
+                        db.getArray(readonly=True), b_ref[my_owned_orig], rtol=1e-12, atol=1e-12
                     )
 
                     # Full distributed PETSc GPU CG + Jacobi solve: A x_sol = dy
@@ -560,9 +553,8 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                     )
                     ksp.destroy()
                     x_sol.destroy()
-                    dx.destroy()
-                    dy.destroy()
-                    dd.destroy()
+                    for obj in (dx, dy, dv, dya, dyt, dd, db):
+                        obj.destroy()
 
 
             if __name__ == "__main__":

@@ -34,6 +34,9 @@ class MeshGPU:
         test_dofmap: npt.NDArray[np.integer[Any]],
         *,
         num_dofs: int | None = None,
+        num_owned_cells: int | None = None,
+        num_owned_dofs: int | None = None,
+        global_dof_indices: npt.NDArray[np.integer[Any]] | None = None,
         block_size: int = 1,
         bc_dofs: npt.NDArray[np.integer[Any]] | None = None,
         bc_values: npt.NDArray[Any] | None = None,
@@ -65,12 +68,43 @@ class MeshGPU:
                 f"test_dofmap has {test_dm.shape[0]}."
             )
 
-        self.num_cells = int(test_dm.shape[0])
+        self.num_total_cells = int(test_dm.shape[0])
+        if num_owned_cells is not None:
+            owned_c = int(num_owned_cells)
+            if owned_c < 0 or owned_c > self.num_total_cells:
+                raise ValueError(
+                    f"num_owned_cells={owned_c} out of range [0, {self.num_total_cells}]."
+                )
+            self.num_cells = owned_c
+        else:
+            self.num_cells = self.num_total_cells
         self.gdim = int(coords_arr.shape[1])
         self.num_scalar_dofs = (
-            int(num_dofs) if num_dofs is not None else int(test_dm.max()) + 1
+            int(num_dofs)
+            if num_dofs is not None
+            else (int(test_dm.max()) + 1 if test_dm.size > 0 else 0)
         )
         self.total_dofs = self.num_scalar_dofs * self.block_size
+        if num_owned_dofs is not None:
+            owned_d = int(num_owned_dofs)
+            if owned_d < 0 or owned_d > self.num_scalar_dofs:
+                raise ValueError(
+                    f"num_owned_dofs={owned_d} out of range [0, {self.num_scalar_dofs}]."
+                )
+            self.num_owned_scalar_dofs = owned_d
+        else:
+            self.num_owned_scalar_dofs = self.num_scalar_dofs
+        self.num_owned_total_dofs = self.num_owned_scalar_dofs * self.block_size
+        if global_dof_indices is not None:
+            g_arr = np.ascontiguousarray(global_dof_indices, dtype=np.int64).ravel()
+            if g_arr.size != self.num_scalar_dofs:
+                raise ValueError(
+                    f"global_dof_indices length {g_arr.size} must match "
+                    f"num_scalar_dofs={self.num_scalar_dofs}."
+                )
+            self.global_dof_indices: npt.NDArray[np.int64] | None = g_arr
+        else:
+            self.global_dof_indices = None
 
         self._host_coord_dofmap = coord_dm
         self._host_test_dofmap = test_dm
@@ -101,7 +135,9 @@ class MeshGPU:
 
         self._host_bc_dofs: npt.NDArray[np.int32] | None = None
         self.num_bc_dofs: int = 0
+        self.num_owned_bc_dofs: int = 0
         self.d_bc_indices: Any | None = None
+        self.d_owned_bc_indices: Any | None = None
         self.d_bc_mask: Any | None = None
         self.d_bc_values: Any | None = None
         self._d_bc_compact: Any | None = None
@@ -112,6 +148,17 @@ class MeshGPU:
             self._host_bc_dofs = bc_idx
             self.num_bc_dofs = int(bc_idx.size)
             self.d_bc_indices = to_device(bc_idx, device=self.device, stream=self.stream)
+            if self.num_owned_total_dofs == self.total_dofs:
+                self.num_owned_bc_dofs = self.num_bc_dofs
+                self.d_owned_bc_indices = self.d_bc_indices
+            else:
+                owned_idx = bc_idx[bc_idx < self.num_owned_total_dofs]
+                self.num_owned_bc_dofs = int(owned_idx.size)
+                self.d_owned_bc_indices = (
+                    to_device(owned_idx, device=self.device, stream=self.stream)
+                    if owned_idx.size > 0
+                    else None
+                )
             mask = np.zeros(self.total_dofs, dtype=np.uint8)
             mask[bc_idx.astype(np.int64)] = 1
             self.d_bc_mask = to_device(mask, device=self.device, stream=self.stream)
@@ -129,10 +176,10 @@ class MeshGPU:
     ) -> None:
         """Register a custom DOF map for a coefficient living on a different function space."""
         dm = np.ascontiguousarray(dofmap, dtype=np.int32)
-        if dm.ndim != 2 or dm.shape[0] != self.num_cells:
+        if dm.ndim != 2 or dm.shape[0] not in (self.num_cells, self.num_total_cells):
             raise ValueError(
-                f"Coefficient {coeff_index} dofmap must have shape ({self.num_cells}, ndofs), "
-                f"got {dm.shape}."
+                f"Coefficient {coeff_index} dofmap must have {self.num_cells} or "
+                f"{self.num_total_cells} rows, got shape {dm.shape}."
             )
         self._host_coeff_dofmaps[coeff_index] = dm
         for layout in (DofmapLayout.AOS, DofmapLayout.SOA):
@@ -141,7 +188,13 @@ class MeshGPU:
                 buf.close()
 
     def _upload_dofmap(self, dm_aos: npt.NDArray[np.int32], layout: DofmapLayout) -> Any:
-        arr = dm_aos if layout == DofmapLayout.AOS else np.ascontiguousarray(dm_aos.T)
+        # SOA is used strictly by cell kernels iterating 0..num_cells-1; AOS holds all rows
+        # (owned + optional ghost cells) so dS interior-facet kernels can index ghost cells.
+        arr = (
+            dm_aos
+            if layout == DofmapLayout.AOS
+            else np.ascontiguousarray(dm_aos[: self.num_cells].T)
+        )
         buf = to_device(arr, device=self.device, stream=self.stream)
         self.stream.sync()
         return buf
@@ -311,23 +364,26 @@ class MeshGPU:
         d_u: Any,
         *,
         d_values: Any | None = None,
+        owned_only: bool = False,
         stream: Any | None = None,
     ) -> None:
         """Set ``d_u[bc] = vals[bc]`` in-place on GPU using ``O(num_bc_dofs)`` threads."""
-        if self.d_bc_indices is None or self.num_bc_dofs == 0:
+        n_bc = self.num_owned_bc_dofs if owned_only else self.num_bc_dofs
+        indices = self.d_owned_bc_indices if owned_only else self.d_bc_indices
+        if indices is None or n_bc == 0:
             return
         vals = d_values if d_values is not None else self.d_bc_values
         if vals is None:
             raise ValueError("No bc_values available; call set_bc_values() or pass d_values.")
         active_stream = stream if stream is not None else self.stream
         ker = self._get_bc_value_kernel("apply")
-        grid = (self.num_bc_dofs + 255) // 256
+        grid = (n_bc + 255) // 256
         ker.launch(
             active_stream,
             grid,
             256,
-            np.int32(self.num_bc_dofs),
-            self.d_bc_indices,
+            np.int32(n_bc),
+            indices,
             vals,
             d_u,
         )
@@ -495,6 +551,8 @@ class MeshGPU:
         if self._closed:
             return
         self.d_coords.close()
+        if self.d_owned_bc_indices is not None and self.d_owned_bc_indices is not self.d_bc_indices:
+            self.d_owned_bc_indices.close()
         if self.d_bc_indices is not None:
             self.d_bc_indices.close()
         if self.d_bc_mask is not None:

@@ -26,13 +26,13 @@ The #1 performance trap in GPU PETSc applications is triggering hidden host–de
 
 | Class | Module | PETSc Object | Purpose |
 | --- | --- | --- | --- |
-| **`MatShell`** | `cufem.petsc.matshell` | `Mat` (`MATPYTHON`, `VECCUDA`) | Linear matrix-free operator: `mult`, `multAdd`, lazy `multTranspose` (`ufl.adjoint`), exact `getDiagonal`, plus `lift_rhs()` for inhomogeneous Dirichlet BCs. |
-| **`SNESProblem`** | `cufem.petsc.snes` | `SNES` + Jacobian `Mat` | Nonlinear Newton–Krylov solver compiling residual `F(u; v)`, exact Jacobian action `ufl.action(ufl.derivative(F, u), dx)`, and exact Jacobian diagonal on GPU. |
-| **`TSProblem`** | `cufem.petsc.ts` | `TS` + shifted `IJacobian` `Mat` | Implicit & IMEX time integrator compiling `IFunction` $F(t, u, \dot{u}; v)$, exact shifted `IJacobian` $(\partial F/\partial u + \sigma\,\partial F/\partial \dot{u})\,\delta u$, shifted diagonal, and optional `RHSFunction` $G(t, u; v)$. Supports `bdf`, `beuler`, `cn`, `theta`, `arkimex`, `dirk`, `rosw`, `autotune=True`, and GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`). |
-| **`BlockJacobiPC`** | `cufem.petsc.block_jacobi` | `PC` (`PCPYTHON`) | Matrix-free coupled nodal $b \times b$ block-diagonal preconditioner (assembles & inverts $b \times b$ nodal blocks on GPU via batched Gauss–Jordan, including `dx`, `ds`, and `dS` terms). |
-| **`BlockMatShell`** | `cufem.petsc.block_matshell` | `MatNest` | Mixed-space block operator (e.g., Taylor–Hood Stokes) compiled from `ufl.extract_blocks(a)` for `PCFIELDSPLIT`, with `lift_rhs()`. |
-| **`PMultigrid` / `PTransferMat`** | `cufem.petsc.pmultigrid` | `PCMG` + transfer `Mat`s | Matrix-free $p$-multigrid hierarchy with GPU Basix prolongation/restriction kernels, Chebyshev–Jacobi smoothers, and coarse solve. |
-| **`DistributedMatShell`** | `cufem.petsc.ghost_scatter` | Distributed `Mat` (`VECMPICUDA`) | Multi-GPU MPI operator using `partition_cells_for_overlap()` to overlap ghost `VecScatter` with `interior_cells` execution on separate CUDA streams. |
+| **`MatShell`** | `cufem.petsc.matshell` | `Mat` (`MATPYTHON`, `VECCUDA`) | Linear matrix-free operator (serial & multi-GPU MPI via `HaloExchange`): `mult`, `multAdd`, lazy `multTranspose` (`ufl.adjoint`), exact `getDiagonal`, plus MPI-collective `lift_rhs()` for inhomogeneous Dirichlet BCs. |
+| **`SNESProblem`** | `cufem.petsc.snes` | `SNES` + Jacobian `Mat` | Nonlinear Newton–Krylov solver (serial & multi-GPU MPI) compiling residual `F(u; v)`, exact Jacobian action `ufl.action(ufl.derivative(F, u), dx)`, and exact Jacobian diagonal on GPU. |
+| **`TSProblem`** | `cufem.petsc.ts` | `TS` + shifted `IJacobian` `Mat` | Implicit & IMEX time integrator (serial & multi-GPU MPI) compiling `IFunction` $F(t, u, \dot{u}; v)$, exact shifted `IJacobian` $(\partial F/\partial u + \sigma\,\partial F/\partial \dot{u})\,\delta u$, shifted diagonal, and optional `RHSFunction` $G(t, u; v)$. Supports `bdf`, `beuler`, `cn`, `theta`, `arkimex`, `dirk`, `rosw`, `autotune=True`, and GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`). |
+| **`BlockJacobiPC`** | `cufem.petsc.block_jacobi` | `PC` (`PCPYTHON`) | Matrix-free coupled nodal $b \times b$ block-diagonal preconditioner (assembles & inverts $b \times b$ nodal blocks on GPU via batched Gauss–Jordan, including `dx`, `ds`, and `dS` terms; MPI block-halo assembly with zero comm in `PCApply`). |
+| **`BlockMatShell`** | `cufem.petsc.block_matshell` | `MatNest` | Mixed-space block operator (e.g., Taylor–Hood Stokes) compiled from `ufl.extract_blocks(a)` for `PCFIELDSPLIT`, with MPI-collective `lift_rhs()`. |
+| **`PMultigrid` / `PTransferMat`** | `cufem.petsc.pmultigrid` | `PCMG` + transfer `Mat`s | Matrix-free $p$-multigrid hierarchy (serial & multi-GPU MPI) with GPU Basix prolongation/restriction kernels, globally exact inverse-multiplicity weighting, Chebyshev–Jacobi smoothers, and coarse solve. |
+| **`HaloExchange`** | `cufem.petsc._halo` | `PETSc.Scatter` (`PetscSF`) | Internal zero-copy GPU global (`VECMPICUDA`) ↔ local (`VECSEQCUDA`) halo exchange shared across all wrappers when `comm.size > 1` (zero overhead in serial). |
 
 ---
 

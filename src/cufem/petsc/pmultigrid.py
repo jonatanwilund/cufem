@@ -13,9 +13,11 @@ from cufem.cufc.codegen.cuda_emitter import ScalarTypeName, cpp_scalar_type, emi
 from cufem.cufc.frontend.basix_tables import extract_basix_element
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.petsc._halo import HaloExchange
 from cufem.petsc.matshell import MatShell
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    comm_size,
     get_petsc_stream,
     petsc_scalar_type,
     petsc_vec_buffer,
@@ -179,16 +181,47 @@ class PTransferMat:
             warn_on_spills=False,
         )
 
-        # Precompute inverse multiplicity 1 / count(cells sharing fine scalar DOF i)
+        is_dist = comm_size(self.comm) > 1
+        self._coarse_halo: HaloExchange | None = (
+            HaloExchange(coarse_mesh, self.comm, stream=self._stream) if is_dist else None
+        )
+        self._fine_halo: HaloExchange | None = (
+            HaloExchange(fine_mesh, self.comm, stream=self._stream) if is_dist else None
+        )
+
+        # Precompute globally exact inverse multiplicity 1 / count(cells sharing fine scalar DOF)
         counts = np.bincount(
-            fine_mesh._host_test_dofmap.ravel(), minlength=fine_mesh.num_scalar_dofs
+            fine_mesh._host_test_dofmap[: fine_mesh.num_cells].ravel(),
+            minlength=fine_mesh.num_scalar_dofs,
         ).astype(np.float64)
-        inv_mult = np.where(counts > 0, 1.0 / counts, 0.0).astype(fine_mesh.dtype)
+        if self._fine_halo is not None:
+            g_cnt, l_cnt, sc_cnt = self._fine_halo.create_block_scatter(1)
+            try:
+                l_cnt.setArray(counts.astype(fine_mesh.dtype))
+                g_cnt.zeroEntries()
+                sc_cnt.scatter(
+                    l_cnt, g_cnt, PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE
+                )
+                c_owned = np.asarray(g_cnt.getArray(readonly=True), dtype=np.float64)
+                inv_owned = np.where(c_owned > 0, 1.0 / c_owned, 0.0).astype(fine_mesh.dtype)
+                g_cnt.setArray(inv_owned)
+                sc_cnt.scatter(
+                    g_cnt, l_cnt, PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
+                )
+                inv_mult = np.array(
+                    l_cnt.getArray(readonly=True), dtype=fine_mesh.dtype, copy=True
+                )
+            finally:
+                sc_cnt.destroy()
+                g_cnt.destroy()
+                l_cnt.destroy()
+        else:
+            inv_mult = np.where(counts > 0, 1.0 / counts, 0.0).astype(fine_mesh.dtype)
         self._d_inv_mult = to_device(inv_mult, device=fine_mesh.device, stream=self._stream)
 
         self._ctx = _PTransferContext(self)
         self._mat = PETSc.Mat().createPython(
-            ((fine_mesh.total_dofs, None), (coarse_mesh.total_dofs, None)),
+            ((fine_mesh.num_owned_total_dofs, None), (coarse_mesh.num_owned_total_dofs, None)),
             comm=self.comm,
         )
         self._mat.setPythonContext(self._ctx)
@@ -200,8 +233,12 @@ class PTransferMat:
     def mat(self) -> Any:
         return self._mat
 
-    def _prolong(self, x_coarse: Any, y_fine: Any) -> None:
+    def _launch_transfer(self, kernel: Any, x_vec: Any, y_vec: Any) -> None:
         n_cells = self.fine_mesh.num_cells
+        if n_cells == 0:
+            with petsc_vec_buffer(y_vec, "w") as d_y:
+                d_y.fill(0, stream=self._stream)
+            return
         grid = (n_cells + 127) // 128
         c_bc: Any = (
             self.coarse_mesh.d_bc_mask if self.coarse_mesh.d_bc_mask is not None else np.uint64(0)
@@ -209,9 +246,9 @@ class PTransferMat:
         f_bc: Any = (
             self.fine_mesh.d_bc_mask if self.fine_mesh.d_bc_mask is not None else np.uint64(0)
         )
-        with petsc_vec_buffer(x_coarse, "r") as d_xc, petsc_vec_buffer(y_fine, "w") as d_yf:
-            d_yf.fill(0, stream=self._stream)
-            self.prolong_kernel.launch(
+        with petsc_vec_buffer(x_vec, "r") as d_x, petsc_vec_buffer(y_vec, "w") as d_y:
+            d_y.fill(0, stream=self._stream)
+            kernel.launch(
                 self._stream,
                 grid,
                 128,
@@ -221,38 +258,39 @@ class PTransferMat:
                 self._d_inv_mult,
                 c_bc,
                 f_bc,
-                d_xc,
-                d_yf,
+                d_x,
+                d_y,
             )
 
-    def _restrict(self, x_fine: Any, y_coarse: Any) -> None:
-        n_cells = self.fine_mesh.num_cells
-        grid = (n_cells + 127) // 128
-        c_bc: Any = (
-            self.coarse_mesh.d_bc_mask if self.coarse_mesh.d_bc_mask is not None else np.uint64(0)
-        )
-        f_bc: Any = (
-            self.fine_mesh.d_bc_mask if self.fine_mesh.d_bc_mask is not None else np.uint64(0)
-        )
-        with petsc_vec_buffer(x_fine, "r") as d_xf, petsc_vec_buffer(y_coarse, "w") as d_yc:
-            d_yc.fill(0, stream=self._stream)
-            self.restrict_kernel.launch(
-                self._stream,
-                grid,
-                128,
-                np.int32(n_cells),
-                self.coarse_mesh.get_test_dofmap(DofmapLayout.AOS),
-                self.fine_mesh.get_test_dofmap(DofmapLayout.AOS),
-                self._d_inv_mult,
-                c_bc,
-                f_bc,
-                d_xf,
-                d_yc,
+    def _prolong(self, x_coarse: Any, y_fine: Any) -> None:
+        if self._coarse_halo is not None and self._fine_halo is not None:
+            xc_loc = self._coarse_halo.global_to_local(x_coarse)
+            self._launch_transfer(self.prolong_kernel, xc_loc, self._fine_halo.y_local)
+            self._fine_halo.local_to_global_add(
+                self._fine_halo.y_local, y_fine, zero_output=True
             )
+            return
+        self._launch_transfer(self.prolong_kernel, x_coarse, y_fine)
+
+    def _restrict(self, x_fine: Any, y_coarse: Any) -> None:
+        if self._coarse_halo is not None and self._fine_halo is not None:
+            xf_loc = self._fine_halo.global_to_local(x_fine)
+            self._launch_transfer(self.restrict_kernel, xf_loc, self._coarse_halo.y_local)
+            self._coarse_halo.local_to_global_add(
+                self._coarse_halo.y_local, y_coarse, zero_output=True
+            )
+            return
+        self._launch_transfer(self.restrict_kernel, x_fine, y_coarse)
 
     def destroy(self) -> None:
         if self._destroyed:
             return
+        if self._coarse_halo is not None:
+            self._coarse_halo.destroy()
+            self._coarse_halo = None
+        if self._fine_halo is not None:
+            self._fine_halo.destroy()
+            self._fine_halo = None
         self._mat.destroy()
         self._d_inv_mult.close()
         self._destroyed = True

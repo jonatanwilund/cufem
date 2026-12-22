@@ -13,6 +13,7 @@ from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel
 from cufem.petsc.matshell import _BC_LIFT_HELPERS, MatShell
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    comm_size,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
@@ -106,8 +107,14 @@ class BlockMatShell:
     def create_nest_vec(self) -> Any:
         """Create a GPU-resident PETSc ``VECNEST`` composed of ``VECCUDA`` sub-vectors."""
         PETSc = _import_petsc()
+        is_dist = comm_size(self.comm) > 1
         sub_vecs = [
-            create_cuda_vec(m.total_dofs, comm=self.comm, block_size=m.block_size)
+            create_cuda_vec(
+                m.num_owned_total_dofs,
+                global_size=None if is_dist else m.total_dofs,
+                comm=self.comm,
+                block_size=m.block_size,
+            )
             for m in self.meshes
         ]
         nest = PETSc.Vec().createNest(sub_vecs, comm=self.comm)
@@ -126,7 +133,8 @@ class BlockMatShell:
         Computes ``b_i <- b_i - sum_j A_{ij,raw} g_{bc,j}`` on interior DOFs and sets
         ``b_i[bc_i] = g_i[bc_i]`` for every block ``i`` with Dirichlet BCs. When
         ``g_nest`` is ``None``, reads boundary values directly from each block's
-        ``meshes[j].d_bc_values``.
+        ``meshes[j].d_bc_values``. Safe under MPI even when some ranks have zero local
+        BC DOFs in a block.
         """
         if self._extract_bc_kernel is None or self._sub_kernel is None:
             ctype = "float" if petsc_scalar_type() == "float32" else "double"
@@ -149,53 +157,113 @@ class BlockMatShell:
         b_vecs = b_nest.getNestSubVecs()
         g_vecs = g_nest.getNestSubVecs() if g_nest is not None else None
         n_blocks = len(self.meshes)
+        is_dist = comm_size(self.comm) > 1
+
+        # Find row/col HaloExchange handles for each block index (if MPI-distributed)
+        row_halos: list[Any | None] = [None] * n_blocks
+        col_halos: list[Any | None] = [None] * n_blocks
+        if is_dist:
+            for i in range(n_blocks):
+                for j in range(n_blocks):
+                    sh = self.sub_shells[i][j]
+                    if sh is not None:
+                        if row_halos[i] is None:
+                            row_halos[i] = sh._row_halo
+                        if col_halos[j] is None:
+                            col_halos[j] = sh._col_halo
 
         # 1. Extract g_{bc, j} (zero on interior, g on BC DOFs) for every block with BCs
         d_g_bc_list: list[Any | None] = [None] * n_blocks
+        g_bc_owned_vecs: list[Any | None] = [None] * n_blocks
         owned_tmp: list[Any] = []
+        owned_petsc_vecs: list[Any] = []
         try:
             for j, mesh_j in enumerate(self.meshes):
-                if mesh_j.d_bc_mask is None:
-                    continue
-                nj = mesh_j.total_dofs
-                d_g_bc = mesh_j.device.allocate(nj * mesh_j.dtype.itemsize, stream=self._stream)
-                owned_tmp.append(d_g_bc)
-                grid_j = (nj + 255) // 256
-                if g_vecs is not None:
-                    with petsc_vec_buffer(g_vecs[j], "r") as d_gj:
+                c_halo = col_halos[j]
+                if c_halo is not None:
+                    has_bc_j = c_halo.allreduce_any(mesh_j.d_bc_mask is not None)
+                    if not has_bc_j:
+                        continue
+                    g_bc_owned = c_halo.create_global_vec()
+                    owned_petsc_vecs.append(g_bc_owned)
+                    nj_owned = mesh_j.num_owned_total_dofs
+                    grid_j = (nj_owned + 255) // 256
+                    if mesh_j.d_bc_mask is not None and nj_owned > 0:
+                        with petsc_vec_buffer(g_bc_owned, "w") as d_g_bc:
+                            if g_vecs is not None:
+                                with petsc_vec_buffer(g_vecs[j], "r") as d_gj:
+                                    self._extract_bc_kernel.launch(
+                                        self._stream,
+                                        grid_j,
+                                        256,
+                                        np.int32(nj_owned),
+                                        mesh_j.d_bc_mask,
+                                        d_gj,
+                                        d_g_bc,
+                                    )
+                            elif mesh_j.d_bc_values is not None:
+                                self._extract_bc_kernel.launch(
+                                    self._stream,
+                                    grid_j,
+                                    256,
+                                    np.int32(nj_owned),
+                                    mesh_j.d_bc_mask,
+                                    mesh_j.d_bc_values,
+                                    d_g_bc,
+                                )
+                            else:
+                                g_bc_owned.zeroEntries()
+                    else:
+                        g_bc_owned.zeroEntries()
+                    g_bc_owned_vecs[j] = g_bc_owned
+                    # Forward-scatter owned BC values into a local vec so ghost BC DOFs match
+                    g_bc_loc = c_halo.create_local_vec()
+                    owned_petsc_vecs.append(g_bc_loc)
+                    c_halo.global_to_local(g_bc_owned, g_bc_loc)
+                    d_g_bc_list[j] = g_bc_loc
+                else:
+                    if mesh_j.d_bc_mask is None:
+                        continue
+                    nj = mesh_j.total_dofs
+                    d_g_bc = mesh_j.device.allocate(
+                        nj * mesh_j.dtype.itemsize, stream=self._stream
+                    )
+                    owned_tmp.append(d_g_bc)
+                    grid_j = (nj + 255) // 256
+                    if g_vecs is not None:
+                        with petsc_vec_buffer(g_vecs[j], "r") as d_gj:
+                            self._extract_bc_kernel.launch(
+                                self._stream,
+                                grid_j,
+                                256,
+                                np.int32(nj),
+                                mesh_j.d_bc_mask,
+                                d_gj,
+                                d_g_bc,
+                            )
+                    elif mesh_j.d_bc_values is not None:
                         self._extract_bc_kernel.launch(
                             self._stream,
                             grid_j,
                             256,
                             np.int32(nj),
                             mesh_j.d_bc_mask,
-                            d_gj,
+                            mesh_j.d_bc_values,
                             d_g_bc,
                         )
-                elif mesh_j.d_bc_values is not None:
-                    self._extract_bc_kernel.launch(
-                        self._stream,
-                        grid_j,
-                        256,
-                        np.int32(nj),
-                        mesh_j.d_bc_mask,
-                        mesh_j.d_bc_values,
-                        d_g_bc,
-                    )
-                else:
-                    d_g_bc.fill(0, stream=self._stream)
-                d_g_bc_list[j] = d_g_bc
+                    else:
+                        d_g_bc.fill(0, stream=self._stream)
+                    d_g_bc_list[j] = d_g_bc
 
             # 2. For each block row i, subtract sum_j A_{ij, raw} g_{bc, j} and set b_i[bc_i] = g_i
             for i, mesh_i in enumerate(self.meshes):
-                ni = mesh_i.total_dofs
-                grid_i = (ni + 255) // 256
-                d_tmp = mesh_i.device.allocate(ni * mesh_i.dtype.itemsize, stream=self._stream)
-                owned_tmp.append(d_tmp)
-                with petsc_vec_buffer(b_vecs[i], "rw") as d_bi:
+                r_halo = row_halos[i]
+                if r_halo is not None:
+                    tmp_owned = r_halo.create_global_vec()
+                    owned_petsc_vecs.append(tmp_owned)
                     for j, shell in enumerate(self.sub_shells[i]):
-                        d_g_bc_j = d_g_bc_list[j]
-                        if shell is None or d_g_bc_j is None:
+                        g_bc_loc_j = d_g_bc_list[j]
+                        if shell is None or g_bc_loc_j is None:
                             continue
                         mesh_j = self.meshes[j]
                         saved_mi = mesh_i.d_bc_mask
@@ -203,27 +271,79 @@ class BlockMatShell:
                         mesh_i.d_bc_mask = None
                         mesh_j.d_bc_mask = None
                         try:
-                            shell.action_op.apply_device(
-                                mesh_i,
-                                d_g_bc_j,
-                                d_tmp,
-                                stream=self._stream,
-                                coeff_buffers=shell._action_coeff_buffers,
-                                constants_buffer=shell._constants_buffer,
-                                zero_output=True,
-                                trial_mesh=None if (mesh_j is mesh_i) else mesh_j,
-                                trial_bc_mask=np.uint64(0),
-                                apply_bc_identity=False,
-                            )
+                            with (
+                                petsc_vec_buffer(g_bc_loc_j, "r") as d_gj_loc,
+                                petsc_vec_buffer(r_halo.y_local, "w") as d_yl,
+                            ):
+                                shell.action_op.apply_device(
+                                    mesh_i,
+                                    d_gj_loc,
+                                    d_yl,
+                                    stream=self._stream,
+                                    coeff_buffers=shell._action_coeff_buffers,
+                                    constants_buffer=shell._constants_buffer,
+                                    zero_output=True,
+                                    trial_mesh=None if (mesh_j is mesh_i) else mesh_j,
+                                    trial_bc_mask=np.uint64(0),
+                                    apply_bc_identity=False,
+                                )
                         finally:
                             mesh_i.d_bc_mask = saved_mi
                             mesh_j.d_bc_mask = saved_mj
-                        self._sub_kernel.launch(
-                            self._stream, grid_i, 256, np.int32(ni), d_tmp, d_bi
-                        )
-                    if mesh_i.d_bc_mask is not None and d_g_bc_list[i] is not None:
-                        mesh_i.apply_bc_values(d_bi, d_values=d_g_bc_list[i], stream=self._stream)
+                        r_halo.local_to_global_add(r_halo.y_local, tmp_owned, zero_output=True)
+                        b_vecs[i].axpy(-1.0, tmp_owned)
+                    g_own_i = g_bc_owned_vecs[i]
+                    if mesh_i.d_bc_mask is not None and g_own_i is not None:
+                        with (
+                            petsc_vec_buffer(b_vecs[i], "rw") as d_bi,
+                            petsc_vec_buffer(g_own_i, "r") as d_gi,
+                        ):
+                            mesh_i.apply_bc_values(
+                                d_bi, d_values=d_gi, owned_only=True, stream=self._stream
+                            )
+                else:
+                    ni = mesh_i.total_dofs
+                    grid_i = (ni + 255) // 256
+                    d_tmp = mesh_i.device.allocate(
+                        ni * mesh_i.dtype.itemsize, stream=self._stream
+                    )
+                    owned_tmp.append(d_tmp)
+                    with petsc_vec_buffer(b_vecs[i], "rw") as d_bi:
+                        for j, shell in enumerate(self.sub_shells[i]):
+                            d_g_bc_j = d_g_bc_list[j]
+                            if shell is None or d_g_bc_j is None:
+                                continue
+                            mesh_j = self.meshes[j]
+                            saved_mi = mesh_i.d_bc_mask
+                            saved_mj = mesh_j.d_bc_mask
+                            mesh_i.d_bc_mask = None
+                            mesh_j.d_bc_mask = None
+                            try:
+                                shell.action_op.apply_device(
+                                    mesh_i,
+                                    d_g_bc_j,
+                                    d_tmp,
+                                    stream=self._stream,
+                                    coeff_buffers=shell._action_coeff_buffers,
+                                    constants_buffer=shell._constants_buffer,
+                                    zero_output=True,
+                                    trial_mesh=None if (mesh_j is mesh_i) else mesh_j,
+                                    trial_bc_mask=np.uint64(0),
+                                    apply_bc_identity=False,
+                                )
+                            finally:
+                                mesh_i.d_bc_mask = saved_mi
+                                mesh_j.d_bc_mask = saved_mj
+                            self._sub_kernel.launch(
+                                self._stream, grid_i, 256, np.int32(ni), d_tmp, d_bi
+                            )
+                        if mesh_i.d_bc_mask is not None and d_g_bc_list[i] is not None:
+                            mesh_i.apply_bc_values(
+                                d_bi, d_values=d_g_bc_list[i], stream=self._stream
+                            )
         finally:
+            for v in owned_petsc_vecs:
+                v.destroy()
             for buf in owned_tmp:
                 buf.close()
 

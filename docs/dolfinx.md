@@ -131,9 +131,8 @@ with cdx.ts_problem(
 | `NonlinearProblem(F, u, ...)` | Context manager | End-to-end GPU nonlinear Newton–Krylov solve wrapping `SNESProblem` (default `pc_type="jacobi"`, `attach_block_jacobi()`, per-operator constants, and zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`). |
 | `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) for `PCFIELDSPLIT`. |
 | `p_multigrid(a_levels, spaces, bcs=...)` | `PMultigrid` | Matrix-free GPU $p$-multigrid V-cycle hierarchy from coarse-to-fine DOLFINx spaces. |
-| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians and per-operator constant tables on GPU. |
-| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, shift updates, and GPU `bc_updater`. |
-| `distributed_mat_shell(a, bcs=...)` | `DistributedMatShell` | MPI-parallel GPU linear operator overlapping ghost `VecScatter` with interior-cell kernels. |
+| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians and per-operator constant tables on GPU (serial & multi-GPU MPI). |
+| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, shift updates, and GPU `bc_updater` (serial & multi-GPU MPI). |
 | `function_to_cuda_vec` / `cuda_vec_to_function` | `PETSc.Vec` / `Function` | Explicit host↔GPU transfers at setup and I/O boundaries (with `u.x.scatter_forward()`). |
 | `sync_bcs_to_gpu` / `sync_function_to_device` | `None` | Push updated DOLFINx `DirichletBC`s or auxiliary `Function`s onto existing GPU buffers. |
 
@@ -143,12 +142,15 @@ with cdx.ts_problem(
 
 - **Supported elements**: All identity-mapped scalar, vector, and tensor Lagrange (`CG`) and Discontinuous Galerkin (`DG`) elements on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` (including curved isoparametric meshes). Because DOLFINx applies entity-orientation DOF permutations directly to `V.dofmap.list` for higher-order Lagrange elements at `FunctionSpace` construction time, `V.dofmap.list` maps directly onto `cufem.cufc`'s reference Basix tables with zero runtime permutation overhead.
 - **Explicit guards**: Non-identity Piola elements ($H(\text{div})$ Raviart–Thomas/BDM, $H(\text{curl})$ Nédélec) and monolithic `MixedElement` spaces raise clear `NotImplementedError`s (use separate `[V, Q]` spaces with `block_mat_shell`).
-- **MPI**: `mesh_from_dolfinx` slices strictly to locally owned cells (`topology.index_map(tdim).size_local`) and owned facets (`topology.index_map(fdim).size_local`), `assemble_scalar` reduces across `comm`, and `distributed_mat_shell` maps `V.dofmap.index_map` directly into `DistributedMatShell`. Single-rank builders (`mat_shell`, `LinearProblem`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`) raise `NotImplementedError` if called with `comm.size > 1`.
-- **Verification**: Run live equivalence tests in any DOLFINx environment via:
+- **MPI**: Every `cufem.dolfinx` builder (`LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`) supports both serial (`MPI.COMM_SELF`) and multi-rank MPI (`MPI.COMM_WORLD`) natively via PETSc's GPU-aware `VecScatter` (`HaloExchange`).
+  - **Device selection**: `device_id` defaults to `None` across all builders, resolving via `resolve_device_id(comm, device_id)` (queries `cuCtxGetDevice()` if a CUDA context is already active, else `local_rank % num_gpus`; pass an explicit `int` to override).
+  - **Interior facets (`dS`) under MPI**: Multi-rank DG/interior-facet forms require a mesh created with `dolfinx.mesh.GhostMode.shared_facet` so seam facets can read neighbor ghost cells (otherwise `mesh_from_dolfinx` raises `ValueError`).
+  - **Cross-space coefficients & localized BCs**: `extract_form_data` and `update_coefficients()` call `c.x.scatter_forward()` on auxiliary functions under MPI, and `lift_rhs()` is MPI-collective across all ranks even when some ranks have zero local Dirichlet BC DOFs.
+- **Verification**: Run live serial and 2-rank MPI equivalence tests in any DOLFINx environment via:
   ```bash
-  pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py
+  pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py tests/correctness/test_dolfinx_mpi.py
   ```
-- **Example**: See [examples/dolfinx_poisson_gpu.py](../examples/dolfinx_poisson_gpu.py) for a complete 2D/3D advection-diffusion-reaction example with `MeshTags`, DG0 coefficients, vector/scalar `Constant`s, inhomogeneous `DirichletBC`s, optional `--verify` against `dolfinx.fem.petsc` (LU), and optional XDMF export.
+- **Example**: See [examples/dolfinx_poisson_gpu.py](../examples/dolfinx_poisson_gpu.py) for a complete serial & MPI 2D/3D advection-diffusion-reaction example with `MeshTags`, DG0 coefficients, vector/scalar `Constant`s, inhomogeneous `DirichletBC`s, optional `--verify` against `dolfinx.fem.petsc`, and optional XDMF export.
 
 ---
 

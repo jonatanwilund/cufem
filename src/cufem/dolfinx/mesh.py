@@ -11,6 +11,7 @@ import numpy as np
 import numpy.typing as npt
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
+from cufem.petsc.vec_interop import comm_size, resolve_device_id
 from cufem.runtime.mesh_gpu import MeshGPU
 
 
@@ -102,6 +103,11 @@ def extract_exterior_facets(
             cand = np.arange(n_owned_facets, dtype=np.int32)
     else:
         cand = np.asarray(entities, dtype=np.int32).ravel()
+        if _is_dolfinx_object(topology) and cand.size > 0:
+            import dolfinx.mesh as dmesh
+
+            ext_all = np.asarray(dmesh.exterior_facet_indices(topology), dtype=np.int32)
+            cand = np.intersect1d(cand, ext_all, assume_unique=False)
 
     pairs: list[tuple[int, int]] = []
     for f_raw in cand:
@@ -329,14 +335,16 @@ def mesh_from_dolfinx(
     required_exterior_facet_tags: Iterable[int] = (),
     required_interior_facet_tags: Iterable[int] = (),
     scalar_type: ScalarTypeName | None = None,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> MeshGPU:
     """Build a GPU-resident ``MeshGPU`` from a DOLFINx ``FunctionSpace``.
 
     Extracts:
       - Physical vertex coordinates sliced to ``(num_nodes, gdim)``,
-      - Owned-cell geometry and function-space DOF maps (matching DOLFINx's blocked layout
-        and pre-permuted higher-order Lagrange orientations),
+      - Owned-cell (and ghost-cell when interior facets ``dS`` are requested) geometry and
+        function-space DOF maps (matching DOLFINx's blocked layout and pre-permuted
+        higher-order Lagrange orientations),
+      - Global DOF indices and owned counts for MPI-parallel execution,
       - Optional exterior (``ds``) and interior (``dS``) facet entity tables,
       - Optional cell/facet ``MeshTags`` subdomains,
       - Optional Dirichlet BC masks and boundary values.
@@ -344,23 +352,51 @@ def mesh_from_dolfinx(
     _validate_function_space(V)
 
     msh = V.mesh
+    comm = getattr(msh, "comm", None)
+    n_ranks = comm_size(comm)
+    resolved_device_id = resolve_device_id(comm, device_id)
+
     topology = msh.topology
     geometry = msh.geometry
     tdim = int(topology.dim)
     gdim = int(geometry.dim)
-    n_owned_cells = int(topology.index_map(tdim).size_local)
+    cell_imap = topology.index_map(tdim)
+    n_owned_cells = int(cell_imap.size_local)
+    n_ghost_cells = int(cell_imap.num_ghosts)
+
+    needs_int = bool(include_interior_facets or required_interior_facet_tags)
+    if n_ranks > 1 and needs_int:
+        total_ghost_cells = (
+            int(comm.allreduce(n_ghost_cells))
+            if comm is not None and hasattr(comm, "allreduce")
+            else n_ghost_cells
+        )
+        if total_ghost_cells == 0:
+            raise ValueError(
+                "Interior facet (dS) integrals under multi-rank MPI require a mesh created with "
+                "dolfinx.mesh.GhostMode.shared_facet so seam facets can access neighbor cells."
+            )
+
+    n_slice_cells = (n_owned_cells + n_ghost_cells) if needs_int else n_owned_cells
 
     st = _infer_scalar_type(V, scalar_type)
     np_dtype = np.float32 if st == "float32" else np.float64
 
     coords = np.ascontiguousarray(geometry.x[:, :gdim], dtype=np_dtype)
     raw_geom_dm = geometry.dofmaps[0] if hasattr(geometry, "dofmaps") else geometry.dofmap
-    coord_dofmap = np.ascontiguousarray(raw_geom_dm[:n_owned_cells], dtype=np.int32)
-    test_dofmap = np.ascontiguousarray(V.dofmap.list[:n_owned_cells], dtype=np.int32)
+    coord_dofmap = np.ascontiguousarray(raw_geom_dm[:n_slice_cells], dtype=np.int32)
+    test_dofmap = np.ascontiguousarray(V.dofmap.list[:n_slice_cells], dtype=np.int32)
 
     imap = V.dofmap.index_map
-    num_scalar_dofs = int(imap.size_local) + int(imap.num_ghosts)
+    n_owned_scalar_dofs = int(imap.size_local)
+    num_scalar_dofs = n_owned_scalar_dofs + int(imap.num_ghosts)
     bs = int(V.dofmap.bs)
+    global_dof_indices: npt.NDArray[np.int64] | None = None
+    if n_ranks > 1:
+        r_start, r_end = imap.local_range
+        owned_global = np.arange(int(r_start), int(r_end), dtype=np.int64)
+        ghost_global = np.asarray(imap.ghosts, dtype=np.int64)
+        global_dof_indices = np.concatenate([owned_global, ghost_global])
 
     bc_data = extract_bcs(V, bcs, dtype=np_dtype)
 
@@ -369,11 +405,14 @@ def mesh_from_dolfinx(
         coord_dofmap,
         test_dofmap,
         num_dofs=num_scalar_dofs,
+        num_owned_cells=n_owned_cells,
+        num_owned_dofs=n_owned_scalar_dofs,
+        global_dof_indices=global_dof_indices,
         block_size=bs,
         bc_dofs=bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
         bc_values=bc_data.values,
         scalar_type=st,
-        device_id=device_id,
+        device_id=resolved_device_id,
     )
 
     try:

@@ -11,6 +11,7 @@ import ufl
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName, cpp_scalar_type
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel
+from cufem.petsc._halo import HaloExchange
 from cufem.petsc.vec_interop import (
     _import_petsc,
     get_petsc_stream,
@@ -165,6 +166,8 @@ class BlockJacobiPC:
         bilinear_form: ufl.Form,
         mesh: MeshGPU,
         *,
+        comm: Any | None = None,
+        halo: HaloExchange | None = None,
         coeff_buffers: dict[int, Any] | None = None,
         coeff_dofmaps: dict[int, Any] | None = None,
         constants_buffer: Any | None = None,
@@ -183,6 +186,8 @@ class BlockJacobiPC:
         self.mesh = mesh
         self.block_size = mesh.block_size
         self.scalar_type = scalar_type
+        self.comm = comm
+        self._halo = halo
         self._stream = get_petsc_stream()
         self._state_vec_getter = state_vec_getter
         self._dynamic_vecs_getter = dynamic_vecs_getter
@@ -203,13 +208,24 @@ class BlockJacobiPC:
         self._constants_buf = constants_buffer
         self._bound_bdiag: BoundOperator | None = None
 
-        # Allocate persistent GPU block-diagonal buffer: num_scalar_dofs * b * b scalars
-        n_sc = mesh.num_scalar_dofs
+        # Allocate persistent GPU block-diagonal buffer: owned (MPI) or total scalar DOFs
         b = self.block_size
-        self._n_scalar = n_sc
-        self._d_blocks = mesh.device.allocate(
-            n_sc * b * b * mesh.dtype.itemsize, stream=self._stream
-        )
+        n_sc_owned = mesh.num_owned_scalar_dofs
+        self._n_scalar = n_sc_owned
+        self._blocks_owned_vec: Any | None = None
+        self._blocks_local_vec: Any | None = None
+        self._block_scatter: Any | None = None
+        self._d_blocks: Any | None = None
+        if halo is not None:
+            (
+                self._blocks_owned_vec,
+                self._blocks_local_vec,
+                self._block_scatter,
+            ) = halo.create_block_scatter(b * b)
+        else:
+            self._d_blocks = mesh.device.allocate(
+                n_sc_owned * b * b * mesh.dtype.itemsize, stream=self._stream
+            )
 
         # Compile batched invert & apply kernels
         src = _generate_block_jacobi_kernels(b, scalar_type)
@@ -229,9 +245,9 @@ class BlockJacobiPC:
             block_size=256,
             warn_on_spills=False,
         )
-        self._inv_cfg = self._invert_ker.get_launch_config((n_sc + 127) // 128, 128)
-        self._app_cfg = self._apply_ker.get_launch_config((n_sc + 255) // 256, 256)
-        self._n_sc_arg = np.int32(n_sc)
+        self._inv_cfg = self._invert_ker.get_launch_config((n_sc_owned + 127) // 128, 128)
+        self._app_cfg = self._apply_ker.get_launch_config((n_sc_owned + 255) // 256, 256)
+        self._n_sc_arg = np.int32(n_sc_owned)
         self._cc = _import_cuda_core()
         self._last_mat_state: int = -1
         self._inv_scale: float = 1.0
@@ -265,7 +281,7 @@ class BlockJacobiPC:
                 coeff_buffers=self._coeff_bufs,
                 coeff_dofmaps=self._coeff_dms or None,
                 constants_buffer=self._constants_buf,
-                apply_bc_identity=True,
+                apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
             )
         return self._bound_bdiag
@@ -278,58 +294,136 @@ class BlockJacobiPC:
 
         bound = self._get_bound()
         dyn_vecs = self._resolve_dynamic_vecs()
-        if dyn_vecs:
-            handles: list[tuple[int, Any, Any]] = []
-            try:
-                for idx, vec in dyn_vecs.items():
-                    handles.append((idx, vec, vec.getCUDAHandle("r")))
-                cptrs = {idx: int(h) for idx, _, h in handles}
-                bound.launch(
-                    self._stream,
-                    y_ptr=self._d_blocks,
-                    coeff_ptrs=cptrs,
-                    zero_output=True,
-                )
-            finally:
-                for _, vec, h in reversed(handles):
-                    vec.restoreCUDAHandle(h, "r")
-        else:
-            bound.launch(self._stream, y_ptr=self._d_blocks, zero_output=True)
 
-        self._cc.launch(
-            self._stream,
-            self._inv_cfg,
-            self._invert_ker.kernel,
-            self._n_sc_arg,
-            self._d_blocks,
-        )
+        def _launch_bdiag(y_ptr: Any) -> None:
+            if dyn_vecs:
+                handles: list[tuple[int, Any, Any]] = []
+                try:
+                    for idx, vec in dyn_vecs.items():
+                        handles.append((idx, vec, vec.getCUDAHandle("r")))
+                    cptrs = {idx: int(h) for idx, _, h in handles}
+                    bound.launch(
+                        self._stream,
+                        y_ptr=y_ptr,
+                        coeff_ptrs=cptrs,
+                        zero_output=True,
+                    )
+                finally:
+                    for _, vec, h in reversed(handles):
+                        vec.restoreCUDAHandle(h, "r")
+            else:
+                bound.launch(self._stream, y_ptr=y_ptr, zero_output=True)
+
+        if self._halo is not None:
+            PETSc = _import_petsc()
+            assert self._blocks_local_vec is not None
+            assert self._blocks_owned_vec is not None
+            assert self._block_scatter is not None
+            hl = self._blocks_local_vec.getCUDAHandle("w")
+            try:
+                _launch_bdiag(int(hl))
+            finally:
+                self._blocks_local_vec.restoreCUDAHandle(hl, "w")
+
+            self._blocks_owned_vec.zeroEntries()
+            self._block_scatter.scatter(
+                self._blocks_local_vec,
+                self._blocks_owned_vec,
+                PETSc.InsertMode.ADD_VALUES,
+                PETSc.ScatterMode.REVERSE,
+            )
+            if self._n_scalar > 0:
+                ho = self._blocks_owned_vec.getCUDAHandle("rw")
+                try:
+                    if self.mesh.d_bc_mask is not None:
+                        bc_ker = self.block_diag_op._get_bc_helper("block_diagonal")
+                        bc_grid = (self._n_scalar + 255) // 256
+                        bc_ker.launch(
+                            self._stream,
+                            bc_grid,
+                            256,
+                            self._n_sc_arg,
+                            np.int32(self.block_size),
+                            self.mesh.d_bc_mask,
+                            np.uint64(int(ho)),
+                        )
+                    self._cc.launch(
+                        self._stream,
+                        self._inv_cfg,
+                        self._invert_ker.kernel,
+                        self._n_sc_arg,
+                        np.uint64(int(ho)),
+                    )
+                finally:
+                    self._blocks_owned_vec.restoreCUDAHandle(ho, "rw")
+        else:
+            _launch_bdiag(self._d_blocks)
+            self._cc.launch(
+                self._stream,
+                self._inv_cfg,
+                self._invert_ker.kernel,
+                self._n_sc_arg,
+                self._d_blocks,
+            )
         self._last_mat_state = state
 
     def _apply(self, x: Any, y: Any) -> None:
         validate_cuda_vec(x)
         validate_cuda_vec(y)
-        hx = x.getCUDAHandle("r")
-        hy = y.getCUDAHandle("w")
-        try:
-            self._cc.launch(
-                self._stream,
-                self._app_cfg,
-                self._apply_ker.kernel,
-                self._n_sc_arg,
-                self._d_blocks,
-                np.uint64(int(hx)),
-                np.uint64(int(hy)),
-            )
-        finally:
-            y.restoreCUDAHandle(hy, "w")
-            x.restoreCUDAHandle(hx, "r")
+        if self._n_scalar == 0:
+            return
+        if self._blocks_owned_vec is not None:
+            hb = self._blocks_owned_vec.getCUDAHandle("r")
+            hx = x.getCUDAHandle("r")
+            hy = y.getCUDAHandle("w")
+            try:
+                self._cc.launch(
+                    self._stream,
+                    self._app_cfg,
+                    self._apply_ker.kernel,
+                    self._n_sc_arg,
+                    np.uint64(int(hb)),
+                    np.uint64(int(hx)),
+                    np.uint64(int(hy)),
+                )
+            finally:
+                y.restoreCUDAHandle(hy, "w")
+                x.restoreCUDAHandle(hx, "r")
+                self._blocks_owned_vec.restoreCUDAHandle(hb, "r")
+        else:
+            hx = x.getCUDAHandle("r")
+            hy = y.getCUDAHandle("w")
+            try:
+                self._cc.launch(
+                    self._stream,
+                    self._app_cfg,
+                    self._apply_ker.kernel,
+                    self._n_sc_arg,
+                    self._d_blocks,
+                    np.uint64(int(hx)),
+                    np.uint64(int(hy)),
+                )
+            finally:
+                y.restoreCUDAHandle(hy, "w")
+                x.restoreCUDAHandle(hx, "r")
         if self._inv_scale != 1.0:
             y.scale(self._inv_scale)
 
     def destroy(self) -> None:
         if self._destroyed:
             return
-        self._d_blocks.close()
+        if self._block_scatter is not None:
+            self._block_scatter.destroy()
+            self._block_scatter = None
+        if self._blocks_owned_vec is not None:
+            self._blocks_owned_vec.destroy()
+            self._blocks_owned_vec = None
+        if self._blocks_local_vec is not None:
+            self._blocks_local_vec.destroy()
+            self._blocks_local_vec = None
+        if self._d_blocks is not None:
+            self._d_blocks.close()
+            self._d_blocks = None
         self._destroyed = True
 
     def __enter__(self) -> BlockJacobiPC:

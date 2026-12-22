@@ -44,9 +44,9 @@ User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
        subdomain-tagged entity sets (dx/ds/dS), and Dirichlet BC masks/values
      • BoundOperator pre-packs CUDA launch args for minimal Python dispatch overhead
      • CapturedOperatorGraph records multi-stage operators as CUDA Graphs
-     • Zero-copy VECCUDA wrappers: MatShell (KSP), SNESProblem (SNES),
-       TSProblem (TS), BlockJacobiPC, BlockMatShell (MatNest),
-       PMultigrid (PCMG), DistributedMatShell (MPI overlap)
+     • Zero-copy VECCUDA wrappers (unified serial & multi-GPU MPI via PETSc VecScatter):
+       MatShell (KSP), SNESProblem (SNES), TSProblem (TS), BlockJacobiPC,
+       BlockMatShell (MatNest), PMultigrid (PCMG)
 ```
 
 ---
@@ -105,19 +105,19 @@ cufem/
 │   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner + disk cache
 │   ├── petsc/
 │   │   ├── _constants.py           # Shared per-operator GPU constant buffer table (SNES/TS)
-│   │   ├── vec_interop.py          # Zero-copy PETSc VECCUDA getCUDAHandle / stream interop
+│   │   ├── _halo.py                # Shared GPU PETSc VecScatter halo exchange (MPI)
+│   │   ├── vec_interop.py          # Zero-copy PETSc VECCUDA getCUDAHandle / stream / device interop
 │   │   ├── matshell.py             # MatShell (KSP: mult, multAdd, multTranspose, getDiagonal, lift_rhs, update_*)
-│   │   ├── snes.py                 # SNESProblem (GPU-resident Newton-Krylov SNES)
-│   │   ├── ts.py                   # TSProblem (GPU-resident implicit & IMEX PETSc TS)
-│   │   ├── block_jacobi.py         # BlockJacobiPC (nodal b×b block-diagonal PC)
-│   │   ├── block_matshell.py       # BlockMatShell (mixed-space MatNest / PCFIELDSPLIT)
-│   │   ├── pmultigrid.py           # PMultigrid & PTransferMat (GPU p-multigrid)
-│   │   └── ghost_scatter.py        # DistributedMatShell + interior/boundary MPI overlap
+│   │   ├── snes.py                 # SNESProblem (GPU-resident Newton-Krylov SNES, serial & MPI)
+│   │   ├── ts.py                   # TSProblem (GPU-resident implicit & IMEX PETSc TS, serial & MPI)
+│   │   ├── block_jacobi.py         # BlockJacobiPC (nodal b×b block-diagonal PC, serial & MPI)
+│   │   ├── block_matshell.py       # BlockMatShell (mixed-space MatNest / PCFIELDSPLIT, serial & MPI)
+│   │   └── pmultigrid.py           # PMultigrid & PTransferMat (GPU p-multigrid, serial & MPI)
 │   └── dolfinx/                    # Optional DOLFINx adapter (zero import impact on cufem core)
 │       ├── mesh.py                 # mesh_from_dolfinx, facets, MeshTags, DirichletBC extraction
 │       ├── vectors.py              # function_to_cuda_vec, cuda_vec_to_function, GPU BC sync
 │       ├── forms.py                # Auto-discovery of Function coeffs, dofmaps, Constants, MeshTags
-│       └── solvers.py              # LinearProblem, NonlinearProblem, mat_shell, assemble_*, snes/ts/block/pmg/dist
+│       └── solvers.py              # LinearProblem, NonlinearProblem, mat_shell, assemble_*, snes/ts/block/pmg
 ├── tests/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
@@ -156,17 +156,17 @@ cufem/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 269 Tests + Live DOLFINx 0.11 + `compute-sanitizer`)
+### Implemented (Verified with 272 Tests + Live 2-Rank MPI DOLFINx 0.11 + `compute-sanitizer`)
 - Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, cross-space coefficient DOF maps, and UFL geometric quantities (`CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, including non-affine quads/hexes and restricted `dS` usage) — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
-- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `warm_start` & zero-reallocation `update_*`, `NonlinearProblem` with `attach_block_jacobi` & zero-reallocation `update_*`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, `distributed_mat_shell`, and explicit `Function` ↔ `VECCUDA` transfers; see [dolfinx.md](./dolfinx.md)).
-- Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, `MatShell.lift_rhs`, `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
+- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `warm_start` & zero-reallocation `update_*`, `NonlinearProblem` with `attach_block_jacobi` & zero-reallocation `update_*`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and explicit `Function` ↔ `VECCUDA` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
+- Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full, owned/ghost-aware via `d_owned_bc_indices`) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, MPI-collective `MatShell.lift_rhs` / `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
-- Full GPU-resident PETSc stack: `MatShell`, `SNESProblem`, `TSProblem` (with `autotune=True`), `BlockJacobiPC`, `BlockMatShell`, `PMultigrid`, `DistributedMatShell`, and `CapturedOperatorGraph`.
+- Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell`, `SNESProblem`, `TSProblem` (with `autotune=True`), `BlockJacobiPC`, `BlockMatShell`, `PMultigrid`, and `CapturedOperatorGraph`.
 - End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
 
 ### Potential Future Extensions
-- Full MPI-distributed `SNESProblem`, `TSProblem`, and `BlockMatShell` (Milestone 3).
+- Optional dual-stream interior/boundary cell overlap if profiling large multi-node GPU runs shows latency-bound `VecScatter` waits.
 - Optional thin C/C++ PETSc `MatShell` callback shim for eliminating the remaining ~10–15 μs Python callback overhead on tiny meshes.
 - $H(\text{div})$ (Raviart–Thomas) and $H(\text{curl})$ (Nédélec) covariant/contravariant Piola pullbacks.
 - ILP-based DAG instruction scheduling for very large 3D nonlinear constitutive laws (e.g., compressible Navier–Stokes / hyperelasticity).

@@ -14,10 +14,12 @@ from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._constants import _const_flat_size, _ConstantTable
+from cufem.petsc._halo import HaloExchange
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.matshell import _operator_total_flops
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    comm_size,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
@@ -143,10 +145,19 @@ class SNESProblem:
         self._jac_state_idx = self._find_coeff_index(self.jac_action_op, state)
         self._diag_state_idx = self._find_coeff_index(self.jac_diag_op, state)
 
+        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
+        self._halo: HaloExchange | None = (
+            HaloExchange(mesh, self.comm, stream=self._stream)
+            if comm_size(self.comm) > 1
+            else None
+        )
+
         # Persistent GPU buffers (state snapshot for Jacobian, BC values g, aux coeffs/consts)
         self._owned_buffers: list[Any] = []
-        self._u_jac_vec = create_cuda_vec(
-            mesh.total_dofs, comm=self.comm, block_size=mesh.block_size
+        self._u_jac_vec = (
+            self._halo.create_local_vec()
+            if self._halo is not None
+            else create_cuda_vec(mesh.total_dofs, comm=self.comm, block_size=mesh.block_size)
         )
         self._u_jac_vec.set(0.0)
 
@@ -253,15 +264,19 @@ class SNESProblem:
         )
 
         # Build PETSc Jacobian MATPYTHON (VECCUDA)
-        n = mesh.total_dofs
+        n_owned = mesh.num_owned_total_dofs
         self._jac_ctx = _SNESJacContext(self)
-        self._jac_mat = PETSc.Mat().createPython(((n, None), (n, None)), comm=self.comm)
+        self._jac_mat = PETSc.Mat().createPython(((n_owned, None), (n_owned, None)), comm=self.comm)
         self._jac_mat.setPythonContext(self._jac_ctx)
         self._jac_mat.setVecType(PETSc.Vec.Type.CUDA)
         self._jac_mat.setUp()
 
         # Build PETSc SNES wired to GPU residual & matrix-free Jacobian
-        self._r_vec = create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
+        self._r_vec = (
+            self._halo.create_global_vec()
+            if self._halo is not None
+            else create_cuda_vec(n_owned, comm=self.comm, block_size=mesh.block_size)
+        )
         self._snes = PETSc.SNES().create(comm=self.comm)
         self._snes.setFunction(self._eval_residual, self._r_vec)
         self._snes.setJacobian(self._update_jacobian, self._jac_mat, self._jac_mat)
@@ -274,11 +289,11 @@ class SNESProblem:
         self._jac_flops = _operator_total_flops(self.jac_action_op, mesh)
         self._diag_flops = _operator_total_flops(self.jac_diag_op, mesh)
         self._bc_res_cfg = (
-            self._bc_res_kernel.get_launch_config((n + 255) // 256, 256)
-            if mesh.d_bc_mask is not None
+            self._bc_res_kernel.get_launch_config((n_owned + 255) // 256, 256)
+            if mesh.d_bc_mask is not None and n_owned > 0
             else None
         )
-        self._bc_res_n = np.int32(n)
+        self._bc_res_n = np.int32(n_owned)
         self._block_jacobi_pc: BlockJacobiPC | None = None
         self._destroyed = False
 
@@ -288,6 +303,8 @@ class SNESProblem:
             bj = BlockJacobiPC(
                 self._jac_form,
                 self.mesh,
+                comm=self.comm,
+                halo=self._halo,
                 constants_buffer=None if self._const_table is not None else self._constants_buf,
                 max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
@@ -346,7 +363,7 @@ class SNESProblem:
                 coeff_buffers=self._jac_coeff_bufs,
                 coeff_dofmaps=self._jac_coeff_dms or None,
                 constants_buffer=self._jac_const_buf,
-                apply_bc_identity=True,
+                apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
             )
         return self._bound_jac
@@ -359,7 +376,7 @@ class SNESProblem:
                 coeff_buffers=self._diag_coeff_bufs,
                 coeff_dofmaps=self._diag_coeff_dms or None,
                 constants_buffer=self._diag_const_buf,
-                apply_bc_identity=True,
+                apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
             )
         return self._bound_diag
@@ -380,6 +397,8 @@ class SNESProblem:
         return self._jac_mat
 
     def create_vec(self) -> Any:
+        if self._halo is not None:
+            return self._halo.create_global_vec()
         return create_cuda_vec(
             self.mesh.total_dofs, comm=self.comm, block_size=self.mesh.block_size
         )
@@ -395,13 +414,21 @@ class SNESProblem:
         return self._d_g_bc
 
     def update_g_bc(self, g_bc: npt.NDArray[Any], *, sync: bool = True) -> None:
-        """Update Dirichlet BC values ``g`` on GPU (compact or full length)."""
+        """Update Dirichlet BC values ``g`` on GPU (compact, owned, or full local length)."""
         arr = np.ascontiguousarray(g_bc, dtype=self.mesh.dtype).ravel()
         dst = self._ensure_owned_g_bc()
         cc = _import_cuda_core()
         if arr.size == self.mesh.total_dofs:
             hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
             dst.copy_from(hbuf, stream=self._stream)
+        elif arr.size == self.mesh.num_owned_total_dofs:
+            if arr.nbytes > 0:
+                sub = cc.Buffer.from_handle(int(dst.handle), arr.nbytes)
+                try:
+                    hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+                    sub.copy_from(hbuf, stream=self._stream)
+                finally:
+                    sub.close()
         elif arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
             if self._d_g_bc_compact is None:
                 self._d_g_bc_compact = self.mesh.device.allocate(
@@ -423,7 +450,8 @@ class SNESProblem:
             )
         else:
             raise ValueError(
-                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs} "
+                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs}, "
+                f"num_owned_total_dofs={self.mesh.num_owned_total_dofs}, "
                 f"or total_dofs={self.mesh.total_dofs}."
             )
         if sync:
@@ -457,7 +485,9 @@ class SNESProblem:
         if vals is None:
             return
         with petsc_vec_buffer(u_vec, "rw") as d_u:
-            self.mesh.apply_bc_values(d_u, d_values=vals, stream=self._stream)
+            self.mesh.apply_bc_values(
+                d_u, d_values=vals, owned_only=(self._halo is not None), stream=self._stream
+            )
 
     def get_coefficient_buffer(self, key: int | ufl.Coefficient) -> Any:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``key``."""
@@ -557,34 +587,70 @@ class SNESProblem:
         validate_cuda_vec(u_vec)
         validate_cuda_vec(f_vec)
         bound = self._get_bound_res()
-        hu = u_vec.getCUDAHandle("r")
-        hf = f_vec.getCUDAHandle("w")
-        try:
-            u_ptr = int(hu)
-            f_ptr = int(hf)
-            cptrs = {self._res_state_idx: u_ptr} if self._res_state_idx is not None else None
-            bound.launch(self._stream, y_ptr=f_ptr, coeff_ptrs=cptrs, zero_output=True)
+        if self._halo is not None:
+            u_loc = self._halo.global_to_local(u_vec)
+            y_loc = self._halo.y_local
+            hu = u_loc.getCUDAHandle("r")
+            hy = y_loc.getCUDAHandle("w")
+            try:
+                cptrs = (
+                    {self._res_state_idx: int(hu)} if self._res_state_idx is not None else None
+                )
+                bound.launch(self._stream, y_ptr=int(hy), coeff_ptrs=cptrs, zero_output=True)
+            finally:
+                y_loc.restoreCUDAHandle(hy, "w")
+                u_loc.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, f_vec, zero_output=True)
             if self._bc_res_cfg is not None:
                 cc = _import_cuda_core()
-                cc.launch(
-                    self._stream,
-                    self._bc_res_cfg,
-                    self._bc_res_kernel.kernel,
-                    self._bc_res_n,
-                    self.mesh.d_bc_mask,
-                    np.uint64(u_ptr),
-                    self._bc_res_g,
-                    np.uint64(f_ptr),
-                )
-        finally:
-            f_vec.restoreCUDAHandle(hf, "w")
-            u_vec.restoreCUDAHandle(hu, "r")
+                hu_own = u_vec.getCUDAHandle("r")
+                hf_own = f_vec.getCUDAHandle("rw")
+                try:
+                    cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_bc_mask,
+                        np.uint64(int(hu_own)),
+                        self._bc_res_g,
+                        np.uint64(int(hf_own)),
+                    )
+                finally:
+                    f_vec.restoreCUDAHandle(hf_own, "rw")
+                    u_vec.restoreCUDAHandle(hu_own, "r")
+        else:
+            hu = u_vec.getCUDAHandle("r")
+            hf = f_vec.getCUDAHandle("w")
+            try:
+                u_ptr = int(hu)
+                f_ptr = int(hf)
+                cptrs = {self._res_state_idx: u_ptr} if self._res_state_idx is not None else None
+                bound.launch(self._stream, y_ptr=f_ptr, coeff_ptrs=cptrs, zero_output=True)
+                if self._bc_res_cfg is not None:
+                    cc = _import_cuda_core()
+                    cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_bc_mask,
+                        np.uint64(u_ptr),
+                        self._bc_res_g,
+                        np.uint64(f_ptr),
+                    )
+            finally:
+                f_vec.restoreCUDAHandle(hf, "w")
+                u_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._res_flops)
 
     def _update_jacobian(self, snes: Any, u_vec: Any, J: Any, P: Any) -> None:
-        # Pure GPU-to-GPU copy of current Newton iterate u -> _u_jac_vec, and bump PETSc Mat
-        # object state so PCJACOBI / Chebyshev / BlockJacobiPC refresh their preconditioner!
-        u_vec.copy(self._u_jac_vec)
+        # Pure GPU-to-GPU copy/scatter of current Newton iterate u -> _u_jac_vec, and bump PETSc
+        # Mat object state so PCJACOBI / Chebyshev / BlockJacobiPC refresh their preconditioner!
+        if self._halo is not None:
+            self._halo.global_to_local(u_vec, self._u_jac_vec)
+        else:
+            u_vec.copy(self._u_jac_vec)
         self._jac_mat.stateIncrease()
 
     def _jac_mult(self, dx_vec: Any, y_vec: Any) -> None:
@@ -592,36 +658,89 @@ class SNESProblem:
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
         bound = self._get_bound_jac()
-        hu = self._u_jac_vec.getCUDAHandle("r")
-        hdx = dx_vec.getCUDAHandle("r")
-        hy = y_vec.getCUDAHandle("w")
-        try:
-            cptrs = {self._jac_state_idx: int(hu)} if self._jac_state_idx is not None else None
-            bound.launch(
-                self._stream,
-                x_ptr=int(hdx),
-                y_ptr=int(hy),
-                coeff_ptrs=cptrs,
-                zero_output=True,
-            )
-        finally:
-            y_vec.restoreCUDAHandle(hy, "w")
-            dx_vec.restoreCUDAHandle(hdx, "r")
-            self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        if self._halo is not None:
+            dx_loc = self._halo.global_to_local(dx_vec)
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r")
+            hdx = dx_loc.getCUDAHandle("r")
+            hy = y_loc.getCUDAHandle("w")
+            try:
+                cptrs = {self._jac_state_idx: int(hu)} if self._jac_state_idx is not None else None
+                bound.launch(
+                    self._stream,
+                    x_ptr=int(hdx),
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs,
+                    zero_output=True,
+                )
+            finally:
+                y_loc.restoreCUDAHandle(hy, "w")
+                dx_loc.restoreCUDAHandle(hdx, "r")
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.jac_action_op._get_bc_helper("set")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "rw") as d_y:
+                    ker.launch(
+                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_dx, d_y
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r")
+            hdx = dx_vec.getCUDAHandle("r")
+            hy = y_vec.getCUDAHandle("w")
+            try:
+                cptrs = {self._jac_state_idx: int(hu)} if self._jac_state_idx is not None else None
+                bound.launch(
+                    self._stream,
+                    x_ptr=int(hdx),
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs,
+                    zero_output=True,
+                )
+            finally:
+                y_vec.restoreCUDAHandle(hy, "w")
+                dx_vec.restoreCUDAHandle(hdx, "r")
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._jac_flops)
 
     def _jac_diagonal(self, d_vec: Any) -> None:
         PETSc = _import_petsc()
         validate_cuda_vec(d_vec)
         bound = self._get_bound_diag()
-        hu = self._u_jac_vec.getCUDAHandle("r")
-        hd = d_vec.getCUDAHandle("w")
-        try:
-            cptrs = {self._diag_state_idx: int(hu)} if self._diag_state_idx is not None else None
-            bound.launch(self._stream, y_ptr=int(hd), coeff_ptrs=cptrs, zero_output=True)
-        finally:
-            d_vec.restoreCUDAHandle(hd, "w")
-            self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        if self._halo is not None:
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r")
+            hd = y_loc.getCUDAHandle("w")
+            try:
+                cptrs = (
+                    {self._diag_state_idx: int(hu)} if self._diag_state_idx is not None else None
+                )
+                bound.launch(self._stream, y_ptr=int(hd), coeff_ptrs=cptrs, zero_output=True)
+            finally:
+                y_loc.restoreCUDAHandle(hd, "w")
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.jac_diag_op._get_bc_helper("diagonal")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(d_vec, "rw") as d_owned:
+                    ker.launch(
+                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_owned
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r")
+            hd = d_vec.getCUDAHandle("w")
+            try:
+                cptrs = (
+                    {self._diag_state_idx: int(hu)} if self._diag_state_idx is not None else None
+                )
+                bound.launch(self._stream, y_ptr=int(hd), coeff_ptrs=cptrs, zero_output=True)
+            finally:
+                d_vec.restoreCUDAHandle(hd, "w")
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._diag_flops)
 
     def evaluate_residual(self, u_vec: Any, f_vec: Any) -> None:
@@ -630,7 +749,10 @@ class SNESProblem:
 
     def evaluate_jacobian_action(self, u_vec: Any, dx_vec: Any, y_vec: Any) -> None:
         """Directly evaluate ``J(u) * dx`` on GPU (convenience helper for Taylor verification)."""
-        u_vec.copy(self._u_jac_vec)
+        if self._halo is not None:
+            self._halo.global_to_local(u_vec, self._u_jac_vec)
+        else:
+            u_vec.copy(self._u_jac_vec)
         self._jac_mult(dx_vec, y_vec)
 
     def destroy(self) -> None:
@@ -643,6 +765,9 @@ class SNESProblem:
         self._jac_mat.destroy()
         self._r_vec.destroy()
         self._u_jac_vec.destroy()
+        if self._halo is not None:
+            self._halo.destroy()
+            self._halo = None
         if self._const_table is not None:
             self._const_table.destroy()
             self._const_table = None

@@ -842,63 +842,58 @@ def test_dolfinx_block_mat_shell_and_p_multigrid(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_distributed_mat_shell_and_mpi_guards(tmp_path: Path) -> None:
-    """Verify distributed_mat_shell matches mat_shell in serial, and MPI guards on serial APIs."""
+def test_meshgpu_owned_ghost_metadata_and_resolve_device_id() -> None:
+    """Verify MeshGPU owned/ghost BC safety and resolve_device_id/comm_size helpers."""
+    from cufem.cufc.jit.nvrtc_backend import from_device, to_device
+    from cufem.petsc import comm_size, resolve_device_id
+
     skip_unless_float64()
-    coords, cells = rect_mesh(5, 5, "quadrilateral")
-    msh = FakeMesh(coords, cells, "quadrilateral")
-    V = _make_space(msh, "quadrilateral", 1)
-    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
-    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
-    bd = np.where(V._dof_coords[:, 0] < 1e-12)[0].astype(np.int32)
-    bcs = [FakeDirichletBC(0.0, bd)]
-    opts = CompileOptions(cache_dir=tmp_path)
+    coords, cells = rect_mesh(2, 2, "quadrilateral")
+    el_q1 = basix.ufl.element("Lagrange", "quadrilateral", 1)
+    dm, _ = build_element_dofmap(coords, cells, el_q1.basix_element)
+    n_local = int(dm.max()) + 1
+    n_owned = n_local - 2  # Pretend last 2 DOFs are ghosts
+    # Include both owned and ghost BC DOFs
+    bc_dofs = np.array([0, 2, n_owned, n_owned + 1], dtype=np.int32)
+    bc_vals = np.arange(n_local, dtype=np.float64) + 10.0
+    global_idx = np.arange(n_local, dtype=np.int64)
 
-    rng = np.random.default_rng(42)
-    x_np = rng.standard_normal(V.dofmap.index_map.size_local)
+    with MeshGPU(
+        coords,
+        cells,
+        dm,
+        num_dofs=n_local,
+        num_owned_cells=cells.shape[0],
+        num_owned_dofs=n_owned,
+        global_dof_indices=global_idx,
+        bc_dofs=bc_dofs,
+        bc_values=bc_vals,
+    ) as mgpu:
+        assert mgpu.num_cells == cells.shape[0]
+        assert mgpu.num_total_cells == cells.shape[0]
+        assert mgpu.num_owned_scalar_dofs == n_owned
+        assert mgpu.num_owned_total_dofs == n_owned
+        assert mgpu.num_bc_dofs == 4
+        assert mgpu.num_owned_bc_dofs == 2
 
-    with (
-        cdx.mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as sh,
-        cdx.distributed_mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as dsh,
-    ):
-        x_v, y_s = sh.create_vecs()
-        _, y_d = sh.create_vecs()
-        _, d_s = sh.create_vecs()
-        _, d_d = sh.create_vecs()
-        x_v.setArray(x_np)
-        sh.mat.mult(x_v, y_s)
-        dsh.mat.mult(x_v, y_d)
-        sh.mat.getDiagonal(d_s)
-        dsh.mat.getDiagonal(d_d)
-        np.testing.assert_allclose(y_d.getArray(), y_s.getArray(), rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(d_d.getArray(), d_s.getArray(), rtol=1e-13, atol=1e-13)
-        x_v.destroy()
-        y_s.destroy()
-        y_d.destroy()
-        d_s.destroy()
-        d_d.destroy()
+        # owned_only=True must write strictly inside an owned-length buffer without OOB
+        d_owned = to_device(
+            np.zeros(n_owned, dtype=np.float64), device=mgpu.device, stream=mgpu.stream
+        )
+        try:
+            mgpu.apply_bc_values(d_owned, owned_only=True, stream=mgpu.stream)
+            mgpu.stream.sync()
+            out = from_device(d_owned, (n_owned,), np.float64, stream=mgpu.stream)
+            expected = np.zeros(n_owned, dtype=np.float64)
+            expected[0] = bc_vals[0]
+            expected[2] = bc_vals[2]
+            np.testing.assert_array_equal(out, expected)
+        finally:
+            d_owned.close()
 
-    # Verify serial-only wrappers fail loudly with NotImplementedError on comm.size > 1
-    msh_mpi = FakeMesh(coords, cells, "quadrilateral", comm=FakeMPIComm(size=2))
-    V_mpi = _make_space(msh_mpi, "quadrilateral", 1)
-    u_m, v_m = ufl.TrialFunction(V_mpi), ufl.TestFunction(V_mpi)
-    a_m = ufl.inner(ufl.grad(u_m), ufl.grad(v_m)) * ufl.dx
-    L_m = 1.0 * v_m * ufl.dx
-    uh_m = FakeFunction(V_mpi)
-    udot_m = FakeFunction(V_mpi)
-    F_m = ufl.inner(ufl.grad(uh_m), ufl.grad(v_m)) * ufl.dx
-
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.mat_shell(a_m)
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.assemble_vector(L_m)
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.LinearProblem(a_m, L_m, u=uh_m)
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.snes_problem(F_m, uh_m)
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.ts_problem(udot_m * v_m * ufl.dx, uh_m, udot_m)
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.block_mat_shell(a_m, [V_mpi])
-    with pytest.raises(NotImplementedError, match="distributed_mat_shell"):
-        cdx.p_multigrid([a_m, a_m], [V_mpi, V_mpi])
+    assert comm_size(None) == 1
+    assert comm_size(PETSc.COMM_SELF) == 1
+    assert comm_size(FakeMPIComm(size=2)) == 2
+    assert resolve_device_id(PETSc.COMM_SELF, None) >= 0
+    assert resolve_device_id(PETSc.COMM_SELF, 2) == 2
+    assert not hasattr(cdx, "distributed_mat_shell")

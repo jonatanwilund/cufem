@@ -9,7 +9,7 @@ from typing import Any, Literal
 import numpy as np
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver
 
 AccessMode = Literal["r", "w", "rw"]
 
@@ -57,6 +57,64 @@ def petsc_scalar_itemsize() -> int:
         petsc_scalar_type()
     assert _PETSC_SCALAR_ITEMSIZE is not None
     return _PETSC_SCALAR_ITEMSIZE
+
+
+def comm_size(comm: Any | None) -> int:
+    """Return MPI communicator size for either ``petsc4py`` or ``mpi4py`` communicators."""
+    if comm is None:
+        return 1
+    if hasattr(comm, "getSize"):
+        return int(comm.getSize())
+    if hasattr(comm, "size"):
+        return int(comm.size)
+    if hasattr(comm, "Get_size"):
+        return int(comm.Get_size())
+    return 1
+
+
+def _comm_local_rank(comm: Any | None) -> int:
+    if comm is None:
+        return 0
+    mpi_comm = comm.tompi4py() if hasattr(comm, "tompi4py") else comm
+    if hasattr(mpi_comm, "Split_type"):
+        try:
+            from mpi4py import MPI
+
+            shm = mpi_comm.Split_type(MPI.COMM_TYPE_SHARED)
+            try:
+                return int(shm.rank)
+            finally:
+                shm.Free()
+        except Exception:
+            pass
+    if hasattr(comm, "getRank"):
+        return int(comm.getRank())
+    if hasattr(comm, "rank"):
+        return int(comm.rank)
+    if hasattr(comm, "Get_rank"):
+        return int(comm.Get_rank())
+    return 0
+
+
+def resolve_device_id(comm: Any | None = None, device_id: int | None = None) -> int:
+    """Resolve target CUDA device ID, matching PETSc's active context or local MPI rank."""
+    if device_id is not None:
+        return int(device_id)
+    try:
+        cu = _import_cuda_driver()
+        err, dev = cu.cuCtxGetDevice()
+        if int(err) == 0:
+            return int(dev)
+    except Exception:
+        pass
+    try:
+        cc = _import_cuda_core()
+        num_gpus = int(cc.system.get_num_devices())
+    except Exception:
+        return 0
+    if num_gpus <= 1:
+        return 0
+    return _comm_local_rank(comm) % num_gpus
 
 
 def validate_cuda_vec(vec: Any) -> None:

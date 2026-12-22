@@ -37,14 +37,14 @@ def _create_mesh(dim: int, n: int, cell_type_name: str) -> Any:
             raise ValueError(
                 f"Invalid 2D cell_type={cell_type_name!r}; use quadrilateral/triangle."
             )
-        return mesh.create_unit_square(MPI.COMM_SELF, n, n, ct_map[cell_type_name])
+        return mesh.create_unit_square(MPI.COMM_WORLD, n, n, ct_map[cell_type_name])
     ct_map3 = {
         "hexahedron": mesh.CellType.hexahedron,
         "tetrahedron": mesh.CellType.tetrahedron,
     }
     if cell_type_name not in ct_map3:
         raise ValueError(f"Invalid 3D cell_type={cell_type_name!r}; use hexahedron/tetrahedron.")
-    return mesh.create_unit_cube(MPI.COMM_SELF, n, n, n, ct_map3[cell_type_name])
+    return mesh.create_unit_cube(MPI.COMM_WORLD, n, n, n, ct_map3[cell_type_name])
 
 
 def main() -> None:
@@ -81,8 +81,10 @@ def main() -> None:
     W0 = fem.functionspace(msh, ("DG", 0))
 
     # Tag cells into two subdomains: x <= 0.5 (tag 1) and x > 0.5 (tag 2)
-    all_cells = np.arange(msh.topology.index_map(tdim).size_local, dtype=np.int32)
+    n_local_cells = int(msh.topology.index_map(tdim).size_local)
+    all_cells = np.arange(n_local_cells, dtype=np.int32)
     left_cells = mesh.locate_entities(msh, tdim, lambda x: x[0] <= 0.5 + 1e-12)
+    left_cells = left_cells[left_cells < n_local_cells]
     cell_vals = np.full(all_cells.size, 2, dtype=np.int32)
     cell_vals[left_cells] = 1
     cell_tags = mesh.meshtags(msh, tdim, all_cells, cell_vals)
@@ -129,12 +131,16 @@ def main() -> None:
     u_D.interpolate(lambda x: 1.0 + 0.5 * x[0] - 0.3 * x[1] ** 2)
     bcs = [fem.dirichletbc(u_D, dir_dofs)]
 
-    n_dofs = V.dofmap.index_map.size_local
-    n_cells = msh.topology.index_map(tdim).size_local
-    print(
-        f"DOLFINx + cufem GPU | {args.dim}D {cell_type_name} p={args.degree} "
-        f"({n_cells} cells, {n_dofs} DOFs)"
-    )
+    n_owned_dofs = int(V.dofmap.index_map.size_local)
+    n_owned_cells = int(msh.topology.index_map(tdim).size_local)
+    comm = msh.comm
+    n_dofs = int(comm.allreduce(n_owned_dofs, op=MPI.SUM))
+    n_cells = int(comm.allreduce(n_owned_cells, op=MPI.SUM))
+    if comm.rank == 0:
+        print(
+            f"DOLFINx + cufem GPU ({comm.size} rank(s)) | {args.dim}D {cell_type_name} "
+            f"p={args.degree} ({n_cells} cells, {n_dofs} DOFs)"
+        )
 
     u_gpu = fem.Function(V, name="u_gpu")
     t0 = time.perf_counter()
@@ -154,45 +160,58 @@ def main() -> None:
 
     J = (ufl.inner(ufl.grad(u_gpu), ufl.grad(u_gpu)) + u_gpu * u_gpu) * dx(1) + u_gpu * ds(10)
     j_gpu = cdx.assemble_scalar(J)
-    print(
-        f"GPU solve: reason={reason}, GMRES its={its}, compile={t_compile:.3f}s, "
-        f"solve={t_solve:.4f}s, J={j_gpu:.12e}"
-    )
+    if comm.rank == 0:
+        print(
+            f"GPU solve: reason={reason}, GMRES its={its}, compile={t_compile:.3f}s, "
+            f"solve={t_solve:.4f}s, J={j_gpu:.12e}"
+        )
 
     if args.verify:
         from dolfinx.fem import petsc as fem_petsc
 
+        ref_opts: dict[str, Any] = (
+            {"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-13}
+            if comm.size > 1
+            else {"ksp_type": "preonly", "pc_type": "lu"}
+        )
         t2 = time.perf_counter()
         ref_prob = fem_petsc.LinearProblem(
             a,
             L,
             bcs=bcs,
-            petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+            petsc_options=ref_opts,
             petsc_options_prefix="dolfinx_ref_",
         )
         u_ref = ref_prob.solve()
         t_ref = time.perf_counter() - t2
-        j_ref = float(fem.assemble_scalar(fem.form(J)))
+        j_ref_local = float(fem.assemble_scalar(fem.form(J)))
+        j_ref = float(comm.allreduce(j_ref_local, op=MPI.SUM))
 
-        max_err = float(np.max(np.abs(u_gpu.x.array - u_ref.x.array)))
-        rel_err = float(
-            np.linalg.norm(u_gpu.x.array - u_ref.x.array) / np.linalg.norm(u_ref.x.array)
-        )
+        diff = u_gpu.x.array[:n_owned_dofs] - u_ref.x.array[:n_owned_dofs]
+        ref_own = u_ref.x.array[:n_owned_dofs]
+        local_max = float(np.max(np.abs(diff))) if n_owned_dofs > 0 else 0.0
+        max_err = float(comm.allreduce(local_max, op=MPI.MAX))
+        diff_sq = float(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM))
+        ref_sq = float(comm.allreduce(float(np.dot(ref_own, ref_own)), op=MPI.SUM))
+        rel_err = float(np.sqrt(diff_sq) / max(np.sqrt(ref_sq), 1e-30))
         scalar_err = abs(j_gpu - j_ref) / max(abs(j_ref), 1.0)
-        print(
-            f"Verify vs DOLFINx LU ({t_ref:.4f}s): max_err={max_err:.3e}, "
-            f"rel_err={rel_err:.3e}, scalar_rel_err={scalar_err:.3e}"
-        )
-        if not np.allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10):
+        if comm.rank == 0:
+            label = "DOLFINx GMRES+Jacobi" if comm.size > 1 else "DOLFINx LU"
+            print(
+                f"Verify vs {label} ({t_ref:.4f}s): max_err={max_err:.3e}, "
+                f"rel_err={rel_err:.3e}, scalar_rel_err={scalar_err:.3e}"
+            )
+        if rel_err > 1e-10:
             raise SystemExit(f"Verification failed: rel_err={rel_err:.3e}")
-        if scalar_err > 1e-11:
+        if scalar_err > 1e-10:
             raise SystemExit(f"Scalar functional mismatch: scalar_rel_err={scalar_err:.3e}")
 
     if args.output:
         with io.XDMFFile(msh.comm, args.output, "w") as xdmf:
             xdmf.write_mesh(msh)
             xdmf.write_function(u_gpu)
-        print(f"Wrote solution to {args.output}")
+        if comm.rank == 0:
+            print(f"Wrote solution to {args.output}")
 
 
 if __name__ == "__main__":

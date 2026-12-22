@@ -21,19 +21,19 @@ from cufem.dolfinx.forms import (
 )
 from cufem.dolfinx.mesh import extract_bcs, mesh_from_dolfinx
 from cufem.dolfinx.vectors import (
-    _comm_size,
     cuda_vec_to_function,
     function_to_cuda_vec,
 )
+from cufem.petsc._halo import HaloExchange
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
-from cufem.petsc.ghost_scatter import DistributedMatShell
 from cufem.petsc.matshell import MatShell
 from cufem.petsc.pmultigrid import PMultigrid
 from cufem.petsc.snes import SNESProblem
 from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    comm_size,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
@@ -45,14 +45,6 @@ from cufem.runtime.operator import MatrixFreeOperator, compile_form
 
 _LP_PREFIX_COUNTER = itertools.count(1)
 _NLP_PREFIX_COUNTER = itertools.count(1)
-
-
-def _require_serial(comm: Any, caller: str) -> None:
-    if _comm_size(comm) > 1:
-        raise NotImplementedError(
-            f"{caller} currently supports single-rank execution (comm.size == 1); "
-            "use cufem.dolfinx.distributed_mat_shell() for MPI-parallel linear solves."
-        )
 
 
 def _attach_owned_meshes(wrapper: Any, owned_meshes: list[MeshGPU]) -> None:
@@ -76,7 +68,7 @@ def _mesh_for_extracted(
     *extracted: ExtractedFormData,
     bcs: Sequence[Any] | None = None,
     scalar_type: str | None = None,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> MeshGPU:
     (
         cell_tags,
@@ -155,7 +147,7 @@ def mat_shell(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> MatShell:
     """Build a GPU-resident ``MatShell`` directly from a DOLFINx UFL bilinear form."""
     st = petsc_scalar_type()
@@ -163,7 +155,6 @@ def mat_shell(
     info = extract_form_data(a, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype)
     V = info.function_space
     comm = getattr(V.mesh, "comm", None)
-    _require_serial(comm, "mat_shell")
 
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
@@ -212,7 +203,7 @@ def assemble_vector(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> Any:
     """Assemble a DOLFINx rank-1 linear form ``L(v)`` on GPU into a PETSc ``VECCUDA``."""
     st = petsc_scalar_type()
@@ -220,7 +211,7 @@ def assemble_vector(
     info = extract_form_data(L, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype)
     V = info.function_space
     comm = getattr(V.mesh, "comm", None)
-    _require_serial(comm, "assemble_vector")
+    is_dist = comm_size(comm) > 1
 
     owns_mesh = mesh_gpu is None
     if mesh_gpu is None:
@@ -237,11 +228,18 @@ def assemble_vector(
             warn_on_spills=warn_on_spills,
         )
         stream = get_petsc_stream()
+        halo = HaloExchange(mesh_gpu, comm, stream=stream) if is_dist else None
         cbufs, cdms, const_buf, owned_bufs = _upload_op_bindings(op, mesh_gpu, info, stream)
         try:
             if out is None:
-                out = create_cuda_vec(
-                    mesh_gpu.total_dofs, comm=comm, block_size=mesh_gpu.block_size
+                out = (
+                    halo.create_global_vec()
+                    if halo is not None
+                    else create_cuda_vec(
+                        mesh_gpu.num_owned_total_dofs,
+                        comm=comm,
+                        block_size=mesh_gpu.block_size,
+                    )
                 )
             else:
                 validate_cuda_vec(out)
@@ -250,22 +248,56 @@ def assemble_vector(
             if not zero_bc_dofs:
                 mesh_gpu.d_bc_mask = None
             try:
-                with petsc_vec_buffer(out, "w") as d_out:
-                    op.apply_device(
-                        mesh_gpu,
-                        None,
-                        d_out,
-                        stream=stream,
-                        coeff_buffers=cbufs or None,
-                        coeff_dofmaps=cdms or None,
-                        constants_buffer=const_buf,
-                        zero_output=True,
-                        apply_bc_identity=False,
-                    )
+                if halo is not None:
+                    with petsc_vec_buffer(halo.y_local, "w") as d_loc:
+                        op.apply_device(
+                            mesh_gpu,
+                            None,
+                            d_loc,
+                            stream=stream,
+                            coeff_buffers=cbufs or None,
+                            coeff_dofmaps=cdms or None,
+                            constants_buffer=const_buf,
+                            zero_output=True,
+                            apply_bc_identity=False,
+                        )
+                    halo.local_to_global_add(halo.y_local, out, zero_output=True)
+                else:
+                    with petsc_vec_buffer(out, "w") as d_out:
+                        op.apply_device(
+                            mesh_gpu,
+                            None,
+                            d_out,
+                            stream=stream,
+                            coeff_buffers=cbufs or None,
+                            coeff_dofmaps=cdms or None,
+                            constants_buffer=const_buf,
+                            zero_output=True,
+                            apply_bc_identity=False,
+                        )
             finally:
                 mesh_gpu.d_bc_mask = saved_mask
+
+            if (
+                halo is not None
+                and zero_bc_dofs
+                and mesh_gpu.d_bc_mask is not None
+                and mesh_gpu.num_owned_total_dofs > 0
+            ):
+                n_own = mesh_gpu.num_owned_total_dofs
+                d_zeros = mesh_gpu.device.allocate(n_own * mesh_gpu.dtype.itemsize, stream=stream)
+                try:
+                    d_zeros.fill(0, stream=stream)
+                    with petsc_vec_buffer(out, "rw") as d_out:
+                        mesh_gpu.apply_bc_values(
+                            d_out, d_values=d_zeros, owned_only=True, stream=stream
+                        )
+                finally:
+                    d_zeros.close()
             stream.sync()
         finally:
+            if halo is not None:
+                halo.destroy()
             for b in owned_bufs:
                 b.close()
     finally:
@@ -285,7 +317,7 @@ def assemble_scalar(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> float:
     """Evaluate a DOLFINx rank-0 scalar functional on GPU (with MPI sum reduction)."""
     scalar_type = "float64"
@@ -330,7 +362,7 @@ def assemble_scalar(
             mesh_gpu.close()
 
     comm = getattr(space.mesh, "comm", None)
-    if comm is not None and _comm_size(comm) > 1 and hasattr(comm, "allreduce"):
+    if comm is not None and comm_size(comm) > 1 and hasattr(comm, "allreduce"):
         return float(comm.allreduce(local_val))
     return float(local_val)
 
@@ -360,7 +392,7 @@ class LinearProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
-        device_id: int = 0,
+        device_id: int | None = None,
     ) -> None:
         PETSc = _import_petsc()
         st = petsc_scalar_type()
@@ -381,7 +413,6 @@ class LinearProblem:
         )
         self.V = self._info_a.function_space
         comm = getattr(self.V.mesh, "comm", None)
-        _require_serial(comm, "LinearProblem")
         self.comm = comm if comm is not None else PETSc.COMM_SELF
 
         if u is None:
@@ -477,8 +508,11 @@ class LinearProblem:
     def update_coefficients(self, coeffs: Sequence[Any] | None = None) -> None:
         """Re-upload DOLFINx ``Function`` coefficients in-place on GPU (zero reallocation)."""
         targets = self._all_coeff_objs if coeffs is None else tuple(coeffs)
+        is_dist = comm_size(self.comm) > 1
         cc = _import_cuda_core()
         for c in targets:
+            if is_dist and hasattr(c.x, "scatter_forward"):
+                c.x.scatter_forward()
             arr = np.ascontiguousarray(c.x.array, dtype=self.mesh_gpu.dtype)
             if c in self.shell._coeff_bufs_by_obj:
                 self.shell.update_coefficient(c, arr, sync=False)
@@ -529,31 +563,47 @@ class LinearProblem:
 
     def solve(self, *, warm_start: bool = False) -> Any:
         """Assemble RHS, apply GPU Dirichlet lifting, solve on GPU, and populate ``self.u``."""
+        halo = self.shell._row_halo
         saved_mask = self.mesh_gpu.d_bc_mask
         self.mesh_gpu.d_bc_mask = None
         try:
-            with petsc_vec_buffer(self.b_vec, "w") as d_b:
-                self.rhs_op.apply_device(
-                    self.mesh_gpu,
-                    None,
-                    d_b,
-                    stream=self._stream,
-                    coeff_buffers=self._rhs_cbufs or None,
-                    coeff_dofmaps=self._rhs_cdms or None,
-                    constants_buffer=self._rhs_const_buf,
-                    zero_output=True,
-                    apply_bc_identity=False,
-                )
+            if halo is not None:
+                with petsc_vec_buffer(halo.y_local, "w") as d_loc:
+                    self.rhs_op.apply_device(
+                        self.mesh_gpu,
+                        None,
+                        d_loc,
+                        stream=self._stream,
+                        coeff_buffers=self._rhs_cbufs or None,
+                        coeff_dofmaps=self._rhs_cdms or None,
+                        constants_buffer=self._rhs_const_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
+                halo.local_to_global_add(halo.y_local, self.b_vec, zero_output=True)
+            else:
+                with petsc_vec_buffer(self.b_vec, "w") as d_b:
+                    self.rhs_op.apply_device(
+                        self.mesh_gpu,
+                        None,
+                        d_b,
+                        stream=self._stream,
+                        coeff_buffers=self._rhs_cbufs or None,
+                        coeff_dofmaps=self._rhs_cdms or None,
+                        constants_buffer=self._rhs_const_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
         finally:
             self.mesh_gpu.d_bc_mask = saved_mask
 
-        if self.mesh_gpu.d_bc_mask is not None:
-            if self.mesh_gpu.d_bc_values is not None:
-                self.shell.lift_rhs(self.b_vec)
-            else:
+        if self.bcs:
+            if self.mesh_gpu.d_bc_mask is not None and self.mesh_gpu.d_bc_values is None:
                 self.shell.lift_rhs(
                     self.b_vec, np.zeros(self.mesh_gpu.num_bc_dofs, dtype=self.mesh_gpu.dtype)
                 )
+            else:
+                self.shell.lift_rhs(self.b_vec)
 
         if warm_start:
             function_to_cuda_vec(self.u, self.x_vec)
@@ -618,7 +668,7 @@ class NonlinearProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
-        device_id: int = 0,
+        device_id: int | None = None,
     ) -> None:
         PETSc = _import_petsc()
         st = petsc_scalar_type()
@@ -629,7 +679,6 @@ class NonlinearProblem:
         self.V = u.function_space
         self.bcs = list(bcs) if bcs is not None else []
         comm = getattr(self.V.mesh, "comm", None)
-        _require_serial(comm, "NonlinearProblem")
         self.comm = comm if comm is not None else PETSc.COMM_SELF
 
         self._info = extract_form_data(
@@ -704,8 +753,11 @@ class NonlinearProblem:
         targets: tuple[Any, ...] = (
             tuple(self._info.coeff_arrays.keys()) if coeffs is None else tuple(coeffs)
         )
+        is_dist = comm_size(self.comm) > 1
         for c in targets:
             if c in self.problem._coeff_bufs_by_obj:
+                if is_dist and hasattr(c.x, "scatter_forward"):
+                    c.x.scatter_forward()
                 arr = np.ascontiguousarray(c.x.array, dtype=self.mesh_gpu.dtype)
                 self.problem.update_coefficient(c, arr, sync=False)
         self._stream.sync()
@@ -782,7 +834,7 @@ def block_mat_shell(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> BlockMatShell:
     """Build a GPU-resident mixed-space ``BlockMatShell`` (PETSc ``MatNest``) from DOLFINx."""
     if not spaces:
@@ -790,7 +842,6 @@ def block_mat_shell(
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
     comm = getattr(spaces[0].mesh, "comm", None)
-    _require_serial(comm, "block_mat_shell")
 
     if bcs is not None and len(bcs) != len(spaces):
         raise ValueError(f"Expected {len(spaces)} per-block BC lists, got {len(bcs)}.")
@@ -835,14 +886,13 @@ def snes_problem(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> SNESProblem:
     """Build a GPU-resident nonlinear ``SNESProblem`` directly from a DOLFINx residual form."""
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
     V = u.function_space
     comm = getattr(V.mesh, "comm", None)
-    _require_serial(comm, "snes_problem")
 
     info = extract_form_data(
         F,
@@ -910,14 +960,13 @@ def ts_problem(
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
     autotune: bool = False,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> TSProblem:
     """Build a GPU-resident implicit/IMEX ``TSProblem`` directly from DOLFINx forms."""
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
     V = u.function_space
     comm = getattr(V.mesh, "comm", None)
-    _require_serial(comm, "ts_problem")
 
     info_if = extract_form_data(
         ifunction_form,
@@ -995,7 +1044,7 @@ def p_multigrid(
     smoother_its: int = 2,
     coarse_max_it: int = 100,
     compile_options: CompileOptions | None = None,
-    device_id: int = 0,
+    device_id: int | None = None,
 ) -> PMultigrid:
     """Build a GPU matrix-free ``PMultigrid`` hierarchy from coarse-to-fine DOLFINx spaces."""
     if len(a_levels) < 2 or len(a_levels) != len(spaces):
@@ -1006,7 +1055,6 @@ def p_multigrid(
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
     comm = getattr(spaces[-1].mesh, "comm", None)
-    _require_serial(comm, "p_multigrid")
 
     meshes: list[MeshGPU] = []
     levels: list[tuple[ufl.Form, MeshGPU, Any]] = []
@@ -1033,59 +1081,3 @@ def p_multigrid(
 
     _attach_owned_meshes(pmg, meshes)
     return pmg
-
-
-def distributed_mat_shell(
-    a: ufl.Form,
-    *,
-    bcs: Sequence[Any] | None = None,
-    compile_options: CompileOptions | None = None,
-    warn_on_spills: bool = True,
-    device_id: int = 0,
-) -> DistributedMatShell:
-    """Build an MPI-parallel GPU-resident ``DistributedMatShell`` from a DOLFINx form."""
-    st = petsc_scalar_type()
-    np_dtype = np.float32 if st == "float32" else np.float64
-    info = extract_form_data(a, dtype=np_dtype)
-    V = info.function_space
-    msh = V.mesh
-    topology = msh.topology
-    geometry = msh.geometry
-    tdim = int(topology.dim)
-    gdim = int(geometry.dim)
-    n_owned_cells = int(topology.index_map(tdim).size_local)
-
-    coords = np.ascontiguousarray(geometry.x[:, :gdim], dtype=np_dtype)
-    raw_geom_dm = geometry.dofmaps[0] if hasattr(geometry, "dofmaps") else geometry.dofmap
-    coord_dofmap = np.ascontiguousarray(raw_geom_dm[:n_owned_cells], dtype=np.int32)
-    local_dofmap = np.ascontiguousarray(V.dofmap.list[:n_owned_cells], dtype=np.int32)
-
-    imap = V.dofmap.index_map
-    num_owned_scalar_dofs = int(imap.size_local)
-    r_start, r_end = imap.local_range
-    owned_global = np.arange(int(r_start), int(r_end), dtype=np.int64)
-    ghost_global = np.asarray(imap.ghosts, dtype=np.int64)
-    global_dof_indices = np.concatenate([owned_global, ghost_global])
-
-    bc_data = extract_bcs(V, bcs, dtype=np_dtype)
-    comm = getattr(msh, "comm", None)
-    if comm is None:
-        PETSc = _import_petsc()
-        comm = PETSc.COMM_SELF
-
-    return DistributedMatShell(
-        a,
-        coords,
-        coord_dofmap,
-        local_dofmap,
-        num_owned_scalar_dofs,
-        global_dof_indices,
-        comm=comm,
-        block_size=int(V.dofmap.bs),
-        owned_bc_dofs=bc_data.owned_dofs if bc_data.owned_dofs.size > 0 else None,
-        local_bc_dofs=bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
-        constants=info.constants_flat,
-        device_id=device_id,
-        compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
-    )

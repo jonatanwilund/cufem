@@ -382,13 +382,12 @@ extern "C" __global__ void test_dx_real_time_bc(
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_stokes_block_and_distributed(tmp_path: Path) -> None:
-    """Verify Q2-Q1 Stokes block_mat_shell (Poiseuille) and distributed_mat_shell vs mat_shell."""
+def test_dolfinx_equivalence_stokes_block(tmp_path: Path) -> None:
+    """Verify Q2-Q1 Stokes block_mat_shell (Poiseuille) with MINRES + PCFIELDSPLIT."""
     opts = CompileOptions(cache_dir=tmp_path)
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
 
-    # Part A: Mixed Q2-Q1 Taylor-Hood Stokes via block_mat_shell + MINRES + PCFIELDSPLIT
     V_u = fem.functionspace(msh, ("Lagrange", 2, (2,)))
     V_p = fem.functionspace(msh, ("Lagrange", 1))
     W = ufl.FunctionSpace(
@@ -468,38 +467,6 @@ def test_dolfinx_equivalence_stokes_block_and_distributed(tmp_path: Path) -> Non
         P_nest.destroy()
         b_nest.destroy()
         x_nest.destroy()
-
-    # Part B: distributed_mat_shell vs mat_shell (single-rank exact agreement)
-    u_s, v_s = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
-    a_s = (ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) + u_s * v_s) * ufl.dx
-    left_f = mesh.locate_entities_boundary(msh, 1, lambda x: np.isclose(x[0], 0.0))
-    dofs_left = fem.locate_dofs_topological(V_p, 1, left_f)
-    bcs_s = [fem.dirichletbc(np.float64(0.0), dofs_left, V_p)]
-
-    rng = np.random.default_rng(123)
-    x_np = rng.standard_normal(V_p.dofmap.index_map.size_local)
-    with (
-        cdx.mat_shell(a_s, bcs=bcs_s, compile_options=opts, warn_on_spills=False) as sh,
-        cdx.distributed_mat_shell(
-            a_s, bcs=bcs_s, compile_options=opts, warn_on_spills=False
-        ) as dsh,
-    ):
-        x_v, y_s = sh.create_vecs()
-        _, y_d = sh.create_vecs()
-        _, d_s = sh.create_vecs()
-        _, d_d = sh.create_vecs()
-        x_v.setArray(x_np)
-        sh.mat.mult(x_v, y_s)
-        dsh.mat.mult(x_v, y_d)
-        sh.mat.getDiagonal(d_s)
-        dsh.mat.getDiagonal(d_d)
-        np.testing.assert_allclose(y_d.getArray(), y_s.getArray(), rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(d_d.getArray(), d_s.getArray(), rtol=1e-12, atol=1e-12)
-        x_v.destroy()
-        y_s.destroy()
-        y_d.destroy()
-        d_s.destroy()
-        d_d.destroy()
 
 
 @pytest.mark.gpu

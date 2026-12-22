@@ -10,15 +10,14 @@
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Disk Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
-- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident `LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and `distributed_mat_shell`, with zero-reallocation `update_coefficients()`, `update_constants()`, `update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, and `p_multigrid`, with zero-reallocation `update_coefficients()`, `update_constants()`, `update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
-  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, in-place `update_coefficient`/`update_constants`)
-  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with per-operator constant tables and dynamic GPU BC updates)
-  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, plus 100% GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`)
-  - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
-  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with GPU `lift_rhs`)
-  - `PMultigrid` (matrix-free $p$-multigrid with GPU prolongation/restriction)
-  - `DistributedMatShell` (multi-GPU MPI ghost-scatter overlap) & `CapturedOperatorGraph` (CUDA Graphs)
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via PETSc `VecScatter`)
+  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with per-operator constant tables, dynamic GPU BC updates, and multi-GPU MPI)
+  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
+  - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
+  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with MPI-collective GPU `lift_rhs`)
+  - `PMultigrid` (matrix-free $p$-multigrid with multi-GPU prolongation/restriction) & `CapturedOperatorGraph` (CUDA Graphs)
 
 ## Installation (`uv`)
 
@@ -132,6 +131,9 @@ Run [examples/dolfinx_poisson_gpu.py](examples/dolfinx_poisson_gpu.py) (requires
 ```bash
 # 2D Q2 advection-diffusion with MeshTags, DG0 coeff, & vector Constant, verified vs. DOLFINx LU
 python examples/dolfinx_poisson_gpu.py --n 16 --verify
+
+# Multi-rank MPI GPU solve (uses PETSc VecScatter halos + MPI_COMM_WORLD)
+mpirun -n 2 python examples/dolfinx_poisson_gpu.py --n 16 --verify
 
 # 3D Q2 hexahedral solve with XDMF output
 python examples/dolfinx_poisson_gpu.py --dim 3 --n 12 --output poisson_3d.xdmf

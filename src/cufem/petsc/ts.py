@@ -14,11 +14,13 @@ from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._constants import _const_flat_size, _ConstantTable
+from cufem.petsc._halo import HaloExchange
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.matshell import _operator_total_flops
 from cufem.petsc.snes import _SNES_BC_RESIDUAL_KERNEL
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    comm_size,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
@@ -318,12 +320,30 @@ class TSProblem:
         if self._coeff_dms_by_obj:
             self._sync_coeff_dm_maps()
 
+        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
+        self._halo: HaloExchange | None = (
+            HaloExchange(mesh, self.comm, stream=self._stream)
+            if comm_size(self.comm) > 1
+            else None
+        )
+
         # Persistent GPU state snapshots for Jacobian evaluation
-        n = mesh.total_dofs
-        self._u_jac_vec = create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
+        n_owned = mesh.num_owned_total_dofs
+        self._u_jac_vec = (
+            self._halo.create_local_vec()
+            if self._halo is not None
+            else create_cuda_vec(mesh.total_dofs, comm=self.comm, block_size=mesh.block_size)
+        )
         self._u_jac_vec.set(0.0)
-        self._udot_jac_vec = create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
+        self._udot_jac_vec = (
+            self._halo.create_local_vec()
+            if self._halo is not None
+            else create_cuda_vec(mesh.total_dofs, comm=self.comm, block_size=mesh.block_size)
+        )
         self._udot_jac_vec.set(0.0)
+        self._udot_eval_local: Any | None = (
+            self._halo.create_local_vec() if self._halo is not None else None
+        )
 
         self._d_g_bc: Any | None = None
         self._d_g_bc_compact: Any | None = None
@@ -350,23 +370,33 @@ class TSProblem:
             warn_on_spills=False,
         )
         self._bc_res_cfg = (
-            self._bc_res_kernel.get_launch_config((n + 255) // 256, 256)
-            if mesh.d_bc_mask is not None
+            self._bc_res_kernel.get_launch_config((n_owned + 255) // 256, 256)
+            if mesh.d_bc_mask is not None and n_owned > 0
             else None
         )
-        self._bc_res_n = np.int32(n)
+        self._bc_res_n = np.int32(n_owned)
 
         # Build PETSc shifted IJacobian MATPYTHON (VECCUDA)
         self._jac_ctx = _TSJacContext(self)
-        self._ijac_mat = PETSc.Mat().createPython(((n, None), (n, None)), comm=self.comm)
+        self._ijac_mat = PETSc.Mat().createPython(
+            ((n_owned, None), (n_owned, None)), comm=self.comm
+        )
         self._ijac_mat.setPythonContext(self._jac_ctx)
         self._ijac_mat.setVecType(PETSc.Vec.Type.CUDA)
         self._ijac_mat.setUp()
 
         # Build PETSc TS wired to GPU IFunction / IJacobian (and optional RHSFunction)
-        self._f_vec = create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
+        self._f_vec = (
+            self._halo.create_global_vec()
+            if self._halo is not None
+            else create_cuda_vec(n_owned, comm=self.comm, block_size=mesh.block_size)
+        )
         self._g_vec = (
-            create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
+            (
+                self._halo.create_global_vec()
+                if self._halo is not None
+                else create_cuda_vec(n_owned, comm=self.comm, block_size=mesh.block_size)
+            )
             if self.rhs_op is not None
             else None
         )
@@ -481,6 +511,8 @@ class TSProblem:
         return self._ijac_mat
 
     def create_vec(self) -> Any:
+        if self._halo is not None:
+            return self._halo.create_global_vec()
         return create_cuda_vec(
             self.mesh.total_dofs, comm=self.comm, block_size=self.mesh.block_size
         )
@@ -496,13 +528,21 @@ class TSProblem:
         return self._d_g_bc
 
     def update_g_bc(self, g_bc: npt.NDArray[Any], *, sync: bool = True) -> None:
-        """Update Dirichlet BC values ``g`` on GPU (compact or full length)."""
+        """Update Dirichlet BC values ``g`` on GPU (compact, owned, or full local length)."""
         arr = np.ascontiguousarray(g_bc, dtype=self.mesh.dtype).ravel()
         dst = self._ensure_owned_g_bc()
         cc = _import_cuda_core()
         if arr.size == self.mesh.total_dofs:
             hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
             dst.copy_from(hbuf, stream=self._stream)
+        elif arr.size == self.mesh.num_owned_total_dofs:
+            if arr.nbytes > 0:
+                sub = cc.Buffer.from_handle(int(dst.handle), arr.nbytes)
+                try:
+                    hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+                    sub.copy_from(hbuf, stream=self._stream)
+                finally:
+                    sub.close()
         elif arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
             if self._d_g_bc_compact is None:
                 self._d_g_bc_compact = self.mesh.device.allocate(
@@ -524,7 +564,8 @@ class TSProblem:
             )
         else:
             raise ValueError(
-                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs} "
+                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs}, "
+                f"num_owned_total_dofs={self.mesh.num_owned_total_dofs}, "
                 f"or total_dofs={self.mesh.total_dofs}."
             )
         if sync:
@@ -560,7 +601,9 @@ class TSProblem:
         if vals is None:
             return
         with petsc_vec_buffer(u_vec, "rw") as d_u:
-            self.mesh.apply_bc_values(d_u, d_values=vals, stream=self._stream)
+            self.mesh.apply_bc_values(
+                d_u, d_values=vals, owned_only=(self._halo is not None), stream=self._stream
+            )
 
     def _refresh_time_bc(self, t: float) -> None:
         if self._bc_updater is not None:
@@ -577,6 +620,8 @@ class TSProblem:
             bj = BlockJacobiPC(
                 self._ijac_form,
                 self.mesh,
+                comm=self.comm,
+                halo=self._halo,
                 max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
                 warn_on_spills=self._warn_on_spills,
@@ -635,7 +680,7 @@ class TSProblem:
                 coeff_buffers=self._ijac_coeff_bufs,
                 coeff_dofmaps=self._ijac_coeff_dms or None,
                 constants_buffer=self._ijac_const_buf,
-                apply_bc_identity=True,
+                apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
             )
         return self._bound_ijac
@@ -650,7 +695,7 @@ class TSProblem:
                 coeff_buffers=self._idiag_coeff_bufs,
                 coeff_dofmaps=self._idiag_coeff_dms or None,
                 constants_buffer=self._idiag_const_buf,
-                apply_bc_identity=True,
+                apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
             )
         return self._bound_idiag
@@ -735,39 +780,82 @@ class TSProblem:
             self._refresh_time_bc(float(t))
 
         bound = self._get_bound_ifunc()
-        hu = u_vec.getCUDAHandle("r")
-        hud = udot_vec.getCUDAHandle("r")
-        hf = f_vec.getCUDAHandle("w")
-        try:
-            u_ptr = int(hu)
-            ud_ptr = int(hud)
-            f_ptr = int(hf)
-            cptrs: dict[int, int] = {}
-            if self._ifunc_u_idx is not None:
-                cptrs[self._ifunc_u_idx] = u_ptr
-            if self._ifunc_udot_idx is not None:
-                cptrs[self._ifunc_udot_idx] = ud_ptr
-            bound.launch(
-                self._stream,
-                y_ptr=f_ptr,
-                coeff_ptrs=cptrs or None,
-                zero_output=True,
-            )
-            if self._bc_res_cfg is not None:
-                self._cc.launch(
+        if self._halo is not None:
+            u_loc = self._halo.global_to_local(u_vec)
+            assert self._udot_eval_local is not None
+            ud_loc = self._halo.global_to_local(udot_vec, self._udot_eval_local)
+            y_loc = self._halo.y_local
+            hu = u_loc.getCUDAHandle("r")
+            hud = ud_loc.getCUDAHandle("r")
+            hy = y_loc.getCUDAHandle("w")
+            try:
+                cptrs: dict[int, int] = {}
+                if self._ifunc_u_idx is not None:
+                    cptrs[self._ifunc_u_idx] = int(hu)
+                if self._ifunc_udot_idx is not None:
+                    cptrs[self._ifunc_udot_idx] = int(hud)
+                bound.launch(
                     self._stream,
-                    self._bc_res_cfg,
-                    self._bc_res_kernel.kernel,
-                    self._bc_res_n,
-                    self.mesh.d_bc_mask,
-                    np.uint64(u_ptr),
-                    self._bc_res_g,
-                    np.uint64(f_ptr),
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
                 )
-        finally:
-            f_vec.restoreCUDAHandle(hf, "w")
-            udot_vec.restoreCUDAHandle(hud, "r")
-            u_vec.restoreCUDAHandle(hu, "r")
+            finally:
+                y_loc.restoreCUDAHandle(hy, "w")
+                ud_loc.restoreCUDAHandle(hud, "r")
+                u_loc.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, f_vec, zero_output=True)
+            if self._bc_res_cfg is not None:
+                hu_own = u_vec.getCUDAHandle("r")
+                hf_own = f_vec.getCUDAHandle("rw")
+                try:
+                    self._cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_bc_mask,
+                        np.uint64(int(hu_own)),
+                        self._bc_res_g,
+                        np.uint64(int(hf_own)),
+                    )
+                finally:
+                    f_vec.restoreCUDAHandle(hf_own, "rw")
+                    u_vec.restoreCUDAHandle(hu_own, "r")
+        else:
+            hu = u_vec.getCUDAHandle("r")
+            hud = udot_vec.getCUDAHandle("r")
+            hf = f_vec.getCUDAHandle("w")
+            try:
+                u_ptr = int(hu)
+                ud_ptr = int(hud)
+                f_ptr = int(hf)
+                cptrs = {}
+                if self._ifunc_u_idx is not None:
+                    cptrs[self._ifunc_u_idx] = u_ptr
+                if self._ifunc_udot_idx is not None:
+                    cptrs[self._ifunc_udot_idx] = ud_ptr
+                bound.launch(
+                    self._stream,
+                    y_ptr=f_ptr,
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
+                )
+                if self._bc_res_cfg is not None:
+                    self._cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_bc_mask,
+                        np.uint64(u_ptr),
+                        self._bc_res_g,
+                        np.uint64(f_ptr),
+                    )
+            finally:
+                f_vec.restoreCUDAHandle(hf, "w")
+                udot_vec.restoreCUDAHandle(hud, "r")
+                u_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._ifunc_flops)
 
     def _eval_rhs(self, ts: Any, t: float, u_vec: Any, g_vec: Any) -> None:
@@ -778,19 +866,37 @@ class TSProblem:
             self._const_table.set_value(self.time_constant, float(t))
 
         bound = self._get_bound_rhs()
-        hu = u_vec.getCUDAHandle("r")
-        hg = g_vec.getCUDAHandle("w")
-        try:
-            cptrs = {self._rhs_u_idx: int(hu)} if self._rhs_u_idx is not None else None
-            bound.launch(
-                self._stream,
-                y_ptr=int(hg),
-                coeff_ptrs=cptrs,
-                zero_output=True,
-            )
-        finally:
-            g_vec.restoreCUDAHandle(hg, "w")
-            u_vec.restoreCUDAHandle(hu, "r")
+        if self._halo is not None:
+            u_loc = self._halo.global_to_local(u_vec)
+            y_loc = self._halo.y_local
+            hu = u_loc.getCUDAHandle("r")
+            hy = y_loc.getCUDAHandle("w")
+            try:
+                cptrs = {self._rhs_u_idx: int(hu)} if self._rhs_u_idx is not None else None
+                bound.launch(
+                    self._stream,
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs,
+                    zero_output=True,
+                )
+            finally:
+                y_loc.restoreCUDAHandle(hy, "w")
+                u_loc.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, g_vec, zero_output=True)
+        else:
+            hu = u_vec.getCUDAHandle("r")
+            hg = g_vec.getCUDAHandle("w")
+            try:
+                cptrs = {self._rhs_u_idx: int(hu)} if self._rhs_u_idx is not None else None
+                bound.launch(
+                    self._stream,
+                    y_ptr=int(hg),
+                    coeff_ptrs=cptrs,
+                    zero_output=True,
+                )
+            finally:
+                g_vec.restoreCUDAHandle(hg, "w")
+                u_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._rhs_flops)
 
     def _update_ijacobian(
@@ -802,13 +908,19 @@ class TSProblem:
             or self._idiag_u_idx is not None
             or self._bdiag_u_idx is not None
         ):
-            u_vec.copy(self._u_jac_vec)
+            if self._halo is not None:
+                self._halo.global_to_local(u_vec, self._u_jac_vec)
+            else:
+                u_vec.copy(self._u_jac_vec)
         if (
             self._ijac_udot_idx is not None
             or self._idiag_udot_idx is not None
             or self._bdiag_udot_idx is not None
         ):
-            udot_vec.copy(self._udot_jac_vec)
+            if self._halo is not None:
+                self._halo.global_to_local(udot_vec, self._udot_jac_vec)
+            else:
+                udot_vec.copy(self._udot_jac_vec)
         if self.time_constant is not None:
             self._const_table.set_value(self.time_constant, float(t))
         self._const_table.set_value(self._shift_const, float(shift))
@@ -828,30 +940,71 @@ class TSProblem:
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
         bound = self._get_bound_ijac()
-        hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
-        hud = self._udot_jac_vec.getCUDAHandle("r") if self._ijac_udot_idx is not None else None
-        hdx = dx_vec.getCUDAHandle("r")
-        hy = y_vec.getCUDAHandle("w")
-        try:
-            cptrs: dict[int, int] = {}
-            if self._ijac_u_idx is not None and hu is not None:
-                cptrs[self._ijac_u_idx] = int(hu)
-            if self._ijac_udot_idx is not None and hud is not None:
-                cptrs[self._ijac_udot_idx] = int(hud)
-            bound.launch(
-                self._stream,
-                x_ptr=int(hdx),
-                y_ptr=int(hy),
-                coeff_ptrs=cptrs or None,
-                zero_output=True,
+        if self._halo is not None:
+            dx_loc = self._halo.global_to_local(dx_vec)
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r") if self._ijac_udot_idx is not None else None
             )
-        finally:
-            y_vec.restoreCUDAHandle(hy, "w")
-            dx_vec.restoreCUDAHandle(hdx, "r")
-            if hud is not None:
-                self._udot_jac_vec.restoreCUDAHandle(hud, "r")
-            if hu is not None:
-                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            hdx = dx_loc.getCUDAHandle("r")
+            hy = y_loc.getCUDAHandle("w")
+            try:
+                cptrs: dict[int, int] = {}
+                if self._ijac_u_idx is not None and hu is not None:
+                    cptrs[self._ijac_u_idx] = int(hu)
+                if self._ijac_udot_idx is not None and hud is not None:
+                    cptrs[self._ijac_udot_idx] = int(hud)
+                bound.launch(
+                    self._stream,
+                    x_ptr=int(hdx),
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
+                )
+            finally:
+                y_loc.restoreCUDAHandle(hy, "w")
+                dx_loc.restoreCUDAHandle(hdx, "r")
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.ijac_action_op._get_bc_helper("set")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "rw") as d_y:
+                    ker.launch(
+                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_dx, d_y
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r") if self._ijac_udot_idx is not None else None
+            )
+            hdx = dx_vec.getCUDAHandle("r")
+            hy = y_vec.getCUDAHandle("w")
+            try:
+                cptrs = {}
+                if self._ijac_u_idx is not None and hu is not None:
+                    cptrs[self._ijac_u_idx] = int(hu)
+                if self._ijac_udot_idx is not None and hud is not None:
+                    cptrs[self._ijac_udot_idx] = int(hud)
+                bound.launch(
+                    self._stream,
+                    x_ptr=int(hdx),
+                    y_ptr=int(hy),
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
+                )
+            finally:
+                y_vec.restoreCUDAHandle(hy, "w")
+                dx_vec.restoreCUDAHandle(hdx, "r")
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
         if self._jac_scale != 1.0:
             y_vec.scale(self._jac_scale)
         PETSc.Log.logFlops(self._ijac_flops)
@@ -860,27 +1013,64 @@ class TSProblem:
         PETSc = _import_petsc()
         validate_cuda_vec(d_vec)
         bound = self._get_bound_idiag()
-        hu = self._u_jac_vec.getCUDAHandle("r") if self._idiag_u_idx is not None else None
-        hud = self._udot_jac_vec.getCUDAHandle("r") if self._idiag_udot_idx is not None else None
-        hd = d_vec.getCUDAHandle("w")
-        try:
-            cptrs: dict[int, int] = {}
-            if self._idiag_u_idx is not None and hu is not None:
-                cptrs[self._idiag_u_idx] = int(hu)
-            if self._idiag_udot_idx is not None and hud is not None:
-                cptrs[self._idiag_udot_idx] = int(hud)
-            bound.launch(
-                self._stream,
-                y_ptr=int(hd),
-                coeff_ptrs=cptrs or None,
-                zero_output=True,
+        if self._halo is not None:
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._idiag_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r") if self._idiag_udot_idx is not None else None
             )
-        finally:
-            d_vec.restoreCUDAHandle(hd, "w")
-            if hud is not None:
-                self._udot_jac_vec.restoreCUDAHandle(hud, "r")
-            if hu is not None:
-                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            hd = y_loc.getCUDAHandle("w")
+            try:
+                cptrs: dict[int, int] = {}
+                if self._idiag_u_idx is not None and hu is not None:
+                    cptrs[self._idiag_u_idx] = int(hu)
+                if self._idiag_udot_idx is not None and hud is not None:
+                    cptrs[self._idiag_udot_idx] = int(hud)
+                bound.launch(
+                    self._stream,
+                    y_ptr=int(hd),
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
+                )
+            finally:
+                y_loc.restoreCUDAHandle(hd, "w")
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.ijac_diag_op._get_bc_helper("diagonal")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(d_vec, "rw") as d_owned:
+                    ker.launch(
+                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_owned
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._idiag_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r") if self._idiag_udot_idx is not None else None
+            )
+            hd = d_vec.getCUDAHandle("w")
+            try:
+                cptrs = {}
+                if self._idiag_u_idx is not None and hu is not None:
+                    cptrs[self._idiag_u_idx] = int(hu)
+                if self._idiag_udot_idx is not None and hud is not None:
+                    cptrs[self._idiag_udot_idx] = int(hud)
+                bound.launch(
+                    self._stream,
+                    y_ptr=int(hd),
+                    coeff_ptrs=cptrs or None,
+                    zero_output=True,
+                )
+            finally:
+                d_vec.restoreCUDAHandle(hd, "w")
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
         if self._jac_scale != 1.0:
             d_vec.scale(self._jac_scale)
         PETSc.Log.logFlops(self._idiag_flops)
@@ -916,6 +1106,12 @@ class TSProblem:
             self._g_vec.destroy()
         self._u_jac_vec.destroy()
         self._udot_jac_vec.destroy()
+        if self._udot_eval_local is not None:
+            self._udot_eval_local.destroy()
+            self._udot_eval_local = None
+        if self._halo is not None:
+            self._halo.destroy()
+            self._halo = None
         self._const_table.destroy()
         for buf in self._owned_buffers:
             buf.close()

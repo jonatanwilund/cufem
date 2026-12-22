@@ -10,6 +10,7 @@ import numpy as np
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.dolfinx.mesh import extract_bcs
 from cufem.petsc.vec_interop import (
+    comm_size,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
@@ -21,18 +22,6 @@ from cufem.runtime.mesh_gpu import MeshGPU
 
 def _owned_dof_count(V: Any) -> int:
     return int(V.dofmap.index_map.size_local) * int(V.dofmap.bs)
-
-
-def _comm_size(comm: Any) -> int:
-    if comm is None:
-        return 1
-    if hasattr(comm, "size"):
-        return int(comm.size)
-    if hasattr(comm, "getSize"):
-        return int(comm.getSize())
-    if hasattr(comm, "Get_size"):
-        return int(comm.Get_size())
-    return 1
 
 
 def function_to_cuda_vec(
@@ -131,6 +120,9 @@ def sync_function_to_device(
     stream: Any | None = None,
 ) -> None:
     """Copy a DOLFINx ``Function``'s local DOF array into an existing GPU ``Buffer``."""
+    comm = getattr(getattr(getattr(u, "function_space", None), "mesh", None), "comm", None)
+    if comm_size(comm) > 1 and hasattr(u.x, "scatter_forward"):
+        u.x.scatter_forward()
     host = np.ascontiguousarray(u.x.array, dtype=np.dtype(dtype))
     cc = _import_cuda_core()
     active_stream = stream if stream is not None else get_petsc_stream()
