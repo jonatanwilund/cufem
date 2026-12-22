@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+title: "cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler"
+message: "If you use cufem in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Wilund
+    given-names: Jonatan
+    email: jonatan.wilund@gmail.com
+repository-code: "https://github.com/jonatanwilund/cufem"
+license: MIT
+version: "0.3.0"

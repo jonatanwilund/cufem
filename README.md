@@ -167,3 +167,21 @@ compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
 - [DOLFINx Adapter Layer (`cufem.dolfinx`)](docs/dolfinx.md)
 - [Testing, Telemetry & Auto-Tuning](docs/testing_and_profiling.md)
 - [CUDA & PETSc CLI Profiling Guide](docs/profiling.md)
+
+## Citing
+
+If you use `cufem` in your research, please cite it using [CITATION.cff](CITATION.cff) or the following BibTeX entry:
+
+```bibtex
+@software{wilund_cufem,
+  author  = {Wilund, Jonatan},
+  title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
+  url     = {https://github.com/jonatanwilund/cufem},
+  version = {0.3.0},
+  year    = {2026}
+}
+```
+
+## License
+
+`cufem` is licensed under the [MIT License](LICENSE).
