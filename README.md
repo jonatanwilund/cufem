@@ -10,6 +10,7 @@
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Disk Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident `LinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and `distributed_mat_shell` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
   - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`)
   - `SNESProblem` (nonlinear Newton–Krylov `SNES` with dynamic GPU BC updates)
@@ -108,6 +109,18 @@ uv run python examples/sod_shock_tube_bdf_rv.py \
   --cell-type quadrilateral --nx 400 --ny 80 --autotune --save-every 0
 ```
 
+### DOLFINx + `cufem` GPU Example (`cufem.dolfinx`)
+
+Run [examples/dolfinx_poisson_gpu.py](examples/dolfinx_poisson_gpu.py) (requires `dolfinx` + `mpi4py` + CUDA `petsc4py` in the same environment; see [docs/dolfinx.md](docs/dolfinx.md)):
+
+```bash
+# 2D Q2 advection-diffusion with MeshTags, DG0 coeff, & vector Constant, verified vs. DOLFINx LU
+python examples/dolfinx_poisson_gpu.py --n 16 --verify
+
+# 3D Q2 hexahedral solve with XDMF output
+python examples/dolfinx_poisson_gpu.py --dim 3 --n 12 --output poisson_3d.xdmf
+```
+
 ### CEED Bake-Off Problems (`BP1`–`BP6`)
 
 ```bash
@@ -133,5 +146,6 @@ compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
 - [UFL Symbolic Pipeline](docs/ufl.md)
 - [CUDA Matrix-Free Strategies](docs/cuda.md)
 - [PETSc MatShell, SNES & TS Integration](docs/petsc_matshell.md)
+- [DOLFINx Adapter Layer (`cufem.dolfinx`)](docs/dolfinx.md)
 - [Testing, Telemetry & Auto-Tuning](docs/testing_and_profiling.md)
 - [CUDA & PETSc CLI Profiling Guide](docs/profiling.md)

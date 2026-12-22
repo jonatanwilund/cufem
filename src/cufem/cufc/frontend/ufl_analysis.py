@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -9,6 +10,10 @@ import basix
 import ufl
 import ufl.algorithms
 from ufl.algorithms.formdata import FormData
+
+_COMPUTE_FORM_DATA_PARAMS: frozenset[str] = frozenset(
+    inspect.signature(ufl.algorithms.compute_form_data).parameters
+)
 
 FormMode = Literal[
     "action", "residual", "diagonal", "block_diagonal", "adjoint_action", "scalar", "raw"
@@ -247,20 +252,22 @@ def analyze_form(
         (ufl.Jacobian, ufl.JacobianInverse, ufl.JacobianDeterminant) if preserve_geometry else ()
     )
 
-    fd = ufl.algorithms.compute_form_data(
-        working_form,
-        do_apply_function_pullbacks=True,
-        do_apply_integral_scaling=True,
-        do_apply_geometry_lowering=True,
-        preserve_geometry_types=preserved,
-        do_cancel_jacobian_products=cancel_jacobian_products,
-        do_apply_default_restrictions=True,
-        do_apply_restrictions=True,
-        do_estimate_degrees=True,
-        do_append_everywhere_integrals=False,
-        do_replace_functions=False,
-        complex_mode=complex_mode,
-    )
+    cfd_kwargs: dict[str, Any] = {
+        "do_apply_function_pullbacks": True,
+        "do_apply_integral_scaling": True,
+        "do_apply_geometry_lowering": True,
+        "preserve_geometry_types": preserved,
+        "do_apply_default_restrictions": True,
+        "do_apply_restrictions": True,
+        "do_estimate_degrees": True,
+        "do_append_everywhere_integrals": False,
+        "do_replace_functions": False,
+        "complex_mode": complex_mode,
+    }
+    if "do_cancel_jacobian_products" in _COMPUTE_FORM_DATA_PARAMS:
+        cfd_kwargs["do_cancel_jacobian_products"] = cancel_jacobian_products
+
+    fd = ufl.algorithms.compute_form_data(working_form, **cfd_kwargs)
 
     preprocessed = fd.preprocessed_form
     domains = preprocessed.ufl_domains()

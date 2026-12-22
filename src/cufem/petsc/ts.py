@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -31,12 +32,17 @@ from cufem.runtime.operator import BoundOperator, MatrixFreeOperator, compile_fo
 _TS_PREFIX_COUNTER = itertools.count(1)
 
 
+def _const_flat_size(c_obj: ufl.Constant) -> int:
+    return math.prod(int(s) for s in c_obj.ufl_shape)
+
+
 class _ConstantTable:
     """Maps UFL ``Constant`` objects to per-operator persistent GPU constant buffers.
 
-    Handles user constants, an optional ``time_constant`` (updated automatically on each
-    PETSc ``TS`` stage), and the internal shift constant ``a`` in ``dF/du + a * dF/du_dot``
-    without fragile positional index assumptions across differentiated forms.
+    Handles scalar, vector, and tensor user constants, an optional ``time_constant``
+    (updated automatically on each PETSc ``TS`` stage), and the internal shift constant
+    ``a`` in ``dF/du + a * dF/du_dot`` without fragile positional index assumptions across
+    differentiated forms.
     """
 
     def __init__(self, mesh: MeshGPU, stream: Any) -> None:
@@ -44,16 +50,26 @@ class _ConstantTable:
         self._stream = stream
         self._dtype = mesh.dtype
         self._cc = _import_cuda_core()
-        self._values: dict[ufl.Constant, float] = {}
+        self._values: dict[ufl.Constant, npt.NDArray[Any]] = {}
         # Each entry: (op_constants_tuple, host_arr, host_buf, gpu_buf)
         self._entries: dict[
             int, tuple[tuple[ufl.Constant, ...], npt.NDArray[Any], Any, Any]
         ] = {}
-        # Reverse index: ufl.Constant -> list of (entry_key, slot_index)
-        self._slots: dict[ufl.Constant, list[tuple[int, int]]] = {}
+        # Reverse index: ufl.Constant -> list of (entry_key, offset, size)
+        self._slots: dict[ufl.Constant, list[tuple[int, int, int]]] = {}
 
-    def set_initial(self, const_obj: ufl.Constant, value: float) -> None:
-        self._values[const_obj] = float(value)
+    def _normalize_value(self, const_obj: ufl.Constant, value: Any) -> npt.NDArray[Any]:
+        arr = np.asarray(value, dtype=self._dtype).ravel()
+        expected = _const_flat_size(const_obj)
+        if arr.size != expected:
+            raise ValueError(
+                f"Constant {const_obj!r} with shape {const_obj.ufl_shape} expects "
+                f"{expected} scalar value(s), got {arr.size}."
+            )
+        return arr
+
+    def set_initial(self, const_obj: ufl.Constant, value: Any) -> None:
+        self._values[const_obj] = self._normalize_value(const_obj, value)
 
     def register_operator(self, op: MatrixFreeOperator) -> Any | None:
         """Allocate and populate a persistent GPU constants buffer for ``op`` (if needed)."""
@@ -64,52 +80,58 @@ class _ConstantTable:
         if key in self._entries:
             return self._entries[key][3]
 
-        host = np.empty(len(op_consts), dtype=self._dtype)
-        for slot, c_obj in enumerate(op_consts):
+        total_size = sum(_const_flat_size(c) for c in op_consts)
+        host = np.empty(total_size, dtype=self._dtype)
+        offset = 0
+        slot_specs: list[tuple[ufl.Constant, int, int]] = []
+        for c_obj in op_consts:
             if c_obj not in self._values:
                 raise ValueError(
                     f"Missing initial value for UFL Constant {c_obj!r} required by compiled form."
                 )
-            host[slot] = self._values[c_obj]
+            sz = _const_flat_size(c_obj)
+            host[offset : offset + sz] = self._values[c_obj]
+            slot_specs.append((c_obj, offset, sz))
+            offset += sz
 
         hbuf = self._cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
         gbuf = to_device(host, device=self._mesh.device, stream=self._stream)
         self._entries[key] = (op_consts, host, hbuf, gbuf)
-        for slot, c_obj in enumerate(op_consts):
-            self._slots.setdefault(c_obj, []).append((key, slot))
+        for c_obj, off, sz in slot_specs:
+            self._slots.setdefault(c_obj, []).append((key, off, sz))
         return gbuf
 
-    def set_value(self, const_obj: ufl.Constant, value: float, *, sync: bool = False) -> bool:
+    def set_value(self, const_obj: ufl.Constant, value: Any, *, sync: bool = False) -> bool:
         """Update one UFL ``Constant`` across all registered GPU buffers if it changed."""
-        fval = float(value)
+        arr = self._normalize_value(const_obj, value)
         prev = self._values.get(const_obj)
-        if prev is not None and prev == fval:
+        if prev is not None and np.array_equal(prev, arr):
             return False
-        self._values[const_obj] = fval
+        self._values[const_obj] = arr
         targets = self._slots.get(const_obj)
         if not targets:
             return True
-        for key, slot in targets:
+        for key, off, sz in targets:
             _, host, hbuf, gbuf = self._entries[key]
-            host[slot] = fval
+            host[off : off + sz] = arr
             gbuf.copy_from(hbuf, stream=self._stream)
         if sync:
             self._stream.sync()
         return True
 
-    def update_many(self, updates: Mapping[ufl.Constant, float], *, sync: bool = True) -> bool:
+    def update_many(self, updates: Mapping[ufl.Constant, Any], *, sync: bool = True) -> bool:
         """Batch-update multiple constants and push each dirty operator buffer once."""
         dirty_keys: set[int] = set()
         changed = False
         for c_obj, val in updates.items():
-            fval = float(val)
+            arr = self._normalize_value(c_obj, val)
             prev = self._values.get(c_obj)
-            if prev is not None and prev == fval:
+            if prev is not None and np.array_equal(prev, arr):
                 continue
-            self._values[c_obj] = fval
+            self._values[c_obj] = arr
             changed = True
-            for key, slot in self._slots.get(c_obj, ()):
-                self._entries[key][1][slot] = fval
+            for key, off, sz in self._slots.get(c_obj, ()):
+                self._entries[key][1][off : off + sz] = arr
                 dirty_keys.add(key)
         for key in dirty_keys:
             _, _, hbuf, gbuf = self._entries[key]
@@ -177,9 +199,9 @@ class TSProblem:
         g_bc: npt.NDArray[Any] | None = None,
         g_bc_fn: Callable[[float], npt.NDArray[Any]] | None = None,
         bc_updater: Callable[[float, Any, Any], None] | None = None,
-        coeff_arrays: Mapping[int | ufl.Coefficient, npt.NDArray[Any]] | None = None,
-        coeff_dofmaps: Mapping[int | ufl.Coefficient, npt.NDArray[np.integer[Any]]] | None = None,
-        constants: Mapping[ufl.Constant, float] | Sequence[float] | npt.NDArray[Any] | None = None,
+        coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
+        coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
+        constants: Mapping[ufl.Constant, Any] | Sequence[float] | npt.NDArray[Any] | None = None,
         ts_type: str = "bdf",
         bdf_order: int = 2,
         adapt_type: str = "none",
@@ -235,17 +257,21 @@ class TSProblem:
         if constants is not None:
             if isinstance(constants, Mapping):
                 for c_obj, val in constants.items():
-                    self._const_table.set_initial(c_obj, float(val))
+                    self._const_table.set_initial(c_obj, val)
             else:
                 seq = np.asarray(constants, dtype=np.float64).ravel()
-                if seq.size != len(self._ifunc_orig_consts):
+                expected_total = sum(_const_flat_size(c) for c in self._ifunc_orig_consts)
+                if seq.size != expected_total:
                     raise ValueError(
                         f"Positional `constants` length {seq.size} does not match "
-                        f"ifunction_form.constants() length {len(self._ifunc_orig_consts)}. "
-                        "Pass a dict[ufl.Constant, float] when rhs_form introduces extra constants."
+                        f"flattened ifunction_form.constants() length {expected_total}. "
+                        "Pass a dict[ufl.Constant, value] when rhs_form introduces extra constants."
                     )
-                for c_obj, val in zip(self._ifunc_orig_consts, seq, strict=True):
-                    self._const_table.set_initial(c_obj, float(val))
+                off = 0
+                for c_obj in self._ifunc_orig_consts:
+                    sz = _const_flat_size(c_obj)
+                    self._const_table.set_initial(c_obj, seq[off : off + sz])
+                    off += sz
 
         self._block_jacobi_pc: BlockJacobiPC | None = None
         self._bdiag_u_idx: int | None = None
@@ -293,7 +319,14 @@ class TSProblem:
             fconsts = form.constants()
             if not fconsts:
                 return None
-            return [self._const_table._values.get(c, 1.0) for c in fconsts]
+            flat: list[float] = []
+            for c in fconsts:
+                arr = self._const_table._values.get(c)
+                if arr is None:
+                    flat.extend([1.0] * _const_flat_size(c))
+                else:
+                    flat.extend(float(x) for x in arr)
+            return flat
 
         # 1. Compile (or auto-tune) IFunction F(t, u, u_dot; v)
         if autotune:
@@ -784,21 +817,25 @@ class TSProblem:
 
     def update_constants(
         self,
-        constants: Mapping[ufl.Constant, float] | Sequence[float] | npt.NDArray[Any],
+        constants: Mapping[ufl.Constant, Any] | Sequence[float] | npt.NDArray[Any],
     ) -> None:
         """Update user UFL constants in-place on GPU across all compiled operators."""
         if isinstance(constants, Mapping):
-            updates = {c_obj: float(v) for c_obj, v in constants.items()}
+            updates: dict[ufl.Constant, Any] = dict(constants)
         else:
             seq = np.asarray(constants, dtype=np.float64).ravel()
-            if seq.size != len(self._ifunc_orig_consts):
+            expected_total = sum(_const_flat_size(c) for c in self._ifunc_orig_consts)
+            if seq.size != expected_total:
                 raise ValueError(
                     f"Positional `constants` length {seq.size} does not match "
-                    f"ifunction_form.constants() length {len(self._ifunc_orig_consts)}."
+                    f"flattened ifunction_form.constants() length {expected_total}."
                 )
-            updates = {
-                c_obj: float(v) for c_obj, v in zip(self._ifunc_orig_consts, seq, strict=True)
-            }
+            updates = {}
+            off = 0
+            for c_obj in self._ifunc_orig_consts:
+                sz = _const_flat_size(c_obj)
+                updates[c_obj] = seq[off : off + sz]
+                off += sz
         if self._const_table.update_many(updates, sync=True):
             self._ijac_mat.stateIncrease()
 

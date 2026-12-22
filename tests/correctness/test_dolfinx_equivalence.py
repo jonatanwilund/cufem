@@ -1,0 +1,499 @@
+"""End-to-end equivalence tests comparing cufem.dolfinx against live DOLFINx assembly.
+
+Skipped automatically when ``dolfinx`` is not installed; run explicitly in a DOLFINx
+environment via ``pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import basix.ufl
+import numpy as np
+import pytest
+import ufl
+
+dolfinx = pytest.importorskip("dolfinx")
+MPI = pytest.importorskip("mpi4py.MPI")
+PETSc = pytest.importorskip("petsc4py.PETSc")
+
+from dolfinx import fem, mesh  # noqa: E402
+from dolfinx.fem import petsc as fem_petsc  # noqa: E402
+
+import cufem.dolfinx as cdx  # noqa: E402
+from cufem import CompileOptions  # noqa: E402
+from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, to_device  # noqa: E402
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs(tmp_path: Path) -> None:
+    """Compare cufem.dolfinx.LinearProblem vs dolfinx.fem.petsc.LinearProblem to 1e-10."""
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 12, 12, mesh.CellType.quadrilateral)
+    V = fem.functionspace(msh, ("Lagrange", 2))
+    W0 = fem.functionspace(msh, ("DG", 0))
+
+    tdim = msh.topology.dim
+    fdim = tdim - 1
+    msh.topology.create_connectivity(fdim, tdim)
+
+    left_cells = mesh.locate_entities(msh, tdim, lambda x: x[0] <= 0.5 + 1e-12)
+    all_cells = np.arange(msh.topology.index_map(tdim).size_local, dtype=np.int32)
+    c_vals = np.full(all_cells.size, 2, dtype=np.int32)
+    c_vals[left_cells] = 1
+    cell_tags = mesh.meshtags(msh, tdim, all_cells, c_vals)
+
+    robin_facets = mesh.locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[1], 0.0))
+    neum_facets = mesh.locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[1], 1.0))
+    f_idx = np.concatenate([robin_facets, neum_facets]).astype(np.int32)
+    f_val = np.concatenate(
+        [
+            np.full(robin_facets.size, 10, dtype=np.int32),
+            np.full(neum_facets.size, 20, dtype=np.int32),
+        ]
+    )
+    order = np.argsort(f_idx)
+    facet_tags = mesh.meshtags(msh, fdim, f_idx[order], f_val[order])
+
+    kappa = fem.Function(W0)
+    kappa.interpolate(lambda x: 1.0 + 0.5 * x[0] + 0.25 * x[1])
+    beta = fem.Constant(msh, np.array([0.3, -0.2], dtype=np.float64))
+    alpha = fem.Constant(msh, 1.5)
+
+    dx = ufl.Measure("dx", domain=msh, subdomain_data=cell_tags)
+    ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    x = ufl.SpatialCoordinate(msh)
+
+    a = (
+        kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx(1)
+        + 2.0 * kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx(2)
+        + ufl.dot(beta, ufl.grad(u)) * v * dx
+        + alpha * u * v * ds(10)
+    )
+    L = (1.0 + x[0] * x[1]) * v * dx + 0.5 * v * ds(20)
+
+    dir_facets = mesh.locate_entities_boundary(
+        msh, fdim, lambda x: np.isclose(x[0], 0.0) | np.isclose(x[0], 1.0)
+    )
+    dir_dofs = fem.locate_dofs_topological(V, fdim, dir_facets)
+    u_D = fem.Function(V)
+    u_D.interpolate(lambda x: 1.0 + 0.5 * x[0] - 0.3 * x[1] ** 2)
+    bcs = [fem.dirichletbc(u_D, dir_dofs)]
+
+    # Reference DOLFINx direct solve
+    ref_prob = fem_petsc.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="ref_poisson_",
+    )
+    u_ref = ref_prob.solve()
+
+    # GPU matrix-free cufem.dolfinx solve
+    u_gpu = fem.Function(V)
+    opts = CompileOptions(cache_dir=tmp_path)
+    with cdx.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        u=u_gpu,
+        petsc_options={"ksp_type": "gmres", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.solve()
+        assert prob.ksp.getConvergedReason() > 0
+
+    np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10)
+
+    # Compare rank-0 scalar functional assembly
+    J = (ufl.inner(ufl.grad(u_gpu), ufl.grad(u_gpu)) + u_gpu * u_gpu) * dx(1) + u_gpu * ds(10)
+    j_ref = float(fem.assemble_scalar(fem.form(J)))
+    j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+    assert j_gpu == pytest.approx(j_ref, rel=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg(tmp_path: Path) -> None:
+    """Compare vector elasticity with V.sub(i) BC and SIPG DG (dS) vs DOLFINx reference."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
+    tdim = msh.topology.dim
+    fdim = tdim - 1
+    msh.topology.create_connectivity(fdim, tdim)
+
+    # Part A: 2D P2 vector elasticity with V.sub(1) subspace BC + BlockJacobiPC
+    V = fem.functionspace(msh, ("Lagrange", 2, (2,)))
+    left = mesh.locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[0], 0.0))
+    bottom = mesh.locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[1], 0.0))
+    dofs_left = fem.locate_dofs_topological(V, fdim, left)
+    dofs_bot_y = fem.locate_dofs_topological(V.sub(1), fdim, bottom)
+    bcs = [
+        fem.dirichletbc(np.array([0.1, 0.0], dtype=np.float64), dofs_left, V),
+        fem.dirichletbc(np.float64(0.0), dofs_bot_y, V.sub(1)),
+    ]
+
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    eps = lambda w: ufl.sym(ufl.grad(w))  # noqa: E731
+    sigma = lambda w: 2.0 * eps(w) + 1.5 * ufl.tr(eps(w)) * ufl.Identity(2)  # noqa: E731
+    a = ufl.inner(sigma(u), ufl.grad(v)) * ufl.dx
+    L = ufl.inner(ufl.as_vector([0.0, -1.0]), v) * ufl.dx
+
+    u_ref = fem_petsc.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="ref_elas_",
+    ).solve()
+
+    u_gpu = fem.Function(V)
+    with cdx.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        u=u_gpu,
+        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.shell.attach_block_jacobi(prob.ksp.getPC())
+        prob.solve()
+        assert prob.ksp.getConvergedReason() > 0
+
+    np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10)
+
+    # Part B: 2D DG1 SIPG Poisson (dx + dS + ds)
+    Vdg = fem.functionspace(msh, ("DG", 1))
+    ud, vd = ufl.TrialFunction(Vdg), ufl.TestFunction(Vdg)
+    n = ufl.FacetNormal(msh)
+    gamma = fem.Constant(msh, 80.0)  # Penalty alpha / h
+
+    a_dg = (
+        ufl.inner(ufl.grad(ud), ufl.grad(vd)) * ufl.dx
+        - ufl.inner(ufl.avg(ufl.grad(ud)), ufl.jump(vd, n)) * ufl.dS
+        - ufl.inner(ufl.jump(ud, n), ufl.avg(ufl.grad(vd))) * ufl.dS
+        + gamma * ufl.dot(ufl.jump(ud, n), ufl.jump(vd, n)) * ufl.dS
+        - ufl.inner(ufl.grad(ud), vd * n) * ufl.ds
+        - ufl.inner(ud * n, ufl.grad(vd)) * ufl.ds
+        + gamma * ud * vd * ufl.ds
+    )
+    L_dg = 1.0 * vd * ufl.dx
+
+    u_dg_ref = fem_petsc.LinearProblem(
+        a_dg,
+        L_dg,
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="ref_dg_",
+    ).solve()
+
+    u_dg_gpu = fem.Function(Vdg)
+    with cdx.LinearProblem(
+        a_dg,
+        L_dg,
+        u=u_dg_gpu,
+        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob_dg:
+        prob_dg.solve()
+        assert prob_dg.ksp.getConvergedReason() > 0
+
+    np.testing.assert_allclose(u_dg_gpu.x.array, u_dg_ref.x.array, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_equivalence_snes_ts_and_pmultigrid(tmp_path: Path) -> None:
+    """Verify snes_problem, ts_problem (BDF2 + GPU bc_updater), and 3D Q1->Q2 p_multigrid."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
+    V = fem.functionspace(msh, ("Lagrange", 1))
+    tdim = msh.topology.dim
+    fdim = tdim - 1
+    msh.topology.create_connectivity(fdim, tdim)
+
+    bdry_facets = mesh.locate_entities_boundary(
+        msh,
+        fdim,
+        lambda x: np.isclose(x[0], 0.0)
+        | np.isclose(x[0], 1.0)
+        | np.isclose(x[1], 0.0)
+        | np.isclose(x[1], 1.0),
+    )
+    bc_dofs = fem.locate_dofs_topological(V, fdim, bdry_facets)
+
+    # Part A: Nonlinear p-Laplacian via cdx.snes_problem (exact linear solution u = 1 + 2x - y)
+    u_nl = fem.Function(V)
+    v = ufl.TestFunction(V)
+    u_D = fem.Function(V)
+    u_D.interpolate(lambda x: 1.0 + 2.0 * x[0] - x[1])
+    bcs_nl = [fem.dirichletbc(u_D, bc_dofs)]
+
+    F_nl = (
+        (1.0 + ufl.inner(ufl.grad(u_nl), ufl.grad(u_nl)))
+        * ufl.inner(ufl.grad(u_nl), ufl.grad(v))
+        * ufl.dx
+    )
+    with cdx.snes_problem(
+        F_nl, u_nl, bcs=bcs_nl, compile_options=opts, warn_on_spills=False
+    ) as prob:
+        u_vec = cdx.function_to_cuda_vec(u_nl)
+        prob.apply_bc_to_vec(u_vec)
+        prob.snes.setTolerances(rtol=1e-11, atol=1e-12)
+        prob.snes.solve(None, u_vec)
+        assert prob.snes.getConvergedReason() > 0
+        cdx.cuda_vec_to_function(u_vec, u_nl)
+        u_vec.destroy()
+
+    np.testing.assert_allclose(u_nl.x.array, u_D.x.array, rtol=1e-10, atol=1e-10)
+
+    # Part B: Transient heat equation via cdx.ts_problem (u(x, y, t) = t + x + 2y)
+    u_t = fem.Function(V)
+    udot_t = fem.Function(V)
+    t_c = fem.Constant(msh, 0.0)
+    nu_c = fem.Constant(msh, 0.5)
+    F_ts = (udot_t * v + nu_c * ufl.inner(ufl.grad(u_t), ufl.grad(v)) - 1.0 * v) * ufl.dx
+
+    u_t.interpolate(lambda x: x[0] + 2.0 * x[1])
+    bcs_t0 = [fem.dirichletbc(u_t, bc_dofs)]
+
+    bc_src = """
+extern "C" __global__ void test_dx_real_time_bc(
+    int n, double t, const double* __restrict__ base, double* __restrict__ g
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = t + base[i];
+}
+""".lstrip()
+    ker = compile_cuda_kernel(bc_src, "test_dx_real_time_bc", warn_on_spills=False)
+    n_tot = u_t.x.array.size
+
+    with cdx.mesh_from_dolfinx(V, bcs=bcs_t0) as ts_mesh:
+        d_base = to_device(
+            np.ascontiguousarray(u_t.x.array, dtype=np.float64),
+            device=ts_mesh.device,
+            stream=ts_mesh.stream,
+        )
+        ts_mesh.stream.sync()
+
+        def _updater(t_val: float, d_g: object, stream: object) -> None:
+            ker.launch(
+                stream, (n_tot + 255) // 256, 256, np.int32(n_tot), np.float64(t_val), d_base, d_g
+            )
+
+        with cdx.ts_problem(
+            F_ts,
+            u_t,
+            udot_t,
+            bcs=bcs_t0,
+            mesh_gpu=ts_mesh,
+            time_constant=t_c,
+            bc_updater=_updater,
+            ts_type="bdf",
+            bdf_order=2,
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as tprob:
+            u_vec = cdx.function_to_cuda_vec(u_t)
+            tprob.ts.setTime(0.0)
+            tprob.ts.setTimeStep(0.05)
+            tprob.ts.setMaxTime(0.2)
+            tprob.ts.setExactFinalTime(PETSc.TS.ExactFinalTime.MATCHSTEP)
+            tprob.ts.solve(u_vec)
+            cdx.cuda_vec_to_function(u_vec, u_t)
+            u_vec.destroy()
+        d_base.close()
+
+    pts = V.tabulate_dof_coordinates()
+    expected_t = 0.2 + pts[:, 0] + 2.0 * pts[:, 1]
+    np.testing.assert_allclose(u_t.x.array, expected_t, rtol=1e-10, atol=1e-10)
+
+    # Part C: 3D Q2 hex Poisson with cdx.p_multigrid (Q1 -> Q2) vs DOLFINx direct solve
+    msh3 = mesh.create_unit_cube(MPI.COMM_SELF, 4, 4, 4, mesh.CellType.hexahedron)
+    V_q1 = fem.functionspace(msh3, ("Lagrange", 1))
+    V_q2 = fem.functionspace(msh3, ("Lagrange", 2))
+    msh3.topology.create_connectivity(2, 3)
+
+    def _cube_bd(x: np.ndarray) -> np.ndarray:
+        return (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+            | np.isclose(x[2], 0.0)
+            | np.isclose(x[2], 1.0)
+        )
+
+    bd_f3 = mesh.locate_entities_boundary(msh3, 2, _cube_bd)
+    a_levels = []
+    bcs_levels = []
+    for V_l in (V_q1, V_q2):
+        ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+        a_levels.append(ufl.inner(ufl.grad(ul), ufl.grad(vl)) * ufl.dx)
+        dofs_l = fem.locate_dofs_topological(V_l, 2, bd_f3)
+        bcs_levels.append([fem.dirichletbc(np.float64(0.0), dofs_l, V_l)])
+
+    vf3 = ufl.TestFunction(V_q2)
+    L3 = 1.0 * vf3 * ufl.dx
+    u3_ref = fem_petsc.LinearProblem(
+        a_levels[-1],
+        L3,
+        bcs=bcs_levels[-1],
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="ref_pmg3d_",
+    ).solve()
+
+    with cdx.p_multigrid(
+        a_levels,
+        [V_q1, V_q2],
+        bcs=bcs_levels,
+        compile_options=opts,
+    ) as pmg:
+        b_vec = cdx.assemble_vector(
+            L3, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
+        )
+        x_vec, _ = pmg.fine_shell.create_vecs()
+        ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+        ksp.setOperators(pmg.fine_shell.mat)
+        ksp.setType("cg")
+        ksp.setTolerances(rtol=1e-11, atol=1e-14)
+        pmg.configure_pc(ksp.getPC())
+        ksp.solve(b_vec, x_vec)
+        assert ksp.getConvergedReason() > 0
+        u3_gpu = fem.Function(V_q2)
+        cdx.cuda_vec_to_function(x_vec, u3_gpu)
+        ksp.destroy()
+        x_vec.destroy()
+        b_vec.destroy()
+
+    np.testing.assert_allclose(u3_gpu.x.array, u3_ref.x.array, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_equivalence_stokes_block_and_distributed(tmp_path: Path) -> None:
+    """Verify Q2-Q1 Stokes block_mat_shell (Poiseuille) and distributed_mat_shell vs mat_shell."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
+    msh.topology.create_connectivity(1, 2)
+
+    # Part A: Mixed Q2-Q1 Taylor-Hood Stokes via block_mat_shell + MINRES + PCFIELDSPLIT
+    V_u = fem.functionspace(msh, ("Lagrange", 2, (2,)))
+    V_p = fem.functionspace(msh, ("Lagrange", 1))
+    W = ufl.FunctionSpace(
+        msh.ufl_domain(),
+        basix.ufl.mixed_element([V_u.ufl_element(), V_p.ufl_element()]),
+    )
+    u_m, p_m = ufl.TrialFunctions(W)
+    v_m, q_m = ufl.TestFunctions(W)
+    a_stokes = (
+        ufl.inner(ufl.grad(u_m), ufl.grad(v_m)) - p_m * ufl.div(v_m) - q_m * ufl.div(u_m)
+    ) * ufl.dx
+
+    u_bd_f = mesh.locate_entities_boundary(
+        msh,
+        1,
+        lambda x: np.isclose(x[0], 0.0)
+        | np.isclose(x[0], 1.0)
+        | np.isclose(x[1], 0.0)
+        | np.isclose(x[1], 1.0),
+    )
+    u_bc_dofs = fem.locate_dofs_topological(V_u, 1, u_bd_f)
+    u_in = fem.Function(V_u)
+    u_in.interpolate(lambda x: np.vstack([4.0 * x[1] * (1.0 - x[1]), np.zeros_like(x[0])]))
+
+    p_bc_dofs = np.array([0], dtype=np.int32)
+    bcs_u = [fem.dirichletbc(u_in, u_bc_dofs)]
+    bcs_p = [fem.dirichletbc(np.float64(0.0), p_bc_dofs, V_p)]
+
+    p_tr, q_te = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
+    a_pmass = p_tr * q_te * ufl.dx
+
+    with (
+        cdx.block_mat_shell(
+            a_stokes,
+            [V_u, V_p],
+            bcs=[bcs_u, bcs_p],
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as bshell,
+        cdx.mat_shell(a_pmass, bcs=bcs_p, compile_options=opts, warn_on_spills=False) as pm_sh,
+    ):
+        b_nest = bshell.create_nest_vec()
+        x_nest = bshell.create_nest_vec()
+        b_nest.set(0.0)
+        bshell.lift_rhs(b_nest)
+        P_nest = PETSc.Mat().createNest(
+            [[bshell.sub_shells[0][0].mat, None], [None, pm_sh.mat]],  # type: ignore[union-attr]
+            comm=PETSc.COMM_SELF,
+        )
+        P_nest.setVecType(PETSc.Vec.Type.CUDA)
+        P_nest.setUp()
+
+        ksp_s = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+        ksp_s.setOperators(bshell.mat, P_nest)
+        ksp_s.setType("minres")
+        ksp_s.setTolerances(rtol=1e-10, max_it=400)
+        pc_s = ksp_s.getPC()
+        pc_s.setType("fieldsplit")
+        is_u, is_p = bshell.get_fieldsplit_is()
+        pc_s.setFieldSplitIS(("u", is_u), ("p", is_p))
+        pc_s.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
+        pc_s.setUp()
+        sub_ksps = pc_s.getFieldSplitSubKSP()
+        sub_ksps[0].setType("cg")
+        sub_ksps[0].getPC().setType("jacobi")
+        sub_ksps[0].setTolerances(rtol=1e-6)
+        sub_ksps[1].setType("cg")
+        sub_ksps[1].getPC().setType("jacobi")
+        sub_ksps[1].setTolerances(rtol=1e-6)
+
+        ksp_s.solve(b_nest, x_nest)
+        assert ksp_s.getConvergedReason() > 0
+        u_sol, _ = x_nest.getNestSubVecs()
+        np.testing.assert_allclose(u_sol.getArray(), u_in.x.array, rtol=1e-8, atol=1e-8)
+
+        ksp_s.destroy()
+        P_nest.destroy()
+        b_nest.destroy()
+        x_nest.destroy()
+
+    # Part B: distributed_mat_shell vs mat_shell (single-rank exact agreement)
+    u_s, v_s = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
+    a_s = (ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) + u_s * v_s) * ufl.dx
+    left_f = mesh.locate_entities_boundary(msh, 1, lambda x: np.isclose(x[0], 0.0))
+    dofs_left = fem.locate_dofs_topological(V_p, 1, left_f)
+    bcs_s = [fem.dirichletbc(np.float64(0.0), dofs_left, V_p)]
+
+    rng = np.random.default_rng(123)
+    x_np = rng.standard_normal(V_p.dofmap.index_map.size_local)
+    with (
+        cdx.mat_shell(a_s, bcs=bcs_s, compile_options=opts, warn_on_spills=False) as sh,
+        cdx.distributed_mat_shell(
+            a_s, bcs=bcs_s, compile_options=opts, warn_on_spills=False
+        ) as dsh,
+    ):
+        x_v, y_s = sh.create_vecs()
+        _, y_d = sh.create_vecs()
+        _, d_s = sh.create_vecs()
+        _, d_d = sh.create_vecs()
+        x_v.setArray(x_np)
+        sh.mat.mult(x_v, y_s)
+        dsh.mat.mult(x_v, y_d)
+        sh.mat.getDiagonal(d_s)
+        dsh.mat.getDiagonal(d_d)
+        np.testing.assert_allclose(y_d.getArray(), y_s.getArray(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(d_d.getArray(), d_s.getArray(), rtol=1e-12, atol=1e-12)
+        x_v.destroy()
+        y_s.destroy()
+        y_d.destroy()
+        d_s.destroy()
+        d_d.destroy()

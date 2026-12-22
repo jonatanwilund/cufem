@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -9,6 +10,7 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
+from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
     _import_petsc,
@@ -97,7 +99,8 @@ class MatShell:
         *,
         comm: Any | None = None,
         trial_mesh: MeshGPU | None = None,
-        coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
+        coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
+        coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
         constants: npt.NDArray[Any] | list[float] | None = None,
         compile_diagonal: bool = True,
         max_regs_32bit: int = 64,
@@ -151,15 +154,20 @@ class MatShell:
         # Adjoint operator compiled lazily on first MATOP_MULT_TRANSPOSE
         self.adjoint_op: MatrixFreeOperator | None = None
 
-        # Auxiliary coefficient and constant buffers resident on GPU
+        # Auxiliary coefficient, dofmap, and constant buffers resident on GPU
         self._owned_buffers: list[Any] = []
+        self._coeff_dms_by_obj: dict[ufl.Coefficient, dict[DofmapLayout, Any]] = {}
         self._action_coeff_buffers: dict[int, Any] = {}
         self._diag_coeff_buffers: dict[int, Any] = {}
+        self._action_coeff_dms: dict[int, Any] = {}
+        self._diag_coeff_dms: dict[int, Any] = {}
         self._constants_buffer: Any | None = None
         self._bound_action: BoundOperator | None = None
         self._bound_diag: BoundOperator | None = None
         self._block_jacobi_pc: BlockJacobiPC | None = None
 
+        if coeff_dofmaps:
+            self.set_coefficient_dofmaps(coeff_dofmaps)
         if coeff_arrays:
             self.set_coefficients(coeff_arrays)
         if constants is not None:
@@ -190,6 +198,9 @@ class MatShell:
                 compile_options=self._compile_options,
                 warn_on_spills=self._warn_on_spills,
             )
+            bj_dms = self._bind_coeff_dms_for_op(bj.block_diag_op)
+            if bj_dms:
+                bj._coeff_dms.update(bj_dms)
             if self._action_coeff_buffers:
                 by_obj = {
                     self.action_op.form_spec.coefficients[idx]: buf
@@ -226,17 +237,53 @@ class MatShell:
         """Return the underlying GPU-resident PETSc ``Mat``."""
         return self._mat
 
-    def set_coefficients(self, coeff_arrays: dict[int, npt.NDArray[Any]]) -> None:
+    def _resolve_coeff_key(self, key: int | ufl.Coefficient) -> ufl.Coefficient:
+        if isinstance(key, int):
+            coeff: ufl.Coefficient = self.form.coefficients()[key]
+            return coeff
+        return key
+
+    def _bind_coeff_dms_for_op(self, op: MatrixFreeOperator) -> dict[int, Any]:
+        bound: dict[int, Any] = {}
+        if not self._coeff_dms_by_obj:
+            return bound
+        for red_idx, c_obj in enumerate(op.form_spec.coefficients):
+            dm_by_layout = self._coeff_dms_by_obj.get(c_obj)
+            if dm_by_layout is not None:
+                bound[red_idx] = dm_by_layout
+        return bound
+
+    def set_coefficient_dofmaps(
+        self, coeff_dofmaps: Mapping[Any, npt.NDArray[Any]]
+    ) -> None:
+        """Upload custom per-coefficient DOF maps (e.g., DG0 coefficients on a CG2 space)."""
+        for key, dm_arr in coeff_dofmaps.items():
+            c_obj = self._resolve_coeff_key(key)
+            dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
+            dm_soa = np.ascontiguousarray(dm_aos.T)
+            buf_aos = to_device(dm_aos, device=self.mesh.device, stream=self._stream)
+            buf_soa = to_device(dm_soa, device=self.mesh.device, stream=self._stream)
+            self._owned_buffers.extend([buf_aos, buf_soa])
+            self._coeff_dms_by_obj[c_obj] = {
+                DofmapLayout.AOS: buf_aos,
+                DofmapLayout.SOA: buf_soa,
+            }
+        self._action_coeff_dms = self._bind_coeff_dms_for_op(self.action_op)
+        if self.diagonal_op is not None:
+            self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
+        self._invalidate_bindings()
+
+    def set_coefficients(
+        self, coeff_arrays: Mapping[Any, npt.NDArray[Any]]
+    ) -> None:
         """Upload non-action form coefficients to GPU memory.
 
-        ``coeff_arrays`` is keyed by original form coefficient index (0, 1, ...) from the
-        bilinear form ``a(u, v)`` (excluding the matrix-free action vector ``x``).
+        ``coeff_arrays`` may be keyed either by original form coefficient index ``(0, 1, ...)``
+        from ``a(u, v)`` or directly by ``ufl.Coefficient`` object.
         """
-        orig_coeffs = self.form.coefficients()
-        # Map original coefficient object -> uploaded GPU buffer
         uploaded: dict[Any, Any] = {}
-        for orig_idx, arr in coeff_arrays.items():
-            c_obj = orig_coeffs[orig_idx]
+        for key, arr in coeff_arrays.items():
+            c_obj = self._resolve_coeff_key(key)
             buf = to_device(
                 np.asarray(arr, dtype=self.mesh.dtype),
                 device=self.mesh.device,
@@ -281,6 +328,7 @@ class MatShell:
             self._bound_action = self.action_op.bind(
                 self.mesh,
                 coeff_buffers=self._action_coeff_buffers,
+                coeff_dofmaps=self._action_coeff_dms or None,
                 constants_buffer=self._constants_buffer,
                 trial_mesh=None if is_square else self.trial_mesh,
                 trial_bc_mask=x_mask,
@@ -341,6 +389,7 @@ class MatShell:
                 if c_obj in by_obj:
                     adj_cbufs[red_idx] = by_obj[c_obj]
 
+        adj_dms = self._bind_coeff_dms_for_op(self.adjoint_op)
         with petsc_vec_buffer(x, "r") as d_x, petsc_vec_buffer(y, "w") as d_y:
             self.adjoint_op.apply_device(
                 self.mesh,
@@ -348,6 +397,7 @@ class MatShell:
                 d_y,
                 stream=self._stream,
                 coeff_buffers=adj_cbufs,
+                coeff_dofmaps=adj_dms or None,
                 constants_buffer=self._constants_buffer,
                 zero_output=True,
             )
@@ -366,11 +416,13 @@ class MatShell:
                 compile_options=self._compile_options,
                 warn_on_spills=self._warn_on_spills,
             )
+            self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
             self._bound_diag = None
         if self._bound_diag is None:
             self._bound_diag = self.diagonal_op.bind(
                 self.mesh,
                 coeff_buffers=self._diag_coeff_buffers,
+                coeff_dofmaps=self._diag_coeff_dms or None,
                 constants_buffer=self._constants_buffer,
                 apply_bc_identity=True,
             )
@@ -434,6 +486,7 @@ class MatShell:
                         d_ag_bc,
                         stream=self._stream,
                         coeff_buffers=self._action_coeff_buffers,
+                        coeff_dofmaps=self._action_coeff_dms or None,
                         constants_buffer=self._constants_buffer,
                         zero_output=True,
                     )

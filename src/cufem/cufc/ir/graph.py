@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -343,9 +344,11 @@ class _UFLScalarLowerer:
         self._coeff_map: dict[Any, int] = {
             c: idx for idx, c in enumerate(form_spec.coefficients)
         }
-        self._const_map: dict[Any, int] = {
-            c: idx for idx, c in enumerate(form_spec.constants)
-        }
+        self._const_map: dict[Any, int] = {}
+        const_offset = 0
+        for c in form_spec.constants:
+            self._const_map[c] = const_offset
+            const_offset += math.prod(int(s) for s in c.ufl_shape)
 
     def lower(self, expr: Any, index_env: dict[Any, int] | None = None) -> int:
         env = index_env if index_env is not None else {}

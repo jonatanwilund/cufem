@@ -4,11 +4,11 @@ requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
     "python_full_version >= '3.15' and sys_platform != 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
+    "python_full_version >= '3.15' and extra == 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
+    "python_full_version >= '3.15' and extra != 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
     "python_full_version < '3.15' and sys_platform == 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
     "python_full_version < '3.15' and sys_platform != 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
-    "python_full_version >= '3.15' and extra == 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
     "python_full_version < '3.15' and extra == 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
-    "python_full_version >= '3.15' and extra != 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
     "python_full_version < '3.15' and extra != 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
 ]
 conflicts = [[
@@ -275,7 +275,7 @@ nvvm = [
 
 [[package]]
 name = "cufem"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "fenics-basix" },

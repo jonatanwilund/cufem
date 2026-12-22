@@ -8,7 +8,7 @@ This document describes **`cufem`**'s automated verification suite, built-in com
 
 ## 1. Automated Test Suite (`tests/`)
 
-The test suite currently contains **245 active automated tests** (unit + GPU correctness + convergence + end-to-end PDE problem verification):
+The test suite currently contains **257 active automated tests** (unit + GPU correctness + convergence + end-to-end PDE problem verification + live DOLFINx equivalence):
 
 ### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, and GLL collocation detection.
@@ -25,6 +25,7 @@ The test suite currently contains **245 active automated tests** (unit + GPU cor
 - **[test_euler_forms.py](../tests/correctness/test_euler_forms.py)**: Weak Euler `ds` fluxes, scalar diagonal, and $4 \times 4$ nodal block-diagonal verification.
 - **[test_scalar_functional.py](../tests/correctness/test_scalar_functional.py)**: Rank-0 `mode="scalar"` functionals across all 5 strategies, cell types, `dx`/`ds`/`dS`, `BoundOperator`, and `autotune_form`.
 - **[test_subdomains_and_bcs.py](../tests/correctness/test_subdomains_and_bcs.py)**: Additive subdomain-tagged `dx(tag)`/`ds(tag)`/`dS(tag)` integrals and unified inhomogeneous / 100% GPU-resident time-dependent Dirichlet BCs across `MatShell`, `BlockMatShell`, `SNESProblem`, and `TSProblem`.
+- **[test_dolfinx_adapter.py](../tests/correctness/test_dolfinx_adapter.py)** & **[test_dolfinx_equivalence.py](../tests/correctness/test_dolfinx_equivalence.py)**: `cufem.dolfinx` adapter verification (`LinearProblem`, `mesh_from_dolfinx`, `MeshTags`, `DirichletBC`, vector `Constant`s, cross-space `coeff_dofmaps`, `SNES`, `TS`, `BlockMatShell`, `PMultigrid`, `DistributedMatShell`) plus 4 live `@pytest.mark.dolfinx` equivalence tests comparing directly against `dolfinx.fem.petsc` (`LinearProblem`, `V.sub(i)` BCs, DG1 SIPG `dx + dS + ds`, `SNES`, `TS`, 3D `PMultigrid`, Stokes `BlockMatShell`, and `DistributedMatShell`).
 - **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `PMultigrid` ($p$-multigrid V-cycles), `DistributedMatShell` ghost-scatter overlap, and `CapturedOperatorGraph` CUDA Graph replay.
 
 ### End-to-End PDE Problem Verification Suite (`tests/problems/`, `@pytest.mark.problem`)

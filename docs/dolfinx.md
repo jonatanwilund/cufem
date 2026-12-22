@@ -1,0 +1,142 @@
+# DOLFINx Adapter Layer (`cufem.dolfinx`)
+
+**`cufem.dolfinx`** is an optional, zero-boilerplate adapter layer that lets DOLFINx users keep their standard problem setup (`dolfinx.mesh.Mesh`, `dolfinx.fem.FunctionSpace`, `dolfinx.fem.Function`, `dolfinx.fem.Constant`, `dolfinx.mesh.MeshTags`, `dolfinx.fem.DirichletBC`, and `VTXWriter`/`XDMFFile` I/O) while running matrix-free assembly and PETSc `KSP` / `SNES` / `TS` / `PCMG` / `PCFIELDSPLIT` solves **100% GPU-resident** via `cufem` + PETSc `VECCUDA`.
+
+`dolfinx` is strictly optional: importing `cufem` never imports `dolfinx`, and `cufem.cufc` remains completely independent of DOLFINx.
+
+---
+
+## 1. Quickstart: Linear Solve (`LinearProblem`)
+
+```python
+from mpi4py import MPI
+import numpy as np
+import ufl
+from dolfinx import fem, io, mesh
+import cufem.dolfinx as cdx
+
+msh = mesh.create_unit_square(MPI.COMM_SELF, 64, 64, mesh.CellType.quadrilateral)
+V = fem.functionspace(msh, ("Lagrange", 2))
+W0 = fem.functionspace(msh, ("DG", 0))
+
+# Cross-space DG0 coefficient and vector/scalar DOLFINx Constants are extracted automatically
+kappa = fem.Function(W0)
+kappa.interpolate(lambda x: 1.0 + 0.5 * x[0])
+beta = fem.Constant(msh, np.array([0.3, -0.2], dtype=np.float64))
+
+# Standard DOLFINx MeshTags attached via ufl.Measure(..., subdomain_data=...) are auto-discovered
+dx = ufl.Measure("dx", domain=msh, subdomain_data=cell_tags)
+ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
+
+u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+a = kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx(1) + ufl.dot(beta, ufl.grad(u)) * v * ufl.dx + 2.0 * u * v * ds(10)
+L = f * v * ufl.dx + g_N * v * ds(20)
+bcs = [fem.dirichletbc(u_D, dirichlet_dofs)]
+
+uh = fem.Function(V)
+with cdx.LinearProblem(
+    a,
+    L,
+    bcs=bcs,
+    u=uh,
+    petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-11},
+) as prob:
+    prob.solve()  # 100% GPU-resident lifting + Krylov solve; copies result into uh + scatter_forward()
+
+# Rank-0 GPU scalar functional evaluation (supports dx, ds, dS, MeshTags, and MPI allreduce)
+energy = cdx.assemble_scalar(ufl.inner(ufl.grad(uh), ufl.grad(uh)) * ufl.dx)
+
+# Write directly using standard DOLFINx I/O
+with io.VTXWriter(msh.comm, "solution.bp", [uh]) as vtx:
+    vtx.write(0.0)
+```
+
+---
+
+## 2. Nonlinear (`snes_problem`) and Time-Dependent (`ts_problem`) Solves
+
+### Nonlinear Newton–Krylov (`SNES`)
+
+```python
+u = fem.Function(V)
+v = ufl.TestFunction(V)
+F = (1.0 + ufl.inner(ufl.grad(u), ufl.grad(u))) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx - f * v * ufl.dx
+
+with cdx.snes_problem(F, u, bcs=bcs) as prob:
+    u_vec = cdx.function_to_cuda_vec(u)
+    prob.apply_bc_to_vec(u_vec)  # Put initial guess on the Dirichlet manifold for exact symmetric J(u)
+    prob.snes.solve(None, u_vec)
+    cdx.cuda_vec_to_function(u_vec, u)
+    u_vec.destroy()
+```
+
+### Implicit & IMEX Time Integration (`TS`)
+
+```python
+u, u_dot = fem.Function(V), fem.Function(V)
+t_const = fem.Constant(msh, 0.0)
+nu = fem.Constant(msh, 0.05)
+F = (u_dot * v + nu * ufl.inner(ufl.grad(u), ufl.grad(v))) * ufl.dx
+
+# For 100% GPU-resident time-dependent Dirichlet BCs, pass bc_updater(t, d_g_bc, stream)
+with cdx.ts_problem(
+    F,
+    u,
+    u_dot,
+    bcs=bcs,
+    time_constant=t_const,
+    bc_updater=my_gpu_bc_kernel,  # Optional zero-host-sync GPU BC updater
+    ts_type="bdf",
+    bdf_order=2,
+) as prob:
+    u_vec = cdx.function_to_cuda_vec(u)
+    prob.ts.solve(u_vec)
+    cdx.cuda_vec_to_function(u_vec, u)
+    u_vec.destroy()
+```
+
+---
+
+## 3. Composable Builders & Preconditioners
+
+| Helper | Returns | Purpose |
+| --- | --- | --- |
+| `mesh_from_dolfinx(V, ...)` | `MeshGPU` | Converts DOLFINx `Mesh` (`(N, 3) -> (N, gdim)`), owned-cell `dofmap`, exterior/interior facets, `MeshTags`, and `DirichletBC`s (`dolfinx.fem.set_bc`). |
+| `mat_shell(a, bcs=...)` | `MatShell` | GPU matrix-free linear operator with auto-extracted `Function` coefficients, cross-space `coeff_dofmaps`, `Constant`s, and `MeshTags`. |
+| `assemble_vector(L, ...)` | `PETSc.Vec` (`VECCUDA`) | GPU assembly of rank-1 linear form `L(v)` (unmasked by default to match `dolfinx.fem.assemble_vector`). |
+| `assemble_scalar(J, ...)` | `float` | GPU `mode="scalar"` reduction across `dx`/`ds`/`dS` + `MeshTags` with `MPI_SUM` across ranks. |
+| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with automatic `lift_rhs`, isolated PETSc options prefix, and `cuda_vec_to_function`. |
+| `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) for `PCFIELDSPLIT`. |
+| `p_multigrid(a_levels, spaces, bcs=...)` | `PMultigrid` | Matrix-free GPU $p$-multigrid V-cycle hierarchy from coarse-to-fine DOLFINx spaces. |
+| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians on GPU. |
+| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, shift updates, and GPU `bc_updater`. |
+| `distributed_mat_shell(a, bcs=...)` | `DistributedMatShell` | MPI-parallel GPU linear operator overlapping ghost `VecScatter` with interior-cell kernels. |
+| `function_to_cuda_vec` / `cuda_vec_to_function` | `PETSc.Vec` / `Function` | Explicit host↔GPU transfers at setup and I/O boundaries (with `u.x.scatter_forward()`). |
+| `sync_bcs_to_gpu` / `sync_function_to_device` | `None` | Push updated DOLFINx `DirichletBC`s or auxiliary `Function`s onto existing GPU buffers. |
+
+---
+
+## 4. Element Support, DOF Ordering & MPI Notes
+
+- **Supported elements**: All identity-mapped scalar, vector, and tensor Lagrange (`CG`) and Discontinuous Galerkin (`DG`) elements on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` (including curved isoparametric meshes). Because DOLFINx applies entity-orientation DOF permutations directly to `V.dofmap.list` for higher-order Lagrange elements at `FunctionSpace` construction time, `V.dofmap.list` maps directly onto `cufem.cufc`'s reference Basix tables with zero runtime permutation overhead.
+- **Explicit guards**: Non-identity Piola elements ($H(\text{div})$ Raviart–Thomas/BDM, $H(\text{curl})$ Nédélec) and monolithic `MixedElement` spaces raise clear `NotImplementedError`s (use separate `[V, Q]` spaces with `block_mat_shell`).
+- **MPI**: `mesh_from_dolfinx` slices strictly to locally owned cells (`topology.index_map(tdim).size_local`) and owned facets (`topology.index_map(fdim).size_local`), `assemble_scalar` reduces across `comm`, and `distributed_mat_shell` maps `V.dofmap.index_map` directly into `DistributedMatShell`. Single-rank builders (`mat_shell`, `LinearProblem`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`) raise `NotImplementedError` if called with `comm.size > 1`.
+- **Verification**: Run live equivalence tests in any DOLFINx environment via:
+  ```bash
+  pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py
+  ```
+- **Example**: See [examples/dolfinx_poisson_gpu.py](../examples/dolfinx_poisson_gpu.py) for a complete 2D/3D advection-diffusion-reaction example with `MeshTags`, DG0 coefficients, vector/scalar `Constant`s, inhomogeneous `DirichletBC`s, optional `--verify` against `dolfinx.fem.petsc` (LU), and optional XDMF export.
+
+---
+
+## 5. Installing DOLFINx Alongside `cufem` + CUDA PETSc
+
+Because `dolfinx`, `basix`, `mpi4py`, and CUDA-enabled `petsc4py` must share the **same MPI library and nanobind ABI** in one Python environment, avoid mixing `apt`/`conda` CPU-only DOLFINx packages with a separately built CUDA `libpetsc.so`. Three clean options:
+
+1. **Container (Docker / Apptainer — easiest)**: Start from a CUDA + DOLFINx + CUDA-PETSc image (such as `benpachev/cudolfinx`) and install `cufem` with `pip install --no-deps ".[cu12]"`. Zero ABI or MPI mismatch issues on workstations or HPC (via `apptainer pull`).
+2. **Spack (recommended on HPC)**: Create a Spack environment combining `petsc+cuda` and `py-fenics-dolfinx` so Spack builds `basix`, `dolfinx`, `mpi4py`, and `petsc4py` against the exact same MPI, CUDA PETSc, and `nanobind`.
+3. **Native source build into `.venv`** (workstations with an existing CUDA PETSc at `$PETSC_PREFIX`):
+   - Build `basix` (C++ & Python) and `dolfinx` (C++ & Python) with the **same** `nanobind` version (e.g., `nanobind>=2.0,<3.0` — note that PyPI `fenics-basix` wheels use nanobind's `abi3` stable ABI and cannot share type registries with non-stable `dolfinx`).
+   - Build `mpi4py` with `LDSHARED="$PETSC_PREFIX/bin/mpicc -shared -L$PETSC_PREFIX/lib -Wl,-rpath,$PETSC_PREFIX/lib"` so `-lmpi` links PETSc's MPICH rather than a system OpenMPI in `/usr/lib`.
+   - Pass `-DPython3_EXECUTABLE="$PWD/.venv/bin/python"` to CMake when configuring C++ `dolfinx`, and use `.venv/bin/python` / `uv run --no-sync` afterward so `uv` does not overwrite the matching local `basix` build.
+

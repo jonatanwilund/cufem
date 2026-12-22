@@ -1,0 +1,140 @@
+"""Explicit host <-> GPU vector and BC transfers for DOLFINx Functions."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.dolfinx.mesh import extract_bcs
+from cufem.petsc.vec_interop import (
+    create_cuda_vec,
+    get_petsc_stream,
+    petsc_scalar_type,
+    petsc_vec_buffer,
+    validate_cuda_vec,
+)
+from cufem.runtime.mesh_gpu import MeshGPU
+
+
+def _owned_dof_count(V: Any) -> int:
+    return int(V.dofmap.index_map.size_local) * int(V.dofmap.bs)
+
+
+def _comm_size(comm: Any) -> int:
+    if comm is None:
+        return 1
+    if hasattr(comm, "size"):
+        return int(comm.size)
+    if hasattr(comm, "getSize"):
+        return int(comm.getSize())
+    if hasattr(comm, "Get_size"):
+        return int(comm.Get_size())
+    return 1
+
+
+def function_to_cuda_vec(
+    u: Any,
+    vec: Any | None = None,
+    *,
+    comm: Any | None = None,
+) -> Any:
+    """Copy a DOLFINx ``Function``'s owned DOFs into a GPU-resident PETSc ``VECCUDA``.
+
+    If ``vec`` is omitted, allocates a compatible ``VECCUDA`` (``VECSEQCUDA`` in serial or
+    ``VECMPICUDA`` under MPI) with matching block size.
+    """
+    V = u.function_space
+    bs = int(V.dofmap.bs)
+    n_owned = _owned_dof_count(V)
+    st = petsc_scalar_type()
+    np_dtype = np.float32 if st == "float32" else np.float64
+
+    if vec is None:
+        use_comm = comm if comm is not None else getattr(V.mesh, "comm", None)
+        vec = create_cuda_vec(n_owned, comm=use_comm, block_size=bs)
+    else:
+        validate_cuda_vec(vec)
+        if int(vec.getLocalSize()) != n_owned:
+            raise ValueError(
+                f"PETSc Vec local size {vec.getLocalSize()} does not match "
+                f"Function owned DOF count {n_owned}."
+            )
+
+    host = np.ascontiguousarray(u.x.array[:n_owned], dtype=np_dtype)
+    cc = _import_cuda_core()
+    stream = get_petsc_stream()
+    hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+    with petsc_vec_buffer(vec, "w") as d_vec:
+        d_vec.copy_from(hbuf, stream=stream)
+    stream.sync()
+    return vec
+
+
+def cuda_vec_to_function(
+    vec: Any,
+    u: Any,
+    *,
+    scatter_forward: bool = True,
+) -> Any:
+    """Copy a GPU-resident PETSc ``VECCUDA`` back into a DOLFINx ``Function``.
+
+    Updates ``u.x.array[:n_owned]`` and calls ``u.x.scatter_forward()`` by default so ``u``
+    is immediately consistent across MPI ghosts and ready for DOLFINx VTX/XDMF I/O or norms.
+    """
+    validate_cuda_vec(vec)
+    V = u.function_space
+    n_owned = _owned_dof_count(V)
+    if int(vec.getLocalSize()) != n_owned:
+        raise ValueError(
+            f"PETSc Vec local size {vec.getLocalSize()} does not match "
+            f"Function owned DOF count {n_owned}."
+        )
+
+    st = petsc_scalar_type()
+    np_dtype = np.float32 if st == "float32" else np.float64
+    host = np.empty(n_owned, dtype=np_dtype)
+
+    cc = _import_cuda_core()
+    stream = get_petsc_stream()
+    hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+    with petsc_vec_buffer(vec, "r") as d_vec:
+        hbuf.copy_from(d_vec, stream=stream)
+    stream.sync()
+
+    u.x.array[:n_owned] = host
+    if scatter_forward and hasattr(u.x, "scatter_forward"):
+        u.x.scatter_forward()
+    return u
+
+
+def sync_bcs_to_gpu(
+    mesh_gpu: MeshGPU,
+    V: Any,
+    bcs: Sequence[Any],
+    *,
+    stream: Any | None = None,
+) -> None:
+    """Re-evaluate DOLFINx ``DirichletBC`` values and upload them to ``mesh_gpu.d_bc_values``."""
+    bc_data = extract_bcs(V, bcs, dtype=mesh_gpu.dtype)
+    if bc_data.values is not None:
+        mesh_gpu.set_bc_values(bc_data.values, stream=stream)
+
+
+def sync_function_to_device(
+    u: Any,
+    d_buf: Any,
+    *,
+    dtype: Any = np.float64,
+    stream: Any | None = None,
+) -> None:
+    """Copy a DOLFINx ``Function``'s local DOF array into an existing GPU ``Buffer``."""
+    host = np.ascontiguousarray(u.x.array, dtype=np.dtype(dtype))
+    cc = _import_cuda_core()
+    active_stream = stream if stream is not None else get_petsc_stream()
+    hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+    d_buf.copy_from(hbuf, stream=active_stream)
+    if stream is None:
+        active_stream.sync()

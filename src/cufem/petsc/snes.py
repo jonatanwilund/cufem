@@ -75,7 +75,7 @@ class SNESProblem:
         comm: Any | None = None,
         g_bc: npt.NDArray[Any] | None = None,
         coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
-        coeff_dofmaps: dict[int, npt.NDArray[np.integer[Any]]] | None = None,
+        coeff_dofmaps: dict[int, npt.NDArray[Any]] | None = None,
         constants: npt.NDArray[Any] | list[float] | None = None,
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
