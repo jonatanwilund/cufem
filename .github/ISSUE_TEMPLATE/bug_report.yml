@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug, numerical mismatch, or crash in cufem
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Briefly describe what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: Paste a minimal UFL / Python script that reproduces the issue.
+      render: python
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: Include any traceback, CUDA error, register spill warning, or L1/L2 mismatch.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Hardware and software versions.
+      value: |
+        - GPU model & compute capability:
+        - CUDA version:
+        - PETSc / petsc4py version:
+        - DOLFINx version (if used):
+        - MPI implementation & rank count:
+        - Python / cufem version:
+    validations:
+      required: true
