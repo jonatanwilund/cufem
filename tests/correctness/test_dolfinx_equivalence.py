@@ -709,3 +709,247 @@ def test_dolfinx_nonlinear_problem_block_jacobi(tmp_path: Path) -> None:
         r_arr = np.asarray(r_ref.array, dtype=np.float64).reshape(-1, 2)
         r_arr[bc_dofs] = 0.0
         assert np.linalg.norm(r_arr) < 1e-10
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_bc_dof_set_changes(tmp_path: Path) -> None:
+    """Reassigning prob.bcs rebuilds GPU BC masks for LinearProblem and NonlinearProblem."""
+    from dolfinx import fem, mesh
+    from dolfinx.fem import petsc as fem_petsc
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
+    msh.topology.create_connectivity(1, 2)
+    V = fem.functionspace(msh, ("Lagrange", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    x = ufl.SpatialCoordinate(msh)
+    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+    L = (1.0 + x[0] - 0.5 * x[1]) * v * ufl.dx
+
+    f_x0 = mesh.locate_entities_boundary(msh, 1, lambda p: np.isclose(p[0], 0.0))
+    f_x1 = mesh.locate_entities_boundary(msh, 1, lambda p: np.isclose(p[0], 1.0))
+    f_y0 = mesh.locate_entities_boundary(msh, 1, lambda p: np.isclose(p[1], 0.0))
+    u_D = fem.Function(V)
+    u_D.interpolate(lambda p: 0.5 + 0.3 * p[0] - 0.2 * p[1])
+    bc_x0 = fem.dirichletbc(u_D, fem.locate_dofs_topological(V, 1, f_x0))
+    bc_x1 = fem.dirichletbc(u_D, fem.locate_dofs_topological(V, 1, f_x1))
+    bc_y0 = fem.dirichletbc(u_D, fem.locate_dofs_topological(V, 1, f_y0))
+
+    uh = fem.Function(V)
+    with cdx.LinearProblem(
+        a,
+        L,
+        bcs=[bc_x0],
+        u=uh,
+        petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        for idx, new_bcs in enumerate(([bc_x0], [bc_x0, bc_x1], [], [bc_y0])):
+            if idx > 0:
+                prob.bcs = new_bcs
+            prob.solve()
+            assert prob.ksp.getConvergedReason() > 0
+            u_ref = fem_petsc.LinearProblem(
+                a,
+                L,
+                bcs=new_bcs,
+                petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+                petsc_options_prefix=f"ref_bc_lp_{idx}_",
+            ).solve()
+            np.testing.assert_allclose(uh.x.array, u_ref.x.array, rtol=1e-9, atol=1e-9)
+
+    w = fem.Function(V)
+    F = (
+        ufl.inner(ufl.grad(w), ufl.grad(v)) * ufl.dx
+        + (w + 0.2 * w**3) * v * ufl.dx
+        - (1.0 + x[0]) * v * ufl.dx
+    )
+    with cdx.NonlinearProblem(
+        F,
+        w,
+        bcs=[bc_x0],
+        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        for new_bcs, active_dofs in (
+            ([bc_x0], fem.locate_dofs_topological(V, 1, f_x0)),
+            ([bc_x0, bc_x1], fem.locate_dofs_topological(V, 1, np.concatenate([f_x0, f_x1]))),
+            ([], np.empty(0, dtype=np.int32)),
+        ):
+            prob.bcs = new_bcs
+            prob.solve()
+            assert prob.snes.getConvergedReason() > 0
+            r_arr = np.asarray(fem.assemble_vector(fem.form(F)).array, dtype=np.float64)
+            if active_dofs.size > 0:
+                r_arr[active_dofs] = 0.0
+                np.testing.assert_allclose(
+                    w.x.array[active_dofs], u_D.x.array[active_dofs], atol=1e-11
+                )
+            assert np.linalg.norm(r_arr) < 1e-10
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_nested_nonlinear_problem(tmp_path: Path) -> None:
+    """Nested NonlinearProblem (Q2 x Q1) verifies Taylor O(h^2), set_update, and BC changes."""
+    from dolfinx import fem, mesh
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
+    msh.topology.create_connectivity(1, 2)
+    V0 = fem.functionspace(msh, ("Lagrange", 2))
+    V1 = fem.functionspace(msh, ("Lagrange", 1))
+    u0, u1 = fem.Function(V0), fem.Function(V1)
+    v0, v1 = ufl.TestFunction(V0), ufl.TestFunction(V1)
+    alpha = fem.Constant(msh, 0.8)
+    x = ufl.SpatialCoordinate(msh)
+    f0 = 1.0 + 0.5 * x[0]
+    f1 = 0.5 - 0.3 * x[1]
+
+    F0 = (ufl.inner(ufl.grad(u0), ufl.grad(v0)) + alpha * u0**3 * v0 + u1 * v0 - f0 * v0) * ufl.dx
+    F1 = (ufl.inner(ufl.grad(u1), ufl.grad(v1)) + (1.0 + u0**2) * u1 * v1 - f1 * v1) * ufl.dx
+
+    bdry = mesh.locate_entities_boundary(
+        msh, 1, lambda p: np.isclose(p[0], 0.0) | np.isclose(p[0], 1.0)
+    )
+    f_all = mesh.locate_entities_boundary(
+        msh, 1, lambda p: np.isclose(p[0], 0.0) | np.isclose(p[0], 1.0) | np.isclose(p[1], 0.0)
+    )
+    d0 = fem.locate_dofs_topological(V0, 1, bdry)
+    d1 = fem.locate_dofs_topological(V1, 1, bdry)
+    d0_all = fem.locate_dofs_topological(V0, 1, f_all)
+    g0 = fem.Function(V0)
+    g0.interpolate(lambda p: 0.2 + 0.1 * p[1])
+    g1 = fem.Function(V1)
+    g1.interpolate(lambda p: -0.1 + 0.15 * p[0])
+    bc0 = fem.dirichletbc(g0, d0)
+    bc1 = fem.dirichletbc(g1, d1)
+    bc0_all = fem.dirichletbc(g0, d0_all)
+
+    # 1. Exact Jacobian Taylor remainder O(h^2) on BlockSNESProblem
+    with cdx.block_snes_problem(
+        [F0, F1], [u0, u1], bcs=[bc0, bc1], compile_options=opts, warn_on_spills=False
+    ) as bprob:
+        rng = np.random.default_rng(7)
+        u_vec = bprob.create_nest_vec()
+        d_vec = bprob.create_nest_vec()
+        f_base = bprob.create_nest_vec()
+        f_pert = bprob.create_nest_vec()
+        jd_vec = bprob.create_nest_vec()
+        u_pert = bprob.create_nest_vec()
+        for sub_u, sub_d in zip(u_vec.getNestSubVecs(), d_vec.getNestSubVecs(), strict=True):
+            n = sub_u.getLocalSize()
+            sub_u.setArray(0.3 + 0.1 * rng.standard_normal(n))
+            sub_d.setArray(rng.standard_normal(n))
+        bprob.apply_bc_to_vec(u_vec)
+        for sub_d, dof_arr in zip(d_vec.getNestSubVecs(), (d0, d1), strict=True):
+            arr = sub_d.getArray().copy()
+            arr[dof_arr] = 0.0
+            sub_d.setArray(arr)
+        bprob.evaluate_residual(u_vec, f_base)
+        bprob.evaluate_jacobian_action(u_vec, d_vec, jd_vec)
+        errs = []
+        for h in (1e-2, 5e-3):
+            u_vec.copy(u_pert)
+            u_pert.axpy(h, d_vec)
+            bprob.evaluate_residual(u_pert, f_pert)
+            f_pert.axpy(-1.0, f_base)
+            f_pert.axpy(-h, jd_vec)
+            errs.append(float(f_pert.norm()))
+        assert errs[0] / errs[1] > 3.7, f"Expected O(h^2) Taylor ratio ~4, got {errs}"
+        for vec in (u_vec, d_vec, f_base, f_pert, jd_vec, u_pert):
+            vec.destroy()
+
+    # 2. Nested NonlinearProblem: flat BCs, set_update, update_constants, and BC change
+    update_its: list[int] = []
+    with cdx.NonlinearProblem(
+        [F0, F1],
+        [u0, u1],
+        bcs=[bc0, bc1],
+        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.set_update(lambda _snes, it: update_its.append(it))
+        prob.solve()
+        assert prob.snes.getConvergedReason() > 0
+        assert len(update_its) >= 2
+        for Fi, di in ((F0, d0), (F1, d1)):
+            r_arr = np.asarray(fem.assemble_vector(fem.form(Fi)).array, dtype=np.float64)
+            r_arr[di] = 0.0
+            assert np.linalg.norm(r_arr) < 1e-9
+
+        alpha.value = 1.6
+        prob.update_constants()
+        prob.bcs = [bc0_all, bc1]
+        prob.solve()
+        assert prob.snes.getConvergedReason() > 0
+        for Fi, di in ((F0, d0_all), (F1, d1)):
+            r_arr = np.asarray(fem.assemble_vector(fem.form(Fi)).array, dtype=np.float64)
+            r_arr[di] = 0.0
+            assert np.linalg.norm(r_arr) < 1e-9
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_discontinuous_geometry(tmp_path: Path) -> None:
+    """DOLFINx 0.12 discontinuous curved coordinate element matches DOLFINx LU reference."""
+    from dolfinx import fem, mesh
+    from dolfinx.fem import petsc as fem_petsc
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
+    cmap_dg = fem.coordinate_element(mesh.CellType.quadrilateral, 2, discontinuous=True)
+    msh_dg = fem.interpolate_geometry(msh, cmap_dg)
+    gx = msh_dg.geometry.x
+    px = gx[:, 0].copy()
+    py = gx[:, 1].copy()
+    gx[:, 0] = px + 0.04 * np.sin(np.pi * px) * np.sin(np.pi * py)
+    gx[:, 1] = py + 0.03 * np.sin(np.pi * px) * np.sin(np.pi * py)
+    msh_dg.topology.create_connectivity(1, 2)
+
+    V = fem.functionspace(msh_dg, ("Lagrange", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    x = ufl.SpatialCoordinate(msh_dg)
+    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+    L = (1.0 + x[0] * x[1]) * v * ufl.dx
+    bdry = mesh.locate_entities_boundary(
+        msh_dg, 1, lambda p: np.isclose(p[0], 0.0) | np.isclose(p[0], 1.0)
+    )
+    u_D = fem.Function(V)
+    u_D.interpolate(lambda p: 0.5 + 0.2 * p[1])
+    bcs = [fem.dirichletbc(u_D, fem.locate_dofs_topological(V, 1, bdry))]
+
+    uh = fem.Function(V)
+    with cdx.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        u=uh,
+        petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.solve()
+        assert prob.ksp.getConvergedReason() > 0
+
+    u_ref = fem_petsc.LinearProblem(
+        a,
+        L,
+        bcs=bcs,
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="ref_dg_geom_",
+    ).solve()
+    rel_err = np.linalg.norm(uh.x.array - u_ref.x.array) / np.linalg.norm(u_ref.x.array)
+    assert rel_err < 1e-10
+
+    J = (ufl.inner(ufl.grad(uh), ufl.grad(uh)) + uh * uh) * ufl.dx
+    j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+    j_ref = float(fem.assemble_scalar(fem.form(J)))
+    assert abs(j_gpu - j_ref) / abs(j_ref) < 1e-11

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -96,17 +96,61 @@ def _comm_local_rank(comm: Any | None) -> int:
     return 0
 
 
-def resolve_device_id(comm: Any | None = None, device_id: int | None = None) -> int:
-    """Resolve target CUDA device ID, matching PETSc's active context or local MPI rank."""
-    if device_id is not None:
-        return int(device_id)
+def petsc_cuda_device_id() -> int | None:
+    """Return PETSc's active CUDA device ordinal if initialized, else ``None``."""
+    try:
+        PETSc = _import_petsc()
+        dctx = PETSc.DeviceContext.getCurrent()
+        dev = dctx.getDevice()
+        if str(dev.getDeviceType()).lower() == "cuda":
+            return int(dev.getDeviceId())
+    except Exception:
+        pass
+    return None
+
+
+def cuda_pointer_device_id(ptr: int) -> int | None:
+    """Return the CUDA device ordinal owning ``ptr``, or ``None`` if unavailable."""
     try:
         cu = _import_cuda_driver()
-        err, dev = cu.cuCtxGetDevice()
+        err, dev = cu.cuPointerGetAttribute(
+            cu.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, int(ptr)
+        )
         if int(err) == 0:
             return int(dev)
     except Exception:
         pass
+    return None
+
+
+def verify_cuda_vec_device(
+    vec: Any,
+    expected_device_id: int,
+    *,
+    label: str = "VECCUDA",
+) -> None:
+    """Raise ``RuntimeError`` if a PETSc ``VECCUDA`` vector resides on the wrong GPU."""
+    validate_cuda_vec(vec)
+    handle = vec.getCUDAHandle("r")
+    try:
+        ptr_dev = cuda_pointer_device_id(int(handle))
+    finally:
+        vec.restoreCUDAHandle(handle, "r")
+    if ptr_dev is not None and ptr_dev != expected_device_id:
+        raise RuntimeError(
+            f"CUDA device mismatch: {label} lives on GPU {ptr_dev}, "
+            f"but MeshGPU is on GPU {expected_device_id}. "
+            "Use resolve_device_id(comm) or set per-rank CUDA_VISIBLE_DEVICES."
+        )
+
+
+def resolve_device_id(comm: Any | None = None, device_id: int | None = None) -> int:
+    """Resolve target CUDA device ID, matching PETSc's CUDA device or local MPI rank."""
+    if device_id is not None:
+        return int(device_id)
+    petsc_dev = petsc_cuda_device_id()
+    if petsc_dev is not None:
+        return petsc_dev
     try:
         cc = _import_cuda_core()
         num_gpus = int(cc.system.get_num_devices())
@@ -114,7 +158,16 @@ def resolve_device_id(comm: Any | None = None, device_id: int | None = None) -> 
         return 0
     if num_gpus <= 1:
         return 0
-    return _comm_local_rank(comm) % num_gpus
+    if comm_size(comm) > 1:
+        return _comm_local_rank(comm) % num_gpus
+    try:
+        cu = _import_cuda_driver()
+        err, dev = cu.cuCtxGetDevice()
+        if int(err) == 0:
+            return int(dev)
+    except Exception:
+        pass
+    return 0
 
 
 def validate_cuda_vec(vec: Any) -> None:
@@ -169,3 +222,33 @@ def petsc_vec_buffer(vec: Any, mode: AccessMode = "r") -> Iterator[Any]:
     finally:
         buf.close()
         vec.restoreCUDAHandle(handle, mode)
+
+
+def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
+    """Run ``fn`` on rank 0 first under MPI to populate caches without N-rank storms.
+
+    Broadcasts rank 0 success/error before non-zero ranks execute ``fn`` so all ranks
+    fail cleanly together instead of deadlocking if compilation raises.
+    """
+    if comm_size(comm) <= 1 or comm is None:
+        return fn()
+
+    mpi_comm = comm.tompi4py() if hasattr(comm, "tompi4py") else comm
+    rank = int(mpi_comm.rank)
+    err_msg: str | None = None
+    result: T | None = None
+    if rank == 0:
+        try:
+            result = fn()
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            err_msg_bcast = mpi_comm.bcast(err_msg, root=0)
+            del err_msg_bcast
+            raise
+        mpi_comm.bcast(None, root=0)
+        return result  # type: ignore[return-value]
+
+    err_msg = mpi_comm.bcast(None, root=0)
+    if err_msg is not None:
+        raise RuntimeError(f"Rank 0 compilation failed: {err_msg}")
+    return fn()

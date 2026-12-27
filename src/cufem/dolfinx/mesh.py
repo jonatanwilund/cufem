@@ -167,7 +167,7 @@ def extract_bcs(
     """Extract unrolled Dirichlet BC DOF indices (owned & local) and values from DOLFINx BCs.
 
     Supports scalar/vector constants, ``dolfinx.fem.Constant``, ``dolfinx.fem.Function``,
-    and collapsed subspace ``V.sub(i)`` BCs via ``dolfinx.fem.set_bc`` when real DOLFINx BCs
+    and collapsed subspace ``V.sub(i)`` BCs via ``bc.set(...)`` when real DOLFINx BCs
     are supplied.
     """
     if not bcs:
@@ -207,13 +207,8 @@ def extract_bcs(
     g_full = np.zeros(n_local_dofs, dtype=np_dtype)
 
     if all(_is_dolfinx_object(bc) for bc in bc_list):
-        if all(hasattr(bc, "set") and callable(bc.set) for bc in bc_list):
-            for bc in bc_list:
-                bc.set(g_full)
-        else:
-            import dolfinx.fem as dfem
-
-            dfem.set_bc(g_full, bc_list)
+        for bc in bc_list:
+            bc.set(g_full)
     else:
         for bc in bc_list:
             if hasattr(bc, "set") and callable(bc.set):

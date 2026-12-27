@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
+from cufem.cufc.frontend.ufl_analysis import prepare_action_form
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
@@ -23,6 +24,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
     validate_cuda_vec,
@@ -32,6 +34,12 @@ from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import BoundOperator, MatrixFreeOperator, compile_form
 
 _TS_PREFIX_COUNTER = itertools.count(1)
+
+
+def _cuda_buf_from_ptr(ptr: int, vec: Any) -> Any:
+    cc = _import_cuda_core()
+    itemsize = 4 if petsc_scalar_type() == "float32" else 8
+    return cc.Buffer.from_handle(ptr, int(vec.getLocalSize()) * itemsize)
 
 
 class _TSJacContext:
@@ -46,6 +54,17 @@ class _TSJacContext:
 
     def scale(self, mat: Any, alpha: float) -> None:
         self._owner._jac_scale_by(float(alpha))
+
+
+class _TSPCtx:
+    def __init__(self, owner: TSProblem) -> None:
+        self._owner = owner
+
+    def mult(self, mat: Any, dx: Any, y: Any) -> None:
+        self._owner._p_mult(dx, y)
+
+    def getDiagonal(self, mat: Any, d: Any) -> None:  # noqa: N802
+        self._owner._p_diagonal(d)
 
 
 class TSProblem:
@@ -81,6 +100,8 @@ class TSProblem:
         mesh: MeshGPU,
         *,
         rhs_form: ufl.Form | None = None,
+        P_form: ufl.Form | None = None,
+        shift_constant: ufl.Constant | None = None,
         time_constant: ufl.Constant | None = None,
         comm: Any | None = None,
         g_bc: npt.NDArray[Any] | None = None,
@@ -108,9 +129,11 @@ class TSProblem:
 
         self.ifunction_form = ifunction_form
         self.rhs_form = rhs_form
+        self.p_form = P_form
         self.state = state
         self.state_dot = state_dot
         self.time_constant = time_constant
+        self._last_shift = 1.0
         self.mesh = mesh
         self.comm = comm if comm is not None else PETSc.COMM_SELF
         self.scalar_type = scalar_type
@@ -123,7 +146,9 @@ class TSProblem:
         domains = ifunction_form.ufl_domains()
         if not domains:
             raise ValueError("ifunction_form has no UFL domain.")
-        self._shift_const = ufl.Constant(domains[0])
+        self._shift_const = (
+            shift_constant if shift_constant is not None else ufl.Constant(domains[0])
+        )
         V_state = state.ufl_function_space()
         d_u = ufl.TrialFunction(V_state)
         ijac_form = ufl.derivative(ifunction_form, state, d_u) + self._shift_const * ufl.derivative(
@@ -228,18 +253,22 @@ class TSProblem:
                 coeff_buffers=self._coeff_bufs_by_obj,
                 coeff_dofmaps=self._coeff_dms_by_obj,
                 constants=_const_vals_for(ifunction_form),
+                comm=self.comm,
             )
             self.autotune_results["ifunction"] = res_if
             self.ifunction_op: MatrixFreeOperator = res_if.best_operator
         else:
-            self.ifunction_op = compile_form(
-                ifunction_form,
-                mode="residual",
-                scalar_type=scalar_type,
-                device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+            self.ifunction_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    ifunction_form,
+                    mode="residual",
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
             )
 
         # 2. Compile (or auto-tune) exact shifted IJacobian action
@@ -256,46 +285,101 @@ class TSProblem:
                 coeff_buffers=self._coeff_bufs_by_obj,
                 coeff_dofmaps=self._coeff_dms_by_obj,
                 constants=_const_vals_for(ijac_action_form),
+                comm=self.comm,
             )
             self.autotune_results["ijac_action"] = res_ij
             self.ijac_action_op: MatrixFreeOperator = res_ij.best_operator
         else:
-            self.ijac_action_op = compile_form(
-                ijac_action_form,
-                mode="action",
-                action_coefficient=dx_coeff,
+            self.ijac_action_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    ijac_action_form,
+                    mode="action",
+                    action_coefficient=dx_coeff,
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
+            )
+
+        # 3. Compile exact shifted IJacobian diagonal
+        self.ijac_diag_op: MatrixFreeOperator = mpi_compile_guard(
+            self.comm,
+            lambda: compile_form(
+                ijac_form,
+                mode="diagonal",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
-            )
-
-        # 3. Compile exact shifted IJacobian diagonal
-        self.ijac_diag_op: MatrixFreeOperator = compile_form(
-            ijac_form,
-            mode="diagonal",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            ),
         )
 
         # 4. Optional explicit RHSFunction G(t, u; v) for IMEX splitting
         self.rhs_op: MatrixFreeOperator | None = (
-            compile_form(
-                rhs_form,
-                mode="residual",
-                scalar_type=scalar_type,
-                device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+            mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    rhs_form,
+                    mode="residual",
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
             )
             if rhs_form is not None
             else None
         )
+
+        # 5. Optional separate preconditioner form P_form
+        self.ijac_p_action_op: MatrixFreeOperator | None = None
+        self.ijac_p_diag_op: MatrixFreeOperator | None = None
+        self._p_u_idx: int | None = None
+        self._p_udot_idx: int | None = None
+        self._p_diag_u_idx: int | None = None
+        self._p_diag_udot_idx: int | None = None
+        self._p_const_buf: Any | None = None
+        self._p_diag_const_buf: Any | None = None
+        self._p_coeff_bufs: dict[int, Any] = {}
+        self._p_coeff_dms: dict[int, Any] = {}
+        self._p_diag_coeff_bufs: dict[int, Any] = {}
+        self._p_diag_coeff_dms: dict[int, Any] = {}
+        if P_form is not None:
+            p_act_form, p_dx = prepare_action_form(P_form)
+            self.ijac_p_action_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    p_act_form,
+                    mode="action",
+                    action_coefficient=p_dx,
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
+            )
+            self.ijac_p_diag_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    P_form,
+                    mode="diagonal",
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
+            )
+            self._p_u_idx = self._find_coeff_index(self.ijac_p_action_op, state)
+            self._p_udot_idx = self._find_coeff_index(self.ijac_p_action_op, state_dot)
+            self._p_diag_u_idx = self._find_coeff_index(self.ijac_p_diag_op, state)
+            self._p_diag_udot_idx = self._find_coeff_index(self.ijac_p_diag_op, state_dot)
 
         # Locate state and state_dot coefficient indices in each compiled operator
         self._ifunc_u_idx = self._find_coeff_index(self.ifunction_op, state)
@@ -385,6 +469,20 @@ class TSProblem:
         self._ijac_mat.setVecType(PETSc.Vec.Type.CUDA)
         self._ijac_mat.setUp()
 
+        self._p_ctx: _TSPCtx | None = None
+        self._p_mat: Any | None = None
+        if self.ijac_p_action_op is not None and self.ijac_p_diag_op is not None:
+            self._p_const_buf = self._const_table.register_operator(self.ijac_p_action_op)
+            self._p_diag_const_buf = self._const_table.register_operator(self.ijac_p_diag_op)
+            self._p_ctx = _TSPCtx(self)
+            self._p_mat = PETSc.Mat().createPython(
+                ((n_owned, None), (n_owned, None)), comm=self.comm
+            )
+            self._p_mat.setPythonContext(self._p_ctx)
+            self._p_mat.setVecType(PETSc.Vec.Type.CUDA)
+            self._p_mat.setUp()
+            self._sync_p_coeff_maps()
+
         # Build PETSc TS wired to GPU IFunction / IJacobian (and optional RHSFunction)
         self._f_vec = (
             self._halo.create_global_vec()
@@ -402,7 +500,8 @@ class TSProblem:
         )
         self._ts = PETSc.TS().create(comm=self.comm)
         self._ts.setIFunction(self._eval_ifunction, self._f_vec)
-        self._ts.setIJacobian(self._update_ijacobian, self._ijac_mat, self._ijac_mat)
+        p_target = self._p_mat if self._p_mat is not None else self._ijac_mat
+        self._ts.setIJacobian(self._update_ijacobian, self._ijac_mat, p_target)
         if self.rhs_op is not None:
             self._ts.setRHSFunction(self._eval_rhs, self._g_vec)
         self._ts.setType(ts_type)
@@ -448,6 +547,7 @@ class TSProblem:
         return key
 
     def _sync_coeff_buf_maps(self) -> None:
+        self._sync_p_coeff_maps()
         pairs: list[tuple[MatrixFreeOperator | None, dict[int, Any]]] = [
             (self.ifunction_op, self._ifunc_coeff_bufs),
             (self.ijac_action_op, self._ijac_coeff_bufs),
@@ -468,6 +568,7 @@ class TSProblem:
                     self._block_jacobi_pc._coeff_bufs[idx] = self._coeff_bufs_by_obj[c_obj]
 
     def _sync_coeff_dm_maps(self) -> None:
+        self._sync_p_coeff_maps()
         pairs: list[tuple[MatrixFreeOperator | None, dict[int, Any]]] = [
             (self.ifunction_op, self._ifunc_coeff_dms),
             (self.ijac_action_op, self._ijac_coeff_dms),
@@ -509,6 +610,45 @@ class TSProblem:
     @property
     def jac_mat(self) -> Any:
         return self._ijac_mat
+
+    @property
+    def p_mat(self) -> Any:
+        """Return the preconditioner ``PETSc.Mat`` (defaults to ``self.jac_mat``)."""
+        return self._p_mat if self._p_mat is not None else self._ijac_mat
+
+    @property
+    def shift(self) -> float:
+        """Return the latest PETSc ``TS`` shift ``a`` in ``dF/du + a * dF/du_dot``."""
+        return self._last_shift
+
+    @property
+    def shift_constant(self) -> ufl.Constant:
+        """Return the UFL ``Constant`` bound to PETSc's ``TS`` shift."""
+        return self._shift_const
+
+    def _sync_p_coeff_maps(self) -> None:
+        if self.ijac_p_action_op is not None:
+            self._p_coeff_bufs = {
+                idx: self._coeff_bufs_by_obj[c_obj]
+                for idx, c_obj in enumerate(self.ijac_p_action_op.form_spec.coefficients)
+                if c_obj in self._coeff_bufs_by_obj
+            }
+            self._p_coeff_dms = {
+                idx: self._coeff_dms_by_obj[c_obj]
+                for idx, c_obj in enumerate(self.ijac_p_action_op.form_spec.coefficients)
+                if c_obj in self._coeff_dms_by_obj
+            }
+        if self.ijac_p_diag_op is not None:
+            self._p_diag_coeff_bufs = {
+                idx: self._coeff_bufs_by_obj[c_obj]
+                for idx, c_obj in enumerate(self.ijac_p_diag_op.form_spec.coefficients)
+                if c_obj in self._coeff_bufs_by_obj
+            }
+            self._p_diag_coeff_dms = {
+                idx: self._coeff_dms_by_obj[c_obj]
+                for idx, c_obj in enumerate(self.ijac_p_diag_op.form_spec.coefficients)
+                if c_obj in self._coeff_dms_by_obj
+            }
 
     def create_vec(self) -> Any:
         if self._halo is not None:
@@ -618,7 +758,7 @@ class TSProblem:
         """Lazily compile & attach a GPU Point-Block Jacobi PC for the shifted IJacobian."""
         if self._block_jacobi_pc is None:
             bj = BlockJacobiPC(
-                self._ijac_form,
+                self.p_form if self.p_form is not None else self._ijac_form,
                 self.mesh,
                 comm=self.comm,
                 halo=self._halo,
@@ -656,6 +796,8 @@ class TSProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _get_bound_ifunc(self) -> BoundOperator:
         if self._bound_ifunc is None:
@@ -731,12 +873,16 @@ class TSProblem:
         buf.copy_from(hbuf, stream=self._stream)
         self._stream.sync()
         self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def update_coefficient_device(self, key: int | ufl.Coefficient, src_buf: Any) -> None:
         """Update an auxiliary coefficient buffer GPU-to-GPU (zero host copies)."""
         buf = self.get_coefficient_buffer(key)
         buf.copy_from(src_buf, stream=self._stream)
         self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def set_coefficient_buffer(self, key: int | ufl.Coefficient, d_buf: Any) -> None:
         """Bind an externally owned GPU ``Buffer`` directly to auxiliary coefficient ``key``."""
@@ -768,6 +914,8 @@ class TSProblem:
                 off += sz
         if self._const_table.update_many(updates, sync=True):
             self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _eval_ifunction(self, ts: Any, t: float, u_vec: Any, udot_vec: Any, f_vec: Any) -> None:
         PETSc = _import_petsc()
@@ -907,6 +1055,8 @@ class TSProblem:
             self._ijac_u_idx is not None
             or self._idiag_u_idx is not None
             or self._bdiag_u_idx is not None
+            or self._p_u_idx is not None
+            or self._p_diag_u_idx is not None
         ):
             if self._halo is not None:
                 self._halo.global_to_local(u_vec, self._u_jac_vec)
@@ -916,6 +1066,8 @@ class TSProblem:
             self._ijac_udot_idx is not None
             or self._idiag_udot_idx is not None
             or self._bdiag_udot_idx is not None
+            or self._p_udot_idx is not None
+            or self._p_diag_udot_idx is not None
         ):
             if self._halo is not None:
                 self._halo.global_to_local(udot_vec, self._udot_jac_vec)
@@ -923,17 +1075,22 @@ class TSProblem:
                 udot_vec.copy(self._udot_jac_vec)
         if self.time_constant is not None:
             self._const_table.set_value(self.time_constant, float(t))
-        self._const_table.set_value(self._shift_const, float(shift))
+        self._last_shift = float(shift)
+        self._const_table.set_value(self._shift_const, self._last_shift)
         self._jac_scale = 1.0
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc._inv_scale = 1.0
         self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _jac_scale_by(self, alpha: float) -> None:
         self._jac_scale *= alpha
         if self._block_jacobi_pc is not None and self._jac_scale != 0.0:
             self._block_jacobi_pc._inv_scale = 1.0 / self._jac_scale
         self._ijac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _jac_mult(self, dx_vec: Any, y_vec: Any) -> None:
         PETSc = _import_petsc()
@@ -1075,6 +1232,157 @@ class TSProblem:
             d_vec.scale(self._jac_scale)
         PETSc.Log.logFlops(self._idiag_flops)
 
+    def _p_mult(self, dx_vec: Any, y_vec: Any) -> None:
+        assert self.ijac_p_action_op is not None
+        validate_cuda_vec(dx_vec)
+        validate_cuda_vec(y_vec)
+        cbufs = dict(self._p_coeff_bufs)
+        if self._halo is not None:
+            dx_loc = self._halo.global_to_local(dx_vec)
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_u_idx is not None else None
+            hud = self._udot_jac_vec.getCUDAHandle("r") if self._p_udot_idx is not None else None
+            try:
+                if self._p_u_idx is not None and hu is not None:
+                    cbufs[self._p_u_idx] = _cuda_buf_from_ptr(int(hu), self._u_jac_vec)
+                if self._p_udot_idx is not None and hud is not None:
+                    cbufs[self._p_udot_idx] = _cuda_buf_from_ptr(int(hud), self._udot_jac_vec)
+                with petsc_vec_buffer(dx_loc, "r") as d_dx, petsc_vec_buffer(y_loc, "w") as d_y:
+                    self.ijac_p_action_op.apply_device(
+                        self.mesh,
+                        d_dx,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=self._p_coeff_dms or None,
+                        constants_buffer=self._p_const_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
+            finally:
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.ijac_p_action_op._get_bc_helper("set")
+                with petsc_vec_buffer(dx_vec, "r") as d_dx_o, petsc_vec_buffer(y_vec, "rw") as d_yo:
+                    ker.launch(
+                        self._stream,
+                        (n + 255) // 256,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_bc_mask,
+                        d_dx_o,
+                        d_yo,
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_u_idx is not None else None
+            hud = self._udot_jac_vec.getCUDAHandle("r") if self._p_udot_idx is not None else None
+            try:
+                if self._p_u_idx is not None and hu is not None:
+                    cbufs[self._p_u_idx] = _cuda_buf_from_ptr(int(hu), self._u_jac_vec)
+                if self._p_udot_idx is not None and hud is not None:
+                    cbufs[self._p_udot_idx] = _cuda_buf_from_ptr(int(hud), self._udot_jac_vec)
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "w") as d_y:
+                    self.ijac_p_action_op.apply_device(
+                        self.mesh,
+                        d_dx,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=self._p_coeff_dms or None,
+                        constants_buffer=self._p_const_buf,
+                        zero_output=True,
+                    )
+            finally:
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        if self._jac_scale != 1.0:
+            y_vec.scale(self._jac_scale)
+
+    def _p_diagonal(self, d_vec: Any) -> None:
+        assert self.ijac_p_diag_op is not None
+        validate_cuda_vec(d_vec)
+        cbufs = dict(self._p_diag_coeff_bufs)
+        if self._halo is not None:
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_diag_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r")
+                if self._p_diag_udot_idx is not None
+                else None
+            )
+            try:
+                if self._p_diag_u_idx is not None and hu is not None:
+                    cbufs[self._p_diag_u_idx] = _cuda_buf_from_ptr(int(hu), self._u_jac_vec)
+                if self._p_diag_udot_idx is not None and hud is not None:
+                    cbufs[self._p_diag_udot_idx] = _cuda_buf_from_ptr(int(hud), self._udot_jac_vec)
+                with petsc_vec_buffer(y_loc, "w") as d_y:
+                    self.ijac_p_diag_op.apply_device(
+                        self.mesh,
+                        None,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=self._p_diag_coeff_dms or None,
+                        constants_buffer=self._p_diag_const_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
+            finally:
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.ijac_p_diag_op._get_bc_helper("diagonal")
+                with petsc_vec_buffer(d_vec, "rw") as d_owned:
+                    ker.launch(
+                        self._stream,
+                        (n + 255) // 256,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_bc_mask,
+                        d_owned,
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_diag_u_idx is not None else None
+            hud = (
+                self._udot_jac_vec.getCUDAHandle("r")
+                if self._p_diag_udot_idx is not None
+                else None
+            )
+            try:
+                if self._p_diag_u_idx is not None and hu is not None:
+                    cbufs[self._p_diag_u_idx] = _cuda_buf_from_ptr(int(hu), self._u_jac_vec)
+                if self._p_diag_udot_idx is not None and hud is not None:
+                    cbufs[self._p_diag_udot_idx] = _cuda_buf_from_ptr(int(hud), self._udot_jac_vec)
+                with petsc_vec_buffer(d_vec, "w") as d_y:
+                    self.ijac_p_diag_op.apply_device(
+                        self.mesh,
+                        None,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=self._p_diag_coeff_dms or None,
+                        constants_buffer=self._p_diag_const_buf,
+                        zero_output=True,
+                    )
+            finally:
+                if hud is not None:
+                    self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        if self._jac_scale != 1.0:
+            d_vec.scale(self._jac_scale)
+
     def evaluate_ifunction(self, t: float, u_vec: Any, udot_vec: Any, f_vec: Any) -> None:
         """Directly evaluate ``F(t, u, u_dot)`` on GPU (useful for verification)."""
         self._eval_ifunction(self._ts, t, u_vec, udot_vec, f_vec)
@@ -1100,6 +1408,9 @@ class TSProblem:
                     del opts[key]
             self._set_option_keys.clear()
         self._ts.destroy()
+        if self._p_mat is not None:
+            self._p_mat.destroy()
+            self._p_mat = None
         self._ijac_mat.destroy()
         self._f_vec.destroy()
         if self._g_vec is not None:

@@ -1,5 +1,9 @@
 """Optional DOLFINx adapter layer for GPU-resident matrix-free FEM solves with cufem."""
 
+from cufem.dolfinx.evaluators import (
+    CompiledScalar,
+    CompiledVector,
+)
 from cufem.dolfinx.forms import (
     ExtractedFormData,
     extract_form_data,
@@ -19,6 +23,7 @@ from cufem.dolfinx.solvers import (
     assemble_scalar,
     assemble_vector,
     block_mat_shell,
+    block_snes_problem,
     mat_shell,
     p_multigrid,
     snes_problem,
@@ -28,17 +33,21 @@ from cufem.dolfinx.vectors import (
     cuda_vec_to_function,
     function_to_cuda_vec,
     sync_bcs_to_gpu,
+    sync_device_to_function,
     sync_function_to_device,
 )
 
 __all__ = [
     "BCData",
+    "CompiledScalar",
+    "CompiledVector",
     "ExtractedFormData",
     "LinearProblem",
     "NonlinearProblem",
     "assemble_scalar",
     "assemble_vector",
     "block_mat_shell",
+    "block_snes_problem",
     "cuda_vec_to_function",
     "extract_bcs",
     "extract_exterior_facets",
@@ -52,6 +61,7 @@ __all__ = [
     "register_meshtags",
     "snes_problem",
     "sync_bcs_to_gpu",
+    "sync_device_to_function",
     "sync_function_to_device",
     "ts_problem",
 ]

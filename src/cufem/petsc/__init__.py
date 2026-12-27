@@ -2,6 +2,7 @@
 
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
+from cufem.petsc.block_snes import BlockSNESProblem
 from cufem.petsc.matshell import MatShell
 from cufem.petsc.pmultigrid import PMultigrid, PTransferMat
 from cufem.petsc.snes import SNESProblem
@@ -9,15 +10,19 @@ from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
+    cuda_pointer_device_id,
     get_petsc_stream,
+    petsc_cuda_device_id,
     petsc_scalar_type,
     petsc_vec_buffer,
     resolve_device_id,
+    verify_cuda_vec_device,
 )
 
 __all__ = [
     "BlockJacobiPC",
     "BlockMatShell",
+    "BlockSNESProblem",
     "MatShell",
     "PMultigrid",
     "PTransferMat",
@@ -25,8 +30,11 @@ __all__ = [
     "TSProblem",
     "comm_size",
     "create_cuda_vec",
+    "cuda_pointer_device_id",
     "get_petsc_stream",
+    "petsc_cuda_device_id",
     "petsc_scalar_type",
     "petsc_vec_buffer",
     "resolve_device_id",
+    "verify_cuda_vec_device",
 ]

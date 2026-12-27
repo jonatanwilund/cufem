@@ -383,7 +383,7 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
             from petsc4py import PETSc
 
             from cufem import CompileOptions, MeshGPU
-            from cufem.petsc import MatShell
+            from cufem.petsc import MatShell, resolve_device_id
             from tests.correctness.test_simplex_mvp import _unit_square_quads
             from tests.correctness.test_sum_factorization import _build_element_dofmap
 
@@ -460,6 +460,7 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
 
                 cache_dir = Path(sys.argv[1]) / f"rank{rank}"
                 opts = CompileOptions(cache_dir=cache_dir)
+                dev_id = resolve_device_id(comm)
 
                 with (
                     MeshGPU(
@@ -472,6 +473,7 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
                         global_dof_indices=global_dof_indices,
                         bc_dofs=local_bc,
                         bc_values=local_g,
+                        device_id=dev_id,
                     ) as dist_mesh,
                     MatShell(a, dist_mesh, comm=comm, compile_options=opts) as dist_shell,
                 ):
@@ -482,7 +484,12 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
                     v_add_orig = np.cos(2.0 * np.pi * dof_coords[:, 0]) + 0.25 * dof_coords[:, 1]
 
                     with MeshGPU(
-                        coords, cells, dofmap, bc_dofs=bc_global, bc_values=g_global
+                        coords,
+                        cells,
+                        dofmap,
+                        bc_dofs=bc_global,
+                        bc_values=g_global,
+                        device_id=dev_id,
                     ) as serial_mesh:
                         with MatShell(a, serial_mesh, compile_options=opts) as ser_shell:
                             sx, sy = ser_shell.create_vecs()

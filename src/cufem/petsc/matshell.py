@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -12,6 +12,7 @@ import ufl
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.petsc._constants import _const_flat_size, _ConstantTable
 from cufem.petsc._halo import HaloExchange
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
@@ -19,6 +20,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
     validate_cuda_vec,
@@ -104,7 +106,7 @@ class MatShell:
         trial_mesh: MeshGPU | None = None,
         coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
         coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
-        constants: npt.NDArray[Any] | list[float] | None = None,
+        constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
         compile_diagonal: bool = True,
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
@@ -128,15 +130,18 @@ class MatShell:
         self._warn_on_spills = warn_on_spills
         self._stream = get_petsc_stream()
 
-        # Compile primary matrix-free action operator
-        self.action_op: MatrixFreeOperator = compile_form(
-            form,
-            mode="action",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+        # Compile primary matrix-free action operator (rank-0 first under MPI)
+        self.action_op: MatrixFreeOperator = mpi_compile_guard(
+            self.comm,
+            lambda: compile_form(
+                form,
+                mode="action",
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            ),
         )
 
         # Optional eager diagonal operator (enables PCJACOBI and Chebyshev smoothers)
@@ -144,14 +149,17 @@ class MatShell:
         if compile_diagonal:
             args = form.arguments()
             if len(args) == 2 and args[0].ufl_element() == args[1].ufl_element():
-                self.diagonal_op = compile_form(
-                    form,
-                    mode="diagonal",
-                    scalar_type=scalar_type,
-                    device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                self.diagonal_op = mpi_compile_guard(
+                    self.comm,
+                    lambda: compile_form(
+                        form,
+                        mode="diagonal",
+                        scalar_type=scalar_type,
+                        device_id=mesh.device_id,
+                        max_regs_32bit=max_regs_32bit,
+                        compile_options=compile_options,
+                        warn_on_spills=warn_on_spills,
+                    ),
                 )
 
         # Adjoint operator compiled lazily on first MATOP_MULT_TRANSPOSE
@@ -165,10 +173,15 @@ class MatShell:
         self._diag_coeff_buffers: dict[int, Any] = {}
         self._action_coeff_dms: dict[int, Any] = {}
         self._diag_coeff_dms: dict[int, Any] = {}
+        self._const_table: _ConstantTable | None = None
         self._constants_buffer: Any | None = None
+        self._diag_constants_buffer: Any | None = None
+        self._adj_constants_buffer: Any | None = None
         self._bound_action: BoundOperator | None = None
         self._bound_diag: BoundOperator | None = None
         self._block_jacobi_pc: BlockJacobiPC | None = None
+        self._nullspaces: list[Any] = []
+        self._mat: Any = None
 
         if coeff_dofmaps:
             self.set_coefficient_dofmaps(coeff_dofmaps)
@@ -239,6 +252,15 @@ class MatShell:
         self._block_jacobi_pc.attach(pc)
         return self._block_jacobi_pc
 
+    def refresh_bcs(self) -> None:
+        """Refresh cached BC flags and bound operators after ``MeshGPU.set_bcs()``."""
+        self._has_any_bc = (
+            self._row_halo.allreduce_any(self.mesh.d_bc_mask is not None)
+            if self._row_halo is not None
+            else (self.mesh.d_bc_mask is not None)
+        )
+        self._invalidate_bindings()
+
     def _invalidate_bindings(self) -> None:
         self._bound_action = None
         self._bound_diag = None
@@ -255,7 +277,7 @@ class MatShell:
                         self._block_jacobi_pc._coeff_bufs[idx] = by_obj[c_obj]
             self._block_jacobi_pc._constants_buf = self._constants_buffer
             self._block_jacobi_pc.invalidate()
-        if hasattr(self, "_mat"):
+        if self._mat is not None:
             self._mat.stateIncrease()
 
     @property
@@ -330,12 +352,49 @@ class MatShell:
                     self._diag_coeff_buffers[red_idx] = uploaded[c_obj]
         self._invalidate_bindings()
 
-    def set_constants(self, constants: npt.NDArray[Any] | list[float]) -> None:
-        """Upload scalar ``ufl.Constant`` values to GPU memory."""
-        arr = np.asarray(constants, dtype=self.mesh.dtype)
-        buf = to_device(arr, device=self.mesh.device, stream=self._stream)
-        self._owned_buffers.append(buf)
-        self._constants_buffer = buf
+    def _ensure_const_table(self) -> _ConstantTable:
+        if self._const_table is None:
+            self._const_table = _ConstantTable(self.mesh, self._stream)
+        return self._const_table
+
+    def _apply_constants_values(
+        self,
+        table: _ConstantTable,
+        constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float],
+        *,
+        sync: bool = True,
+    ) -> None:
+        if isinstance(constants, Mapping):
+            table.update_many(constants, sync=sync)
+            return
+        fconsts = tuple(self.action_op.form_spec.constants)
+        seq = np.asarray(constants, dtype=self.mesh.dtype).ravel()
+        expected = sum(_const_flat_size(c) for c in fconsts)
+        if seq.size != expected:
+            raise ValueError(
+                f"Positional `constants` length {seq.size} does not match "
+                f"flattened form constants length {expected}."
+            )
+        off = 0
+        mapped: dict[ufl.Constant, npt.NDArray[Any]] = {}
+        for c_obj in fconsts:
+            sz = _const_flat_size(c_obj)
+            mapped[c_obj] = seq[off : off + sz]
+            off += sz
+        table.update_many(mapped, sync=sync)
+
+    def set_constants(
+        self, constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float]
+    ) -> None:
+        """Upload keyed or positional ``ufl.Constant`` values to GPU via ``_ConstantTable``."""
+        table = self._ensure_const_table()
+        self._apply_constants_values(table, constants, sync=True)
+        self._constants_buffer = table.register_operator(self.action_op)
+        if self.diagonal_op is not None:
+            self._diag_constants_buffer = table.register_operator(self.diagonal_op)
+        if self.adjoint_op is not None:
+            self._adj_constants_buffer = table.register_operator(self.adjoint_op)
+        self._stream.sync()
         self._invalidate_bindings()
 
     def update_coefficient(
@@ -369,27 +428,41 @@ class MatShell:
 
     def update_constants(
         self,
-        constants: npt.NDArray[Any] | list[float],
+        constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float],
         *,
         sync: bool = True,
     ) -> None:
-        """Update the UFL constants buffer in-place on GPU (zero reallocation)."""
-        if self._constants_buffer is None:
+        """Update keyed or positional UFL constants in-place on GPU (zero reallocation)."""
+        if self._const_table is None:
             raise RuntimeError("No `constants` buffer was allocated at init.")
-        host = np.ascontiguousarray(constants, dtype=self.mesh.dtype)
-        if host.nbytes != self._constants_buffer.size:
-            raise ValueError(
-                f"Constants array size ({host.nbytes} bytes) does not match "
-                f"GPU buffer ({self._constants_buffer.size} bytes)."
-            )
-        cc = _import_cuda_core()
-        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        self._constants_buffer.copy_from(hbuf, stream=self._stream)
-        if sync:
-            self._stream.sync()
+        self._apply_constants_values(self._const_table, constants, sync=sync)
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._mat.stateIncrease()
+
+    def set_nullspace(
+        self,
+        vecs: Sequence[Any] = (),
+        *,
+        constant: bool = False,
+        transpose: bool = False,
+    ) -> Any:
+        """Attach a PETSc ``MatNullSpace`` (e.g. constant mode for pure Neumann PDEs)."""
+        PETSc = _import_petsc()
+        ns = PETSc.NullSpace().create(constant=constant, vectors=list(vecs), comm=self.comm)
+        self._mat.setNullSpace(ns)
+        if transpose:
+            self._mat.setTransposeNullSpace(ns)
+        self._nullspaces.append(ns)
+        return ns
+
+    def set_near_nullspace(self, vecs: Sequence[Any], *, constant: bool = False) -> Any:
+        """Attach a PETSc near-nullspace (e.g. rigid-body modes for AMG)."""
+        PETSc = _import_petsc()
+        ns = PETSc.NullSpace().create(constant=constant, vectors=list(vecs), comm=self.comm)
+        self._mat.setNearNullSpace(ns)
+        self._nullspaces.append(ns)
+        return ns
 
     def create_vecs(self) -> tuple[Any, Any]:
         """Return a pair ``(x, y)`` of GPU-resident ``VECCUDA`` vectors compatible with this Mat."""
@@ -488,15 +561,20 @@ class MatShell:
     def _mult_transpose(self, x: Any, y: Any) -> None:
         PETSc = _import_petsc()
         if self.adjoint_op is None:
-            self.adjoint_op = compile_form(
-                self.form,
-                mode="adjoint_action",
-                scalar_type=self.scalar_type,
-                device_id=self.mesh.device_id,
-                max_regs_32bit=self._max_regs_32bit,
-                compile_options=self._compile_options,
-                warn_on_spills=self._warn_on_spills,
+            self.adjoint_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    self.form,
+                    mode="adjoint_action",
+                    scalar_type=self.scalar_type,
+                    device_id=self.mesh.device_id,
+                    max_regs_32bit=self._max_regs_32bit,
+                    compile_options=self._compile_options,
+                    warn_on_spills=self._warn_on_spills,
+                ),
             )
+            if self._const_table is not None:
+                self._adj_constants_buffer = self._const_table.register_operator(self.adjoint_op)
         # Re-bind any uploaded coefficients for adjoint_op
         adj_cbufs: dict[int, Any] = {}
         if self._action_coeff_buffers:
@@ -520,7 +598,7 @@ class MatShell:
                     stream=self._stream,
                     coeff_buffers=adj_cbufs,
                     coeff_dofmaps=adj_dms or None,
-                    constants_buffer=self._constants_buffer,
+                    constants_buffer=self._adj_constants_buffer,
                     zero_output=True,
                     apply_bc_identity=False,
                 )
@@ -535,7 +613,7 @@ class MatShell:
                     stream=self._stream,
                     coeff_buffers=adj_cbufs,
                     coeff_dofmaps=adj_dms or None,
-                    constants_buffer=self._constants_buffer,
+                    constants_buffer=self._adj_constants_buffer,
                     zero_output=True,
                 )
         PETSc.Log.logFlops(_operator_total_flops(self.adjoint_op, self.mesh))
@@ -553,6 +631,8 @@ class MatShell:
                 compile_options=self._compile_options,
                 warn_on_spills=self._warn_on_spills,
             )
+            if self._const_table is not None:
+                self._diag_constants_buffer = self._const_table.register_operator(self.diagonal_op)
             self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
             self._bound_diag = None
         if self._bound_diag is None:
@@ -560,7 +640,7 @@ class MatShell:
                 self.mesh,
                 coeff_buffers=self._diag_coeff_buffers,
                 coeff_dofmaps=self._diag_coeff_dms or None,
-                constants_buffer=self._constants_buffer,
+                constants_buffer=self._diag_constants_buffer,
                 apply_bc_identity=(self._row_halo is None),
             )
         if self._row_halo is not None:
@@ -820,6 +900,12 @@ class MatShell:
             self._row_halo.destroy()
         self._row_halo = None
         self._col_halo = None
+        for ns in self._nullspaces:
+            ns.destroy()
+        self._nullspaces.clear()
+        if self._const_table is not None:
+            self._const_table.destroy()
+            self._const_table = None
         self._mat.destroy()
         for buf in self._owned_buffers:
             buf.close()
