@@ -7,6 +7,7 @@ import io
 import json
 import os
 import tempfile
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,13 @@ import numpy as np
 import numpy.typing as npt
 
 from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core, inspect_kernel
+
+_KERNEL_MEMORY_CACHE: dict[tuple[str, int], CompiledKernel] = {}
+
+
+def clear_kernel_cache() -> None:
+    """Clear the in-process JIT kernel cache."""
+    _KERNEL_MEMORY_CACHE.clear()
 
 
 def default_cache_dir() -> Path:
@@ -154,6 +162,28 @@ def compile_cuda_kernel(
     compile_log = ""
     from_cache = False
 
+    mem_key = (cache_key, device_id)
+    if opts.use_cache and mem_key in _KERNEL_MEMORY_CACHE:
+        cached = _KERNEL_MEMORY_CACHE[mem_key]
+        if warn_on_spills and cached.stats.has_register_spills:
+            warnings.warn(
+                f"Kernel '{cached.name}' spills {cached.stats.local_size_bytes} bytes/thread "
+                "to local memory (DRAM/L1). Consider lowering register pressure.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return CompiledKernel(
+            name=cached.name,
+            source=cached.source,
+            arch=cached.arch,
+            module=cached.module,
+            kernel=cached.kernel,
+            stats=cached.stats,
+            compile_log=cached.compile_log,
+            from_cache=True,
+            cache_key=cached.cache_key,
+        )
+
     if opts.use_cache and cubin_path.is_file():
         module = cc.ObjectCode.from_cubin(cubin_path.read_bytes())
         from_cache = True
@@ -201,7 +231,7 @@ def compile_cuda_kernel(
         warn_on_spills=warn_on_spills,
     )
 
-    return CompiledKernel(
+    compiled = CompiledKernel(
         name=kernel_name,
         source=source,
         arch=arch,
@@ -212,6 +242,9 @@ def compile_cuda_kernel(
         from_cache=from_cache,
         cache_key=cache_key,
     )
+    if opts.use_cache:
+        _KERNEL_MEMORY_CACHE[mem_key] = compiled
+    return compiled
 
 
 def to_device(array: npt.NDArray[Any], *, device: Any, stream: Any) -> Any:

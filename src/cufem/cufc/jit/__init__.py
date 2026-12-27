@@ -4,6 +4,7 @@ from cufem.cufc.jit.introspection import DeviceInfo, KernelStats, get_device_inf
 from cufem.cufc.jit.nvrtc_backend import (
     CompiledKernel,
     CompileOptions,
+    clear_kernel_cache,
     compile_cuda_kernel,
     default_cache_dir,
     from_device,
@@ -15,6 +16,7 @@ __all__ = [
     "CompiledKernel",
     "DeviceInfo",
     "KernelStats",
+    "clear_kernel_cache",
     "compile_cuda_kernel",
     "default_cache_dir",
     "from_device",

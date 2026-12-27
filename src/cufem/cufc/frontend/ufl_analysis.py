@@ -248,6 +248,9 @@ def analyze_form(
                 f"{args[0].ufl_element()} vs {args[1].ufl_element()}."
             )
 
+    if complex_mode:
+        raise NotImplementedError("Complex-valued forms are not yet supported by cufem.")
+
     preserved: tuple[type[Any], ...] = (
         (ufl.Jacobian, ufl.JacobianInverse, ufl.JacobianDeterminant) if preserve_geometry else ()
     )

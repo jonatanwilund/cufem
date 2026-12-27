@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import basix
-import cuda.core as cc
 import numpy as np
 import pytest
 import ufl
@@ -110,6 +109,8 @@ def test_nvrtc_axpy_and_introspection(
     assert compiled_cached.stats.num_regs == compiled.stats.num_regs
 
     # Execute on GPU and verify numerical correctness.
+    import cuda.core as cc
+
     dev = cc.Device(0)
     dev.set_current()
     stream = dev.create_stream()
@@ -158,3 +159,43 @@ def test_compile_error_includes_nvrtc_log(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path, use_cache=False)
     with pytest.raises(RuntimeError, match="undeclared_symbol"):
         compile_cuda_kernel(bad_source, "broken", options=opts)
+
+
+def test_py_typed_marker_and_complex_guard() -> None:
+    import basix.ufl
+
+    from cufem.cufc import analyze_form
+
+    assert (Path(cufem.__file__).resolve().parent / "py.typed").is_file()
+
+    el = basix.ufl.element("Lagrange", "triangle", 1)
+    msh = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+    V = ufl.FunctionSpace(msh, el)
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    form = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+    with pytest.raises(NotImplementedError, match="Complex-valued"):
+        analyze_form(form, complex_mode=True)
+
+
+@pytest.mark.gpu
+def test_in_process_kernel_cache_and_clear(tmp_path: Path) -> None:
+    from cufem.cufc.jit import clear_kernel_cache
+
+    clear_kernel_cache()
+    source = AXPY_TEMPLATE.format(scalar="double")
+    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+
+    c1 = compile_cuda_kernel(source, "axpy_kernel", options=opts, block_size=128)
+    assert not c1.from_cache
+    for p in tmp_path.rglob("*"):
+        if p.is_file():
+            p.unlink()
+
+    # Still served from in-process memory cache after deleting disk artifacts.
+    c2 = compile_cuda_kernel(source, "axpy_kernel", options=opts, block_size=128)
+    assert c2.from_cache
+    assert c2.cache_key == c1.cache_key
+
+    clear_kernel_cache()
+    c3 = compile_cuda_kernel(source, "axpy_kernel", options=opts, block_size=128)
+    assert not c3.from_cache
