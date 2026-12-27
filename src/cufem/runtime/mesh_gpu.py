@@ -143,11 +143,44 @@ class MeshGPU:
         self._d_bc_compact: Any | None = None
         self._bc_scatter_kernel: Any | None = None
         self._bc_apply_kernel: Any | None = None
+        self.set_bcs(bc_dofs, bc_values, stream=self.stream)
+        self.stream.sync()
+        self._closed = False
+
+    def set_bcs(
+        self,
+        bc_dofs: npt.NDArray[np.integer[Any]] | None,
+        bc_values: npt.NDArray[Any] | None = None,
+        *,
+        stream: Any | None = None,
+    ) -> None:
+        """Replace Dirichlet BC DOF indices and optional values on GPU."""
+        active_stream = stream if stream is not None else self.stream
+        if self.d_owned_bc_indices is not None and self.d_owned_bc_indices is not self.d_bc_indices:
+            self.d_owned_bc_indices.close()
+        if self.d_bc_indices is not None:
+            self.d_bc_indices.close()
+        if self.d_bc_mask is not None:
+            self.d_bc_mask.close()
+        if self.d_bc_values is not None:
+            self.d_bc_values.close()
+        if self._d_bc_compact is not None:
+            self._d_bc_compact.close()
+
+        self._host_bc_dofs = None
+        self.num_bc_dofs = 0
+        self.num_owned_bc_dofs = 0
+        self.d_bc_indices = None
+        self.d_owned_bc_indices = None
+        self.d_bc_mask = None
+        self.d_bc_values = None
+        self._d_bc_compact = None
+
         if bc_dofs is not None and len(bc_dofs) > 0:
             bc_idx = np.ascontiguousarray(bc_dofs, dtype=np.int32).ravel()
             self._host_bc_dofs = bc_idx
             self.num_bc_dofs = int(bc_idx.size)
-            self.d_bc_indices = to_device(bc_idx, device=self.device, stream=self.stream)
+            self.d_bc_indices = to_device(bc_idx, device=self.device, stream=active_stream)
             if self.num_owned_total_dofs == self.total_dofs:
                 self.num_owned_bc_dofs = self.num_bc_dofs
                 self.d_owned_bc_indices = self.d_bc_indices
@@ -155,19 +188,18 @@ class MeshGPU:
                 owned_idx = bc_idx[bc_idx < self.num_owned_total_dofs]
                 self.num_owned_bc_dofs = int(owned_idx.size)
                 self.d_owned_bc_indices = (
-                    to_device(owned_idx, device=self.device, stream=self.stream)
+                    to_device(owned_idx, device=self.device, stream=active_stream)
                     if owned_idx.size > 0
                     else None
                 )
             mask = np.zeros(self.total_dofs, dtype=np.uint8)
             mask[bc_idx.astype(np.int64)] = 1
-            self.d_bc_mask = to_device(mask, device=self.device, stream=self.stream)
+            self.d_bc_mask = to_device(mask, device=self.device, stream=active_stream)
 
-        if bc_values is not None:
-            self.set_bc_values(bc_values)
-
-        self.stream.sync()
-        self._closed = False
+        if bc_values is not None and self.num_bc_dofs > 0:
+            self.set_bc_values(bc_values, stream=active_stream)
+        if stream is None:
+            active_stream.sync()
 
     def register_coeff_dofmap(
         self,

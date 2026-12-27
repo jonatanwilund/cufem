@@ -271,6 +271,7 @@ def autotune_form(
     use_cache: bool = True,
     benchmark_on_cache_hit: bool = True,
     cache_dir: Path | None = None,
+    comm: Any | None = None,
     coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
     coeff_buffers: Mapping[Any, Any] | None = None,
     coeff_dofmaps: Mapping[Any, Any] | None = None,
@@ -309,7 +310,17 @@ def autotune_form(
     root = cache_dir if cache_dir is not None else default_cache_dir()
     tune_file = root / "autotune" / f"sm_{dev_info.arch}" / f"{tune_key[:16]}.json"
 
+    mpi_raw = comm.tompi4py() if (comm is not None and hasattr(comm, "tompi4py")) else comm
+    mpi_comm = mpi_raw if (mpi_raw is not None and int(getattr(mpi_raw, "size", 1)) > 1) else None
+    is_non_root_mpi = mpi_comm is not None and int(mpi_comm.rank) != 0
+    if mpi_comm is not None and use_cache and is_non_root_mpi:
+        err_msg = mpi_comm.bcast(None, root=0)
+        if err_msg is not None:
+            raise RuntimeError(f"Rank 0 autotune failed: {err_msg}")
+
     if use_cache and tune_file.is_file():
+        if mpi_comm is not None and not is_non_root_mpi:
+            mpi_comm.bcast(None, root=0)
         saved = json.loads(tune_file.read_text(encoding="utf-8"))
         best_cfg = TuneConfig(**saved["best_config"])
         copts = CompileOptions(
@@ -464,6 +475,8 @@ def autotune_form(
             "gdofs_per_sec": best_rep.gdofs_per_sec,
         }
         _write_bytes_atomic(tune_file, json.dumps(record, indent=2).encode("utf-8"))
+        if mpi_comm is not None and not is_non_root_mpi:
+            mpi_comm.bcast(None, root=0)
 
     return TuneResult(
         best_operator=best_op,
