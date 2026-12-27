@@ -9,14 +9,14 @@
   - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
-- **Empirical GPU Auto-Tuning & Disk Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
-- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, and `p_multigrid`, with zero-reallocation `update_coefficients()`, `update_constants()`, `update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
+- **Empirical GPU Auto-Tuning & Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, broadcasts the winning config from rank 0 under MPI (`comm=`), and caches cubins both in-process (`clear_kernel_cache()`) and on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem`, `NonlinearProblem`, `block_snes_problem`, `mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, `CompiledScalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, and `p_multigrid`, with optional preconditioner forms (`P`), `set_nullspace()`/`set_near_nullspace()`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
-  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via PETSc `VecScatter`)
-  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with per-operator constant tables, dynamic GPU BC updates, and multi-GPU MPI)
-  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via PETSc `VecScatter` and deadlock-safe `mpi_compile_guard`)
+  - `SNESProblem` & `BlockSNESProblem` (single-field and nested `MatNest`/`PCFIELDSPLIT` nonlinear Newton–Krylov `SNES` with optional `P_form`/`p_mat`, `set_update`, dynamic GPU BC DOF-set updates, and multi-GPU MPI)
+  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P_form`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
-  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with MPI-collective GPU `lift_rhs`)
+  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with optional `P_form`/`p_shell`, `set_nullspace()`/`set_near_nullspace()`, and MPI-collective GPU `lift_rhs`)
   - `PMultigrid` (matrix-free $p$-multigrid with multi-GPU prolongation/restriction) & `CapturedOperatorGraph` (CUDA Graphs)
 
 ## Installation (`uv`)
@@ -40,19 +40,23 @@ PETSC_DIR=/path/to/petsc PETSC_ARCH=arch-linux-c-opt \
 
 On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH`), make sure the module's `libstdc++.so.6` precedes `/lib64` in `LD_LIBRARY_PATH`, and optionally set `CUFEM_CACHE_DIR` to fast project/scratch storage so NVRTC cubins and auto-tune results persist across jobs.
 
-### DOLFINx + CUDA PETSc via Spack (`spack/spack.yaml`)
+### DOLFINx + CUDA PETSc via Spack
 
-For a unified `cufem` + DOLFINx + CUDA PETSc environment (matching MPI, CUDA, and `nanobind` ABIs automatically):
+[`spack/spack.yaml`](spack/spack.yaml) describes the portable dependency set. Load the compiler/MPI/CUDA toolchain for your system before using Spack, and set `SPACK_ROOT` to your own Spack checkout. Configure a writable install tree and cache in your user/site Spack configuration (for example, with `spack config edit config`); keep those machine- and user-specific paths out of the repository. Set `cuda_arch` in a local profile when your target requires it.
 
 ```bash
-spack env create cufem-env spack/spack.yaml
-spack env activate cufem-env
-# Optional: spack external find cuda
-spack concretize -f && spack install
+export SPACK_ROOT=/path/to/your/spack
+source "$SPACK_ROOT/share/spack/setup-env.sh"
+spack env activate ./spack
+spack concretize -f
+spack spec -Il
+spack install
 
-pip install "cuda-core[cu12]"   # or cu13 on CUDA 13 systems
+pip install "cuda-core[cu12]"  # choose cu12 or cu13 to match the CUDA stack
 pip install --no-deps -e .
 ```
+
+Configure a writable Spack install tree, cache, and any site-specific externals or `cuda_arch` in your user/local Spack configuration outside the repository.
 
 See [docs/dolfinx.md](docs/dolfinx.md) for `cuda_arch` options (ADIOS2/`VTXWriter` and HDF5 are both enabled by default) and manual `.venv` build notes.
 
@@ -111,17 +115,17 @@ with TSProblem(
 
 ## Examples & Benchmarks
 
-### 2D Compressible Euler Sod Shock Tube (100% GPU PETSc `TS=BDF2` + Residual Viscosity)
+### 2D Compressible Euler Sod Shock Tube (DOLFINx + GPU PETSc `TS=BDF2` + VTX)
 
-Run [examples/sod_shock_tube_bdf_rv.py](examples/sod_shock_tube_bdf_rv.py) with weak Lax–Friedrichs / slip-wall BCs:
+Run [examples/sod_shock_tube_bdf_rv.py](examples/sod_shock_tube_bdf_rv.py) with weak Lax–Friedrichs / slip-wall BCs and ADIOS2 VTX (`.bp`) output:
 
 ```bash
-# Default 200x40 P1 triangle mesh (writes VTU snapshots unless --save-every 0)
-uv run python examples/sod_shock_tube_bdf_rv.py --save-every 0
+# Default 200x40 P1 triangle mesh (writes output/sod_bdf_rv.bp unless --save-every 0)
+python examples/sod_shock_tube_bdf_rv.py --save-every 0
 
-# Q1 quadrilateral mesh with empirical GPU auto-tuning (cached per SM architecture)
-uv run python examples/sod_shock_tube_bdf_rv.py \
-  --cell-type quadrilateral --nx 400 --ny 80 --autotune --save-every 0
+# Multi-GPU MPI solve on a Q1 quadrilateral mesh
+mpirun -n 2 python examples/sod_shock_tube_bdf_rv.py \
+  --cell-type quadrilateral --nx 400 --ny 80 --save-every 0
 ```
 
 ### DOLFINx + `cufem` GPU Example (`cufem.dolfinx`)
@@ -177,7 +181,7 @@ If you use `cufem` in your research, please cite it using [CITATION.cff](CITATIO
   author  = {Wilund, Jonatan},
   title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
   url     = {https://github.com/jonatanwilund/cufem},
-  version = {0.3.0},
+  version = {0.4.0},
   year    = {2026}
 }
 ```

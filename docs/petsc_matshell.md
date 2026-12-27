@@ -19,6 +19,9 @@ The #1 performance trap in GPU PETSc applications is triggering hidden host–de
    - Every PETSc wrapper binds its `MatrixFreeOperator` via `op.bind(mesh, ...)` (`BoundOperator` in [operator.py](../src/cufem/runtime/operator.py)), pre-packing constant launch configs, dofmap pointers, and static coefficient pointers once so each `MatMult` / `IFunction` call only updates `x`/`y`/dynamic state pointers and invokes `cuda.core.launch()`.
 4. **CUDA stream consistency**:
    - `get_petsc_stream()` aligns `cufem` kernel launches with PETSc's active CUDA stream so `MatMult` and PETSc's `VecAXPY`/`VecDot` kernels execute in order without cross-stream races.
+5. **Multi-GPU device selection & MPI compile safety**:
+   - `resolve_device_id(comm)` queries PETSc's active `DeviceContext` CUDA device first (falling back to `local_rank % num_gpus` under multi-rank MPI or `cuCtxGetDevice()` in serial), and `verify_cuda_vec_device()` rejects mismatched `VECCUDA` pointers immediately.
+   - `mpi_compile_guard(comm, fn)` runs compilation on rank 0 first and broadcasts success or error messages to prevent N-rank cold-cache storms and deadlocks.
 
 ---
 
@@ -26,11 +29,12 @@ The #1 performance trap in GPU PETSc applications is triggering hidden host–de
 
 | Class | Module | PETSc Object | Purpose |
 | --- | --- | --- | --- |
-| **`MatShell`** | `cufem.petsc.matshell` | `Mat` (`MATPYTHON`, `VECCUDA`) | Linear matrix-free operator (serial & multi-GPU MPI via `HaloExchange`): `mult`, `multAdd`, lazy `multTranspose` (`ufl.adjoint`), exact `getDiagonal`, plus MPI-collective `lift_rhs()` for inhomogeneous Dirichlet BCs. |
-| **`SNESProblem`** | `cufem.petsc.snes` | `SNES` + Jacobian `Mat` | Nonlinear Newton–Krylov solver (serial & multi-GPU MPI) compiling residual `F(u; v)`, exact Jacobian action `ufl.action(ufl.derivative(F, u), dx)`, and exact Jacobian diagonal on GPU. |
-| **`TSProblem`** | `cufem.petsc.ts` | `TS` + shifted `IJacobian` `Mat` | Implicit & IMEX time integrator (serial & multi-GPU MPI) compiling `IFunction` $F(t, u, \dot{u}; v)$, exact shifted `IJacobian` $(\partial F/\partial u + \sigma\,\partial F/\partial \dot{u})\,\delta u$, shifted diagonal, and optional `RHSFunction` $G(t, u; v)$. Supports `bdf`, `beuler`, `cn`, `theta`, `arkimex`, `dirk`, `rosw`, `autotune=True`, and GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`). |
+| **`MatShell`** | `cufem.petsc.matshell` | `Mat` (`MATPYTHON`, `VECCUDA`) | Linear matrix-free operator (serial & multi-GPU MPI via `HaloExchange`): `mult`, `multAdd`, lazy `multTranspose` (`ufl.adjoint`), exact `getDiagonal`, `set_nullspace()`/`set_near_nullspace()`, plus MPI-collective `lift_rhs()` for inhomogeneous Dirichlet BCs. |
+| **`SNESProblem`** | `cufem.petsc.snes` | `SNES` + Jacobian `Mat` | Nonlinear Newton–Krylov solver (serial & multi-GPU MPI) compiling residual `F(u; v)`, exact Jacobian action `ufl.action(ufl.derivative(F, u), dx)`, exact Jacobian diagonal, and optional `P_form` (`p_mat`) on GPU (`set_update`, `refresh_bcs`). |
+| **`BlockSNESProblem`** | `cufem.petsc.block_snes` | `SNES` + `MatNest` | Nested multi-field nonlinear Newton–Krylov solver (serial & multi-GPU MPI) compiling per-block residuals, exact Jacobian blocks, and diagonal-block diagonals into `MatNest`/`VECNEST` for `PCFIELDSPLIT` (`set_update`, `refresh_bcs`). |
+| **`TSProblem`** | `cufem.petsc.ts` | `TS` + shifted `IJacobian` `Mat` | Implicit & IMEX time integrator (serial & multi-GPU MPI) compiling `IFunction` $F(t, u, \dot{u}; v)$, exact shifted `IJacobian` $(\partial F/\partial u + \sigma\,\partial F/\partial \dot{u})\,\delta u$, shifted diagonal, optional `P_form` (`p_mat`) and `RHSFunction` $G(t, u; v)$. Supports `bdf`, `beuler`, `cn`, `theta`, `arkimex`, `dirk`, `rosw`, public `shift`/`shift_constant`, `autotune=True`, and GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`). |
 | **`BlockJacobiPC`** | `cufem.petsc.block_jacobi` | `PC` (`PCPYTHON`) | Matrix-free coupled nodal $b \times b$ block-diagonal preconditioner (assembles & inverts $b \times b$ nodal blocks on GPU via batched Gauss–Jordan, including `dx`, `ds`, and `dS` terms; MPI block-halo assembly with zero comm in `PCApply`). |
-| **`BlockMatShell`** | `cufem.petsc.block_matshell` | `MatNest` | Mixed-space block operator (e.g., Taylor–Hood Stokes) compiled from `ufl.extract_blocks(a)` for `PCFIELDSPLIT`, with MPI-collective `lift_rhs()`. |
+| **`BlockMatShell`** | `cufem.petsc.block_matshell` | `MatNest` | Mixed-space block operator (e.g., Taylor–Hood Stokes) compiled from `ufl.extract_blocks(a)` for `PCFIELDSPLIT`, with optional `P_form` (`p_shell`), `set_nullspace()`/`set_near_nullspace()`, and MPI-collective `lift_rhs()`. |
 | **`PMultigrid` / `PTransferMat`** | `cufem.petsc.pmultigrid` | `PCMG` + transfer `Mat`s | Matrix-free $p$-multigrid hierarchy (serial & multi-GPU MPI) with GPU Basix prolongation/restriction kernels, globally exact inverse-multiplicity weighting, Chebyshev–Jacobi smoothers, and coarse solve. |
 | **`HaloExchange`** | `cufem.petsc._halo` | `PETSc.Scatter` (`PetscSF`) | Internal zero-copy GPU global (`VECMPICUDA`) ↔ local (`VECSEQCUDA`) halo exchange shared across all wrappers when `comm.size > 1` (zero overhead in serial). |
 
@@ -85,7 +89,7 @@ Key design points:
 ## 5. GPU-Resident Preconditioning Options
 
 1. **Point-Jacobi & Chebyshev (`PCJACOBI` / `PCKSP` + `KSPCHEBYSHEV`)**: Available out of the box via `MATOP_GET_DIAGONAL`.
-2. **Consistent Mass-Diagonal Jacobi (`shift * diag(M)`)**: For transient PDEs with a dominant mass term $\sigma M$, precomputing `diag(M)` once and scaling by PETSc's TS shift gives a strictly positive, zero-assembly preconditioner (demonstrated via `--pc mass-jacobi` in [examples/sod_shock_tube_bdf_rv.py](../examples/sod_shock_tube_bdf_rv.py)).
+2. **Separate Preconditioner Form (`P` / `P_form`) & Nullspaces**: Pass `P=` (`LinearProblem`, `NonlinearProblem`, `block_mat_shell`) or `P_form=` (`SNESProblem`, `TSProblem`) to bind a distinct preconditioner `Mat` (`p_mat`) — e.g. `P_form = shift_c * inner(TrialFunction(V), v) * dx` with `shift_constant=shift_c` on `TSProblem` (reading `prob.shift` / `prob.shift_constant`), as used in [examples/sod_shock_tube_bdf_rv.py](../examples/sod_shock_tube_bdf_rv.py). `MatShell`, `BlockMatShell`, and `LinearProblem` also provide `set_nullspace()` / `set_near_nullspace()`, and `MatShell.update_constants()` accepts either keyed `{ufl.Constant: value}` mappings or flat positional arrays.
 3. **Nodal Block-Jacobi (`BlockJacobiPC`)**: Exact $b \times b$ nodal diagonal block inversion on GPU for coupled vector systems (`attach_block_jacobi(pc)` on `SNESProblem` / `TSProblem`).
 4. **Matrix-Free $p$-Multigrid (`PMultigrid`)**: Polynomial hierarchy $p \to \dots \to 1$ with GPU transfer operators and Chebyshev–Jacobi smoothers.
 5. **Field-Split (`BlockMatShell` + `PCFIELDSPLIT`)**: Block operators via `ufl.extract_blocks` + PETSc `MatNest`.

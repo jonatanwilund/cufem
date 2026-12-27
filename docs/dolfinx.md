@@ -126,26 +126,37 @@ with cdx.ts_problem(
 | `mesh_from_dolfinx(V, ...)` | `MeshGPU` | Converts DOLFINx `Mesh` (`(N, 3) -> (N, gdim)`), owned-cell `dofmap`, exterior/interior facets, `MeshTags`, and `DirichletBC`s (`dolfinx.fem.set_bc`). |
 | `mat_shell(a, bcs=...)` | `MatShell` | GPU matrix-free linear operator with auto-extracted `Function` coefficients, cross-space `coeff_dofmaps`, `Constant`s, and `MeshTags`. |
 | `assemble_vector(L, ...)` | `PETSc.Vec` (`VECCUDA`) | GPU assembly of rank-1 linear form `L(v)` (unmasked by default to match `dolfinx.fem.assemble_vector`). |
+| `CompiledVector(L, ...)` | Context manager | Reusable GPU-resident assembler for `L(v)` accepting live `VECCUDA`, `Function`, or raw `Buffer` coefficients/targets and in-place `Constant` updates (serial & MPI). |
 | `assemble_scalar(J, ...)` | `float` | GPU `mode="scalar"` reduction across `dx`/`ds`/`dS` + `MeshTags` with `MPI_SUM` across ranks. |
-| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with automatic `lift_rhs`, isolated PETSc options prefix, `warm_start=True`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `cuda_vec_to_function`. |
-| `NonlinearProblem(F, u, ...)` | Context manager | End-to-end GPU nonlinear Newton–Krylov solve wrapping `SNESProblem` (default `pc_type="jacobi"`, `attach_block_jacobi()`, per-operator constants, and zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`). |
-| `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) for `PCFIELDSPLIT`. |
+| `CompiledScalar(J, ...)` | Context manager | Reusable GPU-resident rank-0 scalar functional evaluator accepting live `VECCUDA`, `Function`, or raw `Buffer` coefficients and in-place `Constant` updates (with `MPI_SUM`). |
+| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with optional preconditioner form `P`, `set_nullspace()`/`set_near_nullspace()`, automatic `lift_rhs`, isolated PETSc options prefix, `warm_start=True`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `cuda_vec_to_function`. |
+| `NonlinearProblem(F, u, ...)` | Context manager | End-to-end single-field (`SNESProblem`, optional `P`) or nested multi-field (`BlockSNESProblem` with `MatNest`/`PCFIELDSPLIT`) GPU nonlinear solve, with `set_update()`, per-operator constants, `update_coefficients()`/`update_constants()`, and mutable `.bcs` / `update_bcs()` supporting BC DOF-set changes. |
+| `block_snes_problem(F, u, ...)` | `BlockSNESProblem` | Lower-level nested multi-field nonlinear Newton–Krylov solver with automatic cross-space state DOF maps and flat or per-block BC routing. |
+| `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) with optional `P` preconditioner blocks for `PCFIELDSPLIT`. |
 | `p_multigrid(a_levels, spaces, bcs=...)` | `PMultigrid` | Matrix-free GPU $p$-multigrid V-cycle hierarchy from coarse-to-fine DOLFINx spaces. |
-| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians and per-operator constant tables on GPU (serial & multi-GPU MPI). |
-| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, shift updates, and GPU `bc_updater` (serial & multi-GPU MPI). |
+| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians, optional `P_form` preconditioner operator (`p_mat`), and per-operator constant tables on GPU (serial & multi-GPU MPI). |
+| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, public `shift`/`shift_constant`, optional `P_form` preconditioner operator (`p_mat`), and GPU `bc_updater` (serial & multi-GPU MPI). |
 | `function_to_cuda_vec` / `cuda_vec_to_function` | `PETSc.Vec` / `Function` | Explicit host↔GPU transfers at setup and I/O boundaries (with `u.x.scatter_forward()`). |
-| `sync_bcs_to_gpu` / `sync_function_to_device` | `None` | Push updated DOLFINx `DirichletBC`s or auxiliary `Function`s onto existing GPU buffers. |
+| `sync_bcs_to_gpu` / `sync_function_to_device` / `sync_device_to_function` | `None` / `Function` | Push updated DOLFINx `DirichletBC`s or auxiliary `Function`s to GPU, or copy a raw GPU `Buffer` back into a `Function` (with `scatter_forward()`). |
 
 ---
 
 ## 4. Element Support, DOF Ordering & MPI Notes
 
-- **Supported elements**: All identity-mapped scalar, vector, and tensor Lagrange (`CG`) and Discontinuous Galerkin (`DG`) elements on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` (including curved isoparametric meshes). Because DOLFINx applies entity-orientation DOF permutations directly to `V.dofmap.list` for higher-order Lagrange elements at `FunctionSpace` construction time, `V.dofmap.list` maps directly onto `cufem.cufc`'s reference Basix tables with zero runtime permutation overhead.
+- **Supported elements**: All identity-mapped scalar, vector, and tensor Lagrange (`CG`) and Discontinuous Galerkin (`DG`) elements on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` (including curved isoparametric and DOLFINx 0.12 discontinuous `fem.interpolate_geometry` meshes). Because DOLFINx applies entity-orientation DOF permutations directly to `V.dofmap.list` for higher-order Lagrange elements at `FunctionSpace` construction time, `V.dofmap.list` maps directly onto `cufem.cufc`'s reference Basix tables with zero runtime permutation overhead.
 - **Explicit guards**: Non-identity Piola elements ($H(\text{div})$ Raviart–Thomas/BDM, $H(\text{curl})$ Nédélec) and monolithic `MixedElement` spaces raise clear `NotImplementedError`s (use separate `[V, Q]` spaces with `block_mat_shell`).
 - **MPI**: Every `cufem.dolfinx` builder (`LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`) supports both serial (`MPI.COMM_SELF`) and multi-rank MPI (`MPI.COMM_WORLD`) natively via PETSc's GPU-aware `VecScatter` (`HaloExchange`).
-  - **Device selection**: `device_id` defaults to `None` across all builders, resolving via `resolve_device_id(comm, device_id)` (queries `cuCtxGetDevice()` if a CUDA context is already active, else `local_rank % num_gpus`; pass an explicit `int` to override).
+  - **Device selection**: `device_id` defaults to `None` across all builders, resolving via `resolve_device_id(comm, device_id)` (queries PETSc's active `DeviceContext` CUDA device first, falling back to `local_rank % num_gpus` under multi-rank MPI or `cuCtxGetDevice()` in serial; pass an explicit `int` to override).
   - **Interior facets (`dS`) under MPI**: Multi-rank DG/interior-facet forms require a mesh created with `dolfinx.mesh.GhostMode.shared_facet` so seam facets can read neighbor ghost cells (otherwise `mesh_from_dolfinx` raises `ValueError`).
   - **Cross-space coefficients & localized BCs**: `extract_form_data` and `update_coefficients()` call `c.x.scatter_forward()` on auxiliary functions under MPI, and `lift_rhs()` is MPI-collective across all ranks even when some ranks have zero local Dirichlet BC DOFs.
+  - **Multi-GPU & multi-node launch model**: Run **1 MPI rank per GPU** (`ntasks == total GPUs`), allocate proportional CPU cores per rank on the GPU's local NUMA domain, and set `OMP_NUM_THREADS=1` during the GPU solve loop. Single-node and multi-node runs use the exact same code path:
+    ```bash
+    # Single-node workstation (e.g., 4 GPUs)
+    OMP_NUM_THREADS=1 mpirun -n 4 python sim.py
+    # Multi-node Slurm cluster (4 GPUs per node; pass --nodes=M as needed)
+    OMP_NUM_THREADS=1 srun --ntasks-per-node=4 --cpus-per-task=<cores_per_gpu> --gpus-per-node=4 python sim.py
+    ```
+    For rank-0-first `mpi_compile_guard` cache reuse across nodes, keep `CUFEM_CACHE_DIR` on a shared filesystem (defaults to `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`).
 - **Verification**: Run live serial and 2-rank MPI equivalence tests in any DOLFINx environment via:
   ```bash
   pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py tests/correctness/test_dolfinx_mpi.py
@@ -166,10 +177,10 @@ Because `dolfinx`, `basix`, `mpi4py`, and CUDA-enabled `petsc4py` must share the
    # spack external find cuda
    spack concretize -f && spack install
 
-   pip install "cuda-core[cu12]"   # or "cuda-core[cu13]" on CUDA 13 (e.g., Arrhenius)
+   pip install "cuda-core[cu12]"   # or "cuda-core[cu13]" on CUDA 13 systems
    pip install --no-deps -e .      # preserves Spack's ABI-matched basix/dolfinx/petsc4py
    ```
-   Edit `cuda_arch=` in `spack/spack.yaml` (or inside `cufem-env`) to match your GPU: `80` (A100), `86` (RTX 30xx, default), `89` (RTX 40xx / L40), or `90` (H100 / GH200). Both HDF5 (`XDMFFile` / `VTKHDFFile`) and ADIOS2 (`VTXWriter`) are enabled by default in `spack/spack.yaml`.
+   `spack/spack.yaml` stays portable without a hardcoded `cuda_arch`; when targeting a specific GPU architecture, add `cuda_arch=` (e.g., `80` A100, `86` RTX 30xx, `89` RTX 40xx / L40, or `90` H100 / GH200) in your local Spack environment or profile. Both HDF5 (`XDMFFile` / `VTKHDFFile`) and ADIOS2 (`VTXWriter`) are enabled by default in `spack/spack.yaml`.
 2. **Native source build into `.venv`** (workstations with an existing CUDA PETSc at `$PETSC_PREFIX`):
    - Build `basix` (C++ & Python) and `dolfinx` (C++ & Python) with the **same** `nanobind` version (e.g., `nanobind>=2.0,<3.0` — note that PyPI `fenics-basix` wheels use nanobind's `abi3` stable ABI and cannot share type registries with non-stable `dolfinx`).
    - Build `mpi4py` with `LDSHARED="$PETSC_PREFIX/bin/mpicc -shared -L$PETSC_PREFIX/lib -Wl,-rpath,$PETSC_PREFIX/lib"` so `-lmpi` links PETSc's MPICH rather than a system OpenMPI in `/usr/lib`.
