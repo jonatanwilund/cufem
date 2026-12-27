@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cufem"
-version = "0.3.0"
+version = "0.4.0"
 description = "GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler"
 readme = "README.md"
 license = "MIT"
@@ -51,13 +51,13 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.12"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

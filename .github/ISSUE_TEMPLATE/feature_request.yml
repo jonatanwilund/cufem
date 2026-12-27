@@ -1,0 +1,24 @@
+name: Feature request
+description: Propose a general-purpose FEM feature or improvement for cufem
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: Explain the general-purpose FEM use case this addresses.
+    validations:
+      required: true
+
+  - type: textarea
+    id: api
+    attributes:
+      label: Proposed UFL / Python API
+      description: Sketch how users would interact with this feature (optional).
+      render: python
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing PETSc, DOLFINx, or cufem workarounds you considered.

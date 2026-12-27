@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-checks:
+    name: Lint, Type Check, Layering & CPU Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install base and dev dependencies
+        run: uv sync --locked
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests benchmarks examples
+
+      - name: Type check (mypy)
+        run: uv run mypy src
+
+      - name: Check acyclic cufem.cufc layering
+        run: |
+          uv run python -c "
+          import ast, pathlib
+          forbidden = ('cufem.runtime', 'cufem.profiling', 'cufem.petsc', 'cufem.dolfinx', 'petsc4py', 'dolfinx')
+          bad = []
+          for p in sorted(pathlib.Path('src/cufem/cufc').rglob('*.py')):
+              tree = ast.parse(p.read_text(), filename=str(p))
+              for node in ast.walk(tree):
+                  mods = []
+                  if isinstance(node, ast.Import):
+                      mods = [a.name for a in node.names]
+                  elif isinstance(node, ast.ImportFrom) and node.module:
+                      mods = [node.module]
+                  for m in mods:
+                      if any(m == f or m.startswith(f + '.') for f in forbidden):
+                          bad.append((str(p), node.lineno, m))
+          assert not bad, f'Forbidden upward imports in cufem.cufc: {bad}'
+          print('Acyclic layering check passed.')
+          "
+
+      - name: Run CPU-only unit tests
+        run: uv run pytest -q --tb=short tests/unit/ -m "not gpu and not petsc and not dolfinx"
