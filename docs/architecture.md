@@ -1,6 +1,6 @@
 # `cufem` Architecture & Package Layout
 
-This document describes the architecture, module layout, and implemented capabilities of the **`cufem`** (CUDA Finite Element Method) Python package and its internal **`cufem.cufc`** (CUDA Form Compiler) subpackage. For deeper background on individual layers, see [ffcx.md](./ffcx.md), [ufl.md](./ufl.md), [cuda.md](./cuda.md), [petsc_matshell.md](./petsc_matshell.md), [testing_and_profiling.md](./testing_and_profiling.md), and [profiling.md](./profiling.md).
+This document describes the architecture, module layout, and implemented capabilities of the **`cufem`** (CUDA Finite Element Method) Python package and its internal **`cufem.cufc`** (CUDA Form Compiler) subpackage. For deeper background on individual layers, see [ffcx.md](./ffcx.md), [ufl.md](./ufl.md), [cuda.md](./cuda.md), [petsc_matshell.md](./petsc_matshell.md), [dolfinx.md](./dolfinx.md), [testing_and_profiling.md](./testing_and_profiling.md), and [profiling.md](./profiling.md).
 
 ---
 
@@ -34,10 +34,11 @@ User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
        atomicAdd / non-atomic DG scatter across cell and facet (ds/dS) kernels
   │
   ▼  Stage 5: JIT Compilation, Introspection & Auto-Tuning (cufem.cufc.jit / cufem.profiling)
-     • Compiles via cuda.core / NVRTC with persistent disk cubin cache (CUFEM_CACHE_DIR)
+     • Compiles via cuda.core / NVRTC with in-process + persistent disk cubin cache (CUFEM_CACHE_DIR)
+     • Deadlock-safe mpi_compile_guard(comm, fn) prevents N-rank cold-cache storms under MPI
      • Queries cuFuncGetAttribute (NUM_REGS, LOCAL_SIZE_BYTES, SHARED_SIZE_BYTES, occupancy)
-     • autotune_form() empirically races eligible strategies/launch configs on target GPU,
-       rejects register spills, and caches the measured winner per (form, sm_arch, dtype)
+     • autotune_form() empirically races eligible strategies/launch configs on target GPU
+       (rank-0-first with MPI broadcast), rejects spills, and caches per (form, sm_arch, dtype)
   │
   ▼  Stage 6: Runtime & PETSc GPU-Resident Solvers (cufem.runtime / cufem.petsc)
      • MeshGPU holds layout-matched SoA/AoS dofmaps, coords, exterior/interior facets,
@@ -45,15 +46,15 @@ User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
      • BoundOperator pre-packs CUDA launch args for minimal Python dispatch overhead
      • CapturedOperatorGraph records multi-stage operators as CUDA Graphs
      • Zero-copy VECCUDA wrappers (unified serial & multi-GPU MPI via PETSc VecScatter):
-       MatShell (KSP), SNESProblem (SNES), TSProblem (TS), BlockJacobiPC,
-       BlockMatShell (MatNest), PMultigrid (PCMG)
+       MatShell (KSP), SNESProblem (SNES), BlockSNESProblem (MatNest SNES), TSProblem (TS),
+       BlockJacobiPC, BlockMatShell (MatNest), PMultigrid (PCMG)
 ```
 
 ---
 
 ## 2. Package Layout & Acyclic Dependency DAG
 
-`cufem.cufc` is a strictly self-contained compiler subpackage with zero upward imports from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or future adapters (`cufem.dolfinx`):
+`cufem.cufc` is a strictly self-contained compiler subpackage with zero upward imports from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or optional adapters (`cufem.dolfinx`):
 
 ```text
 cufem.cufc (pure UFL -> CUDA compiler)
@@ -62,7 +63,7 @@ cufem.runtime (MeshGPU, MatrixFreeOperator, BoundOperator, CUDA Graphs)
    ▲
 cufem.profiling (telemetry, NVTX, empirical GPU autotuner)
    ▲
-cufem.petsc (MatShell, SNESProblem, TSProblem, BlockJacobiPC, BlockMatShell, PMultigrid, MPI)
+cufem.petsc (MatShell, SNESProblem, BlockSNESProblem, TSProblem, BlockJacobiPC, BlockMatShell, PMultigrid, MPI)
    ▲
 cufem.dolfinx (optional DOLFINx Mesh / FunctionSpace / MeshTags / DirichletBC adapter)
 ```
@@ -74,6 +75,7 @@ cufem/
 ├── docs/                           # Design, profiling, and integration guides
 ├── src/cufem/
 │   ├── __init__.py                 # Top-level API: compile_form, autotune_form, MeshGPU, ...
+│   ├── py.typed                    # PEP 561 typing marker
 │   ├── cufc/                       # Pure CUDA Form Compiler (zero upward imports)
 │   │   ├── __init__.py             # Compiler primitives: analyze_form, lower_integral_to_ir, ...
 │   │   ├── frontend/
@@ -93,7 +95,7 @@ cufem/
 │   │   │   ├── kernel_simplex.py   # Direct 1-thread/cell, sub-warp, and block-per-cell kernels
 │   │   │   └── kernel_facets.py    # Exterior (ds) and interior (dS) facet kernels
 │   │   └── jit/
-│   │       ├── nvrtc_backend.py    # cuda.core NVRTC compilation + persistent cubin cache
+│   │       ├── nvrtc_backend.py    # cuda.core NVRTC + in-process/disk cubin cache + clear_kernel_cache
 │   │       └── introspection.py    # cuFuncGetAttribute + occupancy + spill warnings
 │   ├── runtime/
 │   │   ├── mesh_gpu.py             # Device-resident SoA/AoS dofmaps, coords, facets, BC masks/values
@@ -102,22 +104,24 @@ cufem/
 │   ├── profiling/
 │   │   ├── telemetry.py            # CUDA-event benchmarking, GDOFs/s, roofline ProfileReport
 │   │   ├── nvtx.py                 # Optional NVTX range helpers
-│   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner + disk cache
+│   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner (MPI broadcast + disk cache)
 │   ├── petsc/
-│   │   ├── _constants.py           # Shared per-operator GPU constant buffer table (SNES/TS)
+│   │   ├── _constants.py           # Shared per-operator GPU constant buffer table (MatShell/SNES/TS)
 │   │   ├── _halo.py                # Shared GPU PETSc VecScatter halo exchange (MPI)
-│   │   ├── vec_interop.py          # Zero-copy PETSc VECCUDA getCUDAHandle / stream / device interop
-│   │   ├── matshell.py             # MatShell (KSP: mult, multAdd, multTranspose, getDiagonal, lift_rhs, update_*)
-│   │   ├── snes.py                 # SNESProblem (GPU-resident Newton-Krylov SNES, serial & MPI)
-│   │   ├── ts.py                   # TSProblem (GPU-resident implicit & IMEX PETSc TS, serial & MPI)
+│   │   ├── vec_interop.py          # Zero-copy VECCUDA handles, stream/device resolution, mpi_compile_guard
+│   │   ├── matshell.py             # MatShell (KSP: mult, transpose, diagonal, lift_rhs, set_nullspace, update_*)
+│   │   ├── snes.py                 # SNESProblem (GPU Newton-Krylov SNES + P_form, serial & MPI)
+│   │   ├── block_snes.py           # BlockSNESProblem (nested MatNest/PCFIELDSPLIT SNES, serial & MPI)
+│   │   ├── ts.py                   # TSProblem (implicit/IMEX TS + P_form + shift_constant, serial & MPI)
 │   │   ├── block_jacobi.py         # BlockJacobiPC (nodal b×b block-diagonal PC, serial & MPI)
-│   │   ├── block_matshell.py       # BlockMatShell (mixed-space MatNest / PCFIELDSPLIT, serial & MPI)
+│   │   ├── block_matshell.py       # BlockMatShell (mixed MatNest/PCFIELDSPLIT + P_form + set_nullspace)
 │   │   └── pmultigrid.py           # PMultigrid & PTransferMat (GPU p-multigrid, serial & MPI)
 │   └── dolfinx/                    # Optional DOLFINx adapter (zero import impact on cufem core)
 │       ├── mesh.py                 # mesh_from_dolfinx, facets, MeshTags, DirichletBC extraction
-│       ├── vectors.py              # function_to_cuda_vec, cuda_vec_to_function, GPU BC sync
+│       ├── vectors.py              # function_to_cuda_vec, cuda_vec_to_function, sync_device_to_function
 │       ├── forms.py                # Auto-discovery of Function coeffs, dofmaps, Constants, MeshTags
-│       └── solvers.py              # LinearProblem, NonlinearProblem, mat_shell, assemble_*, snes/ts/block/pmg
+│       ├── evaluators.py           # CompiledVector, CompiledScalar reusable GPU evaluators
+│       └── solvers.py              # LinearProblem, NonlinearProblem, P, set_nullspace, block_snes_problem, ...
 ├── tests/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
@@ -127,10 +131,10 @@ cufem/
 ├── benchmarks/
 │   └── ceed_bp.py                  # CEED BP1–BP6 GPU throughput & roofline benchmarks
 ├── spack/
-│   └── spack.yaml                  # Portable Spack env (DOLFINx 0.11 + CUDA PETSc)
+│   └── spack.yaml                  # Portable Spack env (DOLFINx 0.11+ / 0.12 + CUDA PETSc)
 └── examples/
     ├── dolfinx_poisson_gpu.py      # DOLFINx + cufem.dolfinx advection-diffusion example
-    └── sod_shock_tube_bdf_rv.py    # 100% GPU 2D compressible Euler Sod shock tube (TS + RV)
+    └── sod_shock_tube_bdf_rv.py    # DOLFINx + GPU 2D compressible Euler Sod shock tube (TS + RV + VTX)
 ```
 
 ---
@@ -156,14 +160,14 @@ cufem/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 272 Tests + Live 2-Rank MPI DOLFINx 0.11 + `compute-sanitizer`)
-- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, cross-space coefficient DOF maps, and UFL geometric quantities (`CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, including non-affine quads/hexes and restricted `dS` usage) — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
-- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `warm_start` & zero-reallocation `update_*`, `NonlinearProblem` with `attach_block_jacobi` & zero-reallocation `update_*`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and explicit `Function` ↔ `VECCUDA` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
+### Implemented (Verified with Unit, GPU Correctness, Convergence, PDE Problem & Live 2-Rank MPI DOLFINx 0.12 Suites + `compute-sanitizer`)
+- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, cross-space coefficient DOF maps, and UFL geometric quantities (`CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, including non-affine quads/hexes and restricted `dS` usage) — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine, curved/non-affine, and DOLFINx 0.12 discontinuous geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
+- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `P`/`set_nullspace`/`warm_start` & zero-reallocation `update_*`, `NonlinearProblem` supporting single-field and nested `BlockSNESProblem`/`MatNest` solves with `P`/`attach_block_jacobi`/mutable BC DOF sets & zero-reallocation `update_*`, `block_snes_problem`, `CompiledVector`, `CompiledScalar`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and explicit `Function` ↔ `VECCUDA`/raw `Buffer` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
 - Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full, owned/ghost-aware via `d_owned_bc_indices`) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, MPI-collective `MatShell.lift_rhs` / `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
-- Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
-- Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell`, `SNESProblem`, `TSProblem` (with `autotune=True`), `BlockJacobiPC`, `BlockMatShell`, `PMultigrid`, and `CapturedOperatorGraph`.
-- End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
+- PEP 561 `py.typed` marker, in-process JIT kernel cache (`clear_kernel_cache()`), deadlock-safe `mpi_compile_guard(comm, fn)`, register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()` with MPI rank-0 broadcast.
+- Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell` (`set_nullspace`/`set_near_nullspace`), `SNESProblem` (`P_form`), `BlockSNESProblem`, `TSProblem` (`P_form`, public `shift`/`shift_constant`, `autotune=True`), `BlockJacobiPC`, `BlockMatShell` (`P_form`, `set_nullspace`/`set_near_nullspace`), `PMultigrid`, and `CapturedOperatorGraph`.
+- End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`, DOLFINx + VTX) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
 
 ### Potential Future Extensions
 - Optional dual-stream interior/boundary cell overlap if profiling large multi-node GPU runs shows latency-bound `VecScatter` waits.

@@ -14,17 +14,20 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
      ▲
   cufem.profiling (telemetry, nvtx, autotune)
      ▲
-  cufem.petsc (MatShell, BlockMatShell, SNESProblem, TSProblem, BlockJacobiPC, PMultigrid, DistributedMatShell)
+  cufem.petsc (MatShell, BlockMatShell, SNESProblem, BlockSNESProblem, TSProblem, BlockJacobiPC, PMultigrid)
      ▲
   cufem.dolfinx (optional adapter layer)
   ```
   - **`cufem.cufc` MUST have zero upward imports** from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or adapters.
-- **Keep the codebase lean**: Do not add legacy aliases, compatibility shims, or unused fallback paths unless explicitly requested.
+- **Keep the codebase lean**: Do not add legacy aliases, compatibility shims, or unused fallback paths unless explicitly requested. Keep library additions general-purpose FEM abstractions rather than problem-specific helpers.
 - **GPU-resident contract**:
   - Never call `vec.getArray()` or trigger hidden host–device copies on PETSc `KSP`/`SNES`/`TS` hot paths; use zero-copy `VECCUDA` handles (`getCUDAHandle("r"|"w"|"rw")`) and align kernel launches with PETSc's active CUDA stream.
   - Inside PETSc `TS` callbacks (e.g., `post_step`), always use read-only `"r"` handles for inspection so `TSBDF` does not see spurious vector-state increments and restart its history.
 - **Register-pressure discipline**:
   - Target `0 B` local-memory register spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`, noting NVIDIA's fixed 40 B `libdevice` stack frame for FP64 `sin`/`cos`/`tan`).
+- **Multi-GPU & MPI safety**:
+  - Always pass `device_id=mesh.device_id` to `compile_form` / `compile_cuda_kernel` so non-zero MPI ranks under shared `CUDA_VISIBLE_DEVICES` do not switch their active context back to GPU 0.
+  - Wrap JIT/form compilation with `mpi_compile_guard(comm, ...)` under MPI to prevent N-rank cold-cache storms and deadlocks.
 
 ---
 
@@ -36,6 +39,7 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
   uv sync --extra cu12 --inexact   # or --extra cu13 on CUDA 13 systems
   ```
 - Disk cache path is configured via `CUFEM_CACHE_DIR` (defaults to `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`).
+- For unified DOLFINx + CUDA-enabled PETSc environments (same MPI & nanobind ABI), prefer Spack via `spack/spack.yaml` (see `docs/dolfinx.md`).
 
 ---
 
@@ -53,7 +57,7 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
    ```bash
    uv run pytest -q
    ```
-   - Use `uv run pytest -q -m "not problem"` only for fast inner-loop iteration; always run the full suite (including `tests/problems/`) before committing.
+   - Use `uv run pytest -q --tb=short -m "not problem"` (or targeted test files) for fast inner-loop iteration; always run the full suite (including `tests/problems/`) before committing.
    - Add targeted unit and GPU correctness tests for every new feature or bug fix.
 4. **GPU memory & race safety** (required whenever editing CUDA codegen in `src/cufem/cufc/codegen/`, runtime GPU memory/launch logic, or PETSc CUDA interop):
    ```bash
@@ -72,6 +76,7 @@ Whenever code changes alter public APIs, CLI flags, supported UFL/FEM features, 
 - `README.md` — key features, installation, quickstart snippets, example commands.
 - `docs/architecture.md` — pipeline stages, package tree, architectural decisions, implementation status & test counts.
 - `docs/petsc_matshell.md` — PETSc wrappers, BC handling, preconditioners, `TS`/`SNES` usage.
+- `docs/dolfinx.md` — DOLFINx adapter builders, `CompiledVector`/`CompiledScalar`, MPI notes.
 - `docs/testing_and_profiling.md` — test suites, telemetry, auto-tuner behavior.
 - `docs/cuda.md`, `docs/ufl.md`, `docs/profiling.md` — when kernel strategies, UFL lowering, or profiling workflows change.
 
