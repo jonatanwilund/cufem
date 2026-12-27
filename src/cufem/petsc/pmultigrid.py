@@ -19,6 +19,7 @@ from cufem.petsc.vec_interop import (
     _import_petsc,
     comm_size,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
 )
@@ -164,21 +165,27 @@ class PTransferMat:
 
         tag = f"p{be_c.degree}_to_p{be_f.degree}_{be_c.cell_type.name}"
         src = _generate_p_transfer_source(interp, bs_c, scalar_type, tag)
-        self.prolong_kernel = compile_cuda_kernel(
-            src,
-            f"cufc_p_prolong_{tag}",
-            options=compile_options,
-            device_id=fine_mesh.device_id,
-            block_size=128,
-            warn_on_spills=False,
+        self.prolong_kernel = mpi_compile_guard(
+            self.comm,
+            lambda: compile_cuda_kernel(
+                src,
+                f"cufc_p_prolong_{tag}",
+                options=compile_options,
+                device_id=fine_mesh.device_id,
+                block_size=128,
+                warn_on_spills=False,
+            ),
         )
-        self.restrict_kernel = compile_cuda_kernel(
-            src,
-            f"cufc_p_restrict_{tag}",
-            options=compile_options,
-            device_id=fine_mesh.device_id,
-            block_size=128,
-            warn_on_spills=False,
+        self.restrict_kernel = mpi_compile_guard(
+            self.comm,
+            lambda: compile_cuda_kernel(
+                src,
+                f"cufc_p_restrict_{tag}",
+                options=compile_options,
+                device_id=fine_mesh.device_id,
+                block_size=128,
+                warn_on_spills=False,
+            ),
         )
 
         is_dist = comm_size(self.comm) > 1

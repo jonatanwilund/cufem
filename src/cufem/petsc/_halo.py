@@ -6,7 +6,12 @@ from typing import Any
 
 import numpy as np
 
-from cufem.petsc.vec_interop import _import_petsc, create_cuda_vec, get_petsc_stream
+from cufem.petsc.vec_interop import (
+    _import_petsc,
+    create_cuda_vec,
+    get_petsc_stream,
+    verify_cuda_vec_device,
+)
 from cufem.runtime.mesh_gpu import MeshGPU
 
 
@@ -51,6 +56,7 @@ class HaloExchange:
         )
 
         # Build block-expanded global DOF indices for VECCUDA scatter
+        mesh.device.set_current()
         g_idx = self._expand_global_indices(self.block_size)
         self.global_template = create_cuda_vec(
             self.num_owned_dofs, global_size=None, comm=comm, block_size=self.block_size
@@ -61,6 +67,11 @@ class HaloExchange:
         self.y_local = create_cuda_vec(
             self.num_local_dofs, comm=PETSc.COMM_SELF, block_size=self.block_size
         )
+        verify_cuda_vec_device(
+            self.global_template, mesh.device_id, label="HaloExchange.global_template"
+        )
+        verify_cuda_vec_device(self.x_local, mesh.device_id, label="HaloExchange.x_local")
+        verify_cuda_vec_device(self.y_local, mesh.device_id, label="HaloExchange.y_local")
 
         is_from = PETSc.IS().createGeneral(g_idx, comm=PETSc.COMM_SELF)
         is_to = PETSc.IS().createStride(self.num_local_dofs, 0, 1, comm=PETSc.COMM_SELF)

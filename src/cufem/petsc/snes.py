@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufem.cufc.frontend.ufl_analysis import prepare_jacobian_action_form
+from cufem.cufc.frontend.ufl_analysis import prepare_action_form, prepare_jacobian_action_form
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
@@ -22,6 +22,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
     validate_cuda_vec,
@@ -58,6 +59,17 @@ class _SNESJacContext:
         self._owner._jac_diagonal(d)
 
 
+class _SNESPCtx:
+    def __init__(self, owner: SNESProblem) -> None:
+        self._owner = owner
+
+    def mult(self, mat: Any, dx: Any, y: Any) -> None:
+        self._owner._p_mult(dx, y)
+
+    def getDiagonal(self, mat: Any, d: Any) -> None:  # noqa: N802
+        self._owner._p_diagonal(d)
+
+
 class SNESProblem:
     """GPU-resident nonlinear FEM solver using PETSc ``SNES`` + exact matrix-free Jacobians.
 
@@ -77,6 +89,7 @@ class SNESProblem:
         mesh: MeshGPU,
         *,
         comm: Any | None = None,
+        P_form: ufl.Form | None = None,
         g_bc: npt.NDArray[Any] | None = None,
         coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
         coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
@@ -94,6 +107,7 @@ class SNESProblem:
             )
 
         self.residual_form = residual_form
+        self.p_form = P_form
         self.state = state
         self.mesh = mesh
         self.comm = comm if comm is not None else PETSc.COMM_SELF
@@ -104,41 +118,86 @@ class SNESProblem:
         self._stream = get_petsc_stream()
 
         # 1. Compile residual F(u; v)
-        self.residual_op: MatrixFreeOperator = compile_form(
-            residual_form,
-            mode="residual",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+        self.residual_op: MatrixFreeOperator = mpi_compile_guard(
+            self.comm,
+            lambda: compile_form(
+                residual_form,
+                mode="residual",
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            ),
         )
 
         # 2. Compile exact Jacobian action J(u) * dx
         jac_form = ufl.derivative(residual_form, state)
         self._jac_form = jac_form
         jac_action_form, dx_coeff = prepare_jacobian_action_form(residual_form, state)
-        self.jac_action_op: MatrixFreeOperator = compile_form(
-            jac_action_form,
-            mode="action",
-            action_coefficient=dx_coeff,
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+        self.jac_action_op: MatrixFreeOperator = mpi_compile_guard(
+            self.comm,
+            lambda: compile_form(
+                jac_action_form,
+                mode="action",
+                action_coefficient=dx_coeff,
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            ),
         )
 
         # 3. Compile exact Jacobian diagonal diag(J(u))
-        self.jac_diag_op: MatrixFreeOperator = compile_form(
-            jac_form,
-            mode="diagonal",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+        self.jac_diag_op: MatrixFreeOperator = mpi_compile_guard(
+            self.comm,
+            lambda: compile_form(
+                jac_form,
+                mode="diagonal",
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            ),
         )
+
+        self.p_action_op: MatrixFreeOperator | None = None
+        self.p_diag_op: MatrixFreeOperator | None = None
+        self._p_state_idx: int | None = None
+        self._p_diag_state_idx: int | None = None
+        self._p_const_buf: Any | None = None
+        self._p_diag_const_buf: Any | None = None
+        if P_form is not None:
+            p_act_form, p_dx = prepare_action_form(P_form)
+            self.p_action_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    p_act_form,
+                    mode="action",
+                    action_coefficient=p_dx,
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
+            )
+            self.p_diag_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    P_form,
+                    mode="diagonal",
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
+            )
+            self._p_state_idx = self._find_coeff_index(self.p_action_op, state)
+            self._p_diag_state_idx = self._find_coeff_index(self.p_diag_op, state)
 
         # Locate state coefficient index in each compiled form's reduced coefficient table
         self._res_state_idx = self._find_coeff_index(self.residual_op, state)
@@ -252,6 +311,9 @@ class SNESProblem:
                 self._jac_const_buf = self._const_table.register_operator(self.jac_action_op)
                 self._diag_const_buf = self._const_table.register_operator(self.jac_diag_op)
                 self._constants_buf = self._res_const_buf
+                if self.p_action_op is not None and self.p_diag_op is not None:
+                    self._p_const_buf = self._const_table.register_operator(self.p_action_op)
+                    self._p_diag_const_buf = self._const_table.register_operator(self.p_diag_op)
 
         # BC residual helper kernel
         ctype = "float" if scalar_type == "float32" else "double"
@@ -270,6 +332,16 @@ class SNESProblem:
         self._jac_mat.setPythonContext(self._jac_ctx)
         self._jac_mat.setVecType(PETSc.Vec.Type.CUDA)
         self._jac_mat.setUp()
+        self._p_ctx: _SNESPCtx | None = None
+        self._p_mat: Any | None = None
+        if self.p_action_op is not None and self.p_diag_op is not None:
+            self._p_ctx = _SNESPCtx(self)
+            self._p_mat = PETSc.Mat().createPython(
+                ((n_owned, None), (n_owned, None)), comm=self.comm
+            )
+            self._p_mat.setPythonContext(self._p_ctx)
+            self._p_mat.setVecType(PETSc.Vec.Type.CUDA)
+            self._p_mat.setUp()
 
         # Build PETSc SNES wired to GPU residual & matrix-free Jacobian
         self._r_vec = (
@@ -279,7 +351,8 @@ class SNESProblem:
         )
         self._snes = PETSc.SNES().create(comm=self.comm)
         self._snes.setFunction(self._eval_residual, self._r_vec)
-        self._snes.setJacobian(self._update_jacobian, self._jac_mat, self._jac_mat)
+        p_target = self._p_mat if self._p_mat is not None else self._jac_mat
+        self._snes.setJacobian(self._update_jacobian, self._jac_mat, p_target)
 
         # Pre-bound zero-allocation operator dispatch plans
         self._bound_res: BoundOperator | None = None
@@ -325,6 +398,29 @@ class SNESProblem:
         self._block_jacobi_pc.attach(pc)
         return self._block_jacobi_pc
 
+    def set_update(self, callback: Callable[[Any, int], None] | None) -> None:
+        """Register a PETSc ``SNESSetUpdate`` callback invoked before each Newton iteration."""
+        self._snes.setUpdate(callback)
+
+    def refresh_bcs(self) -> None:
+        """Rebuild cached BC kernel configs and bindings after ``MeshGPU.set_bcs()``."""
+        n_owned = self.mesh.num_owned_total_dofs
+        self._bc_res_cfg = (
+            self._bc_res_kernel.get_launch_config((n_owned + 255) // 256, 256)
+            if self.mesh.d_bc_mask is not None and n_owned > 0
+            else None
+        )
+        if self._d_g_bc is None:
+            self._bc_res_g = (
+                self.mesh.d_bc_values if self.mesh.d_bc_values is not None else np.uint64(0)
+            )
+        if self._d_g_bc_compact is not None:
+            self._d_g_bc_compact.close()
+            if self._d_g_bc_compact in self._owned_buffers:
+                self._owned_buffers.remove(self._d_g_bc_compact)
+            self._d_g_bc_compact = None
+        self._invalidate_bindings()
+
     def _invalidate_bindings(self) -> None:
         self._bound_res = None
         self._bound_jac = None
@@ -332,6 +428,8 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _resolve_coeff_key(self, key: int | ufl.Coefficient) -> tuple[int, ufl.Coefficient]:
         orig_coeffs = self.residual_form.coefficients()
@@ -391,6 +489,11 @@ class SNESProblem:
     @property
     def snes(self) -> Any:
         return self._snes
+
+    @property
+    def p_mat(self) -> Any:
+        """Return the preconditioner ``PETSc.Mat`` (defaults to ``self.jac_mat``)."""
+        return self._p_mat if self._p_mat is not None else self._jac_mat
 
     @property
     def jac_mat(self) -> Any:
@@ -516,6 +619,8 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def update_coefficient_device(self, key: int | ufl.Coefficient, src_buf: Any) -> None:
         """Update an auxiliary coefficient buffer GPU-to-GPU (zero host sync / copies)."""
@@ -524,6 +629,8 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def set_coefficient_buffer(self, key: int | ufl.Coefficient, d_buf: Any) -> None:
         """Bind an externally owned GPU ``Buffer`` directly to coefficient ``key``."""
@@ -581,6 +688,8 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _eval_residual(self, snes: Any, u_vec: Any, f_vec: Any) -> None:
         PETSc = _import_petsc()
@@ -652,6 +761,8 @@ class SNESProblem:
         else:
             u_vec.copy(self._u_jac_vec)
         self._jac_mat.stateIncrease()
+        if self._p_mat is not None:
+            self._p_mat.stateIncrease()
 
     def _jac_mult(self, dx_vec: Any, y_vec: Any) -> None:
         PETSc = _import_petsc()
@@ -743,6 +854,155 @@ class SNESProblem:
                 self._u_jac_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._diag_flops)
 
+    def _p_mult(self, dx_vec: Any, y_vec: Any) -> None:
+        assert self.p_action_op is not None
+        validate_cuda_vec(dx_vec)
+        validate_cuda_vec(y_vec)
+        cbufs: dict[int, Any] = {}
+        cdms: dict[int, Any] = {}
+        for idx, c_obj in enumerate(self.p_action_op.form_spec.coefficients):
+            if c_obj in self._coeff_bufs_by_obj:
+                cbufs[idx] = self._coeff_bufs_by_obj[c_obj]
+            if c_obj in self._orig_coeff_dms_by_obj:
+                cdms[idx] = self._orig_coeff_dms_by_obj[c_obj]
+        c_buf = self._p_const_buf if self._p_const_buf is not None else self._constants_buf
+        if self._halo is not None:
+            dx_loc = self._halo.global_to_local(dx_vec)
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_state_idx is not None else None
+            try:
+                if self._p_state_idx is not None and hu is not None:
+                    cc = _import_cuda_core()
+                    cbufs[self._p_state_idx] = cc.Buffer.from_handle(
+                        int(hu), int(self._u_jac_vec.getLocalSize()) * self.mesh.dtype.itemsize
+                    )
+                with petsc_vec_buffer(dx_loc, "r") as d_dx, petsc_vec_buffer(y_loc, "w") as d_y:
+                    self.p_action_op.apply_device(
+                        self.mesh,
+                        d_dx,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=cdms or None,
+                        constants_buffer=c_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
+            finally:
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.p_action_op._get_bc_helper("set")
+                with petsc_vec_buffer(dx_vec, "r") as d_dx_o, petsc_vec_buffer(y_vec, "rw") as d_yo:
+                    ker.launch(
+                        self._stream,
+                        (n + 255) // 256,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_bc_mask,
+                        d_dx_o,
+                        d_yo,
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_state_idx is not None else None
+            try:
+                if self._p_state_idx is not None and hu is not None:
+                    cc = _import_cuda_core()
+                    cbufs[self._p_state_idx] = cc.Buffer.from_handle(
+                        int(hu), int(self._u_jac_vec.getLocalSize()) * self.mesh.dtype.itemsize
+                    )
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "w") as d_y:
+                    self.p_action_op.apply_device(
+                        self.mesh,
+                        d_dx,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=cdms or None,
+                        constants_buffer=c_buf,
+                        zero_output=True,
+                    )
+            finally:
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+
+    def _p_diagonal(self, d_vec: Any) -> None:
+        assert self.p_diag_op is not None
+        validate_cuda_vec(d_vec)
+        cbufs: dict[int, Any] = {}
+        cdms: dict[int, Any] = {}
+        for idx, c_obj in enumerate(self.p_diag_op.form_spec.coefficients):
+            if c_obj in self._coeff_bufs_by_obj:
+                cbufs[idx] = self._coeff_bufs_by_obj[c_obj]
+            if c_obj in self._orig_coeff_dms_by_obj:
+                cdms[idx] = self._orig_coeff_dms_by_obj[c_obj]
+        c_buf = (
+            self._p_diag_const_buf
+            if self._p_diag_const_buf is not None
+            else self._constants_buf
+        )
+        if self._halo is not None:
+            y_loc = self._halo.y_local
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_diag_state_idx is not None else None
+            try:
+                if self._p_diag_state_idx is not None and hu is not None:
+                    cc = _import_cuda_core()
+                    cbufs[self._p_diag_state_idx] = cc.Buffer.from_handle(
+                        int(hu), int(self._u_jac_vec.getLocalSize()) * self.mesh.dtype.itemsize
+                    )
+                with petsc_vec_buffer(y_loc, "w") as d_y:
+                    self.p_diag_op.apply_device(
+                        self.mesh,
+                        None,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=cdms or None,
+                        constants_buffer=c_buf,
+                        zero_output=True,
+                        apply_bc_identity=False,
+                    )
+            finally:
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
+            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
+                n = self.mesh.num_owned_total_dofs
+                ker = self.p_diag_op._get_bc_helper("diagonal")
+                with petsc_vec_buffer(d_vec, "rw") as d_owned:
+                    ker.launch(
+                        self._stream,
+                        (n + 255) // 256,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_bc_mask,
+                        d_owned,
+                    )
+        else:
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._p_diag_state_idx is not None else None
+            try:
+                if self._p_diag_state_idx is not None and hu is not None:
+                    cc = _import_cuda_core()
+                    cbufs[self._p_diag_state_idx] = cc.Buffer.from_handle(
+                        int(hu), int(self._u_jac_vec.getLocalSize()) * self.mesh.dtype.itemsize
+                    )
+                with petsc_vec_buffer(d_vec, "w") as d_y:
+                    self.p_diag_op.apply_device(
+                        self.mesh,
+                        None,
+                        d_y,
+                        stream=self._stream,
+                        coeff_buffers=cbufs or None,
+                        coeff_dofmaps=cdms or None,
+                        constants_buffer=c_buf,
+                        zero_output=True,
+                    )
+            finally:
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+
     def evaluate_residual(self, u_vec: Any, f_vec: Any) -> None:
         """Directly evaluate ``F(u)`` on GPU (convenience helper for Taylor verification)."""
         self._eval_residual(self._snes, u_vec, f_vec)
@@ -762,6 +1022,9 @@ class SNESProblem:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
         self._snes.destroy()
+        if self._p_mat is not None:
+            self._p_mat.destroy()
+            self._p_mat = None
         self._jac_mat.destroy()
         self._r_vec.destroy()
         self._u_jac_vec.destroy()

@@ -264,6 +264,9 @@ class FakeMPIComm:
     def allreduce(self, val: float) -> float:
         return float(val) * self.size
 
+    def bcast(self, obj: Any, root: int = 0) -> Any:
+        return obj
+
 
 def _make_space(
     msh: FakeMesh,
@@ -845,7 +848,7 @@ def test_dolfinx_block_mat_shell_and_p_multigrid(tmp_path: Path) -> None:
 def test_meshgpu_owned_ghost_metadata_and_resolve_device_id() -> None:
     """Verify MeshGPU owned/ghost BC safety and resolve_device_id/comm_size helpers."""
     from cufem.cufc.jit.nvrtc_backend import from_device, to_device
-    from cufem.petsc import comm_size, resolve_device_id
+    from cufem.petsc import comm_size, create_cuda_vec, resolve_device_id, verify_cuda_vec_device
 
     skip_unless_float64()
     coords, cells = rect_mesh(2, 2, "quadrilateral")
@@ -894,6 +897,256 @@ def test_meshgpu_owned_ghost_metadata_and_resolve_device_id() -> None:
     assert comm_size(None) == 1
     assert comm_size(PETSc.COMM_SELF) == 1
     assert comm_size(FakeMPIComm(size=2)) == 2
-    assert resolve_device_id(PETSc.COMM_SELF, None) >= 0
+    resolved = resolve_device_id(PETSc.COMM_SELF, None)
+    assert resolved >= 0
     assert resolve_device_id(PETSc.COMM_SELF, 2) == 2
+    test_vec = create_cuda_vec(4, comm=PETSc.COMM_SELF)
+    try:
+        verify_cuda_vec_device(test_vec, resolved, label="test_vec")
+        with pytest.raises(RuntimeError, match="CUDA device mismatch"):
+            verify_cuda_vec_device(test_vec, resolved + 1, label="test_vec")
+    finally:
+        test_vec.destroy()
     assert not hasattr(cdx, "distributed_mat_shell")
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_compiled_vector_scalar_and_sync_device_to_function(tmp_path: Path) -> None:
+    """Verify reusable CompiledVector/CompiledScalar and sync_device_to_function."""
+    from dolfinx import fem, mesh
+    from mpi4py import MPI
+
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
+    V = fem.functionspace(msh, ("Lagrange", 1))
+    W0 = fem.functionspace(msh, ("DG", 0))
+
+    u = fem.Function(V)
+    u.interpolate(lambda x: 1.0 + 2.0 * x[0] - x[1])
+    u_vec = cdx.function_to_cuda_vec(u)
+    alpha = fem.Constant(msh, np.float64(1.5))
+
+    v = ufl.TestFunction(V)
+    q = ufl.TestFunction(W0)
+    f_bd = mesh.locate_entities_boundary(msh, 1, lambda x: np.isclose(x[0], 0.0))
+    bc = fem.dirichletbc(np.float64(0.0), fem.locate_dofs_topological(V, 1, f_bd), V)
+
+    L = alpha * u * v * ufl.dx
+    L_dg0 = alpha * u * q * ufl.dx(metadata={"quadrature_degree": 2})
+    J = alpha * u * u * ufl.dx
+    eps = fem.Function(W0)
+    opts = CompileOptions(cache_dir=tmp_path / "cufc_cache")
+
+    with (
+        cdx.mesh_from_dolfinx(V, bcs=[bc]) as mesh_v,
+        cdx.mesh_from_dolfinx(W0) as mesh_w0,
+        cdx.CompiledVector(L, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False) as ev_v,
+        cdx.CompiledVector(
+            L_dg0, mesh_gpu=mesh_w0, compile_options=opts, warn_on_spills=False
+        ) as ev_w0,
+        cdx.CompiledScalar(J, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False) as ev_j,
+    ):
+        b_vec = ev_v.create_vec()
+        d_eps = mesh_w0.device.allocate(W0.dofmap.index_map.size_local * 8, stream=mesh_w0.stream)
+        try:
+            for a_val in (1.5, 3.0):
+                alpha.value = np.float64(a_val)
+                u.interpolate(lambda x, s=a_val: s + 0.5 * x[0] + x[1])
+                cdx.function_to_cuda_vec(u, u_vec)
+
+                ev_v.assemble(b_vec, coeffs={u: u_vec}, constants={alpha: a_val})
+                ref_b = np.asarray(fem.assemble_vector(fem.form(L)).array, dtype=np.float64)
+                np.testing.assert_allclose(b_vec.getArray(readonly=True), ref_b, rtol=1e-12)
+
+                ev_v.assemble(
+                    b_vec, coeffs={u: u_vec}, constants={alpha: a_val}, zero_bc_dofs=True
+                )
+                bc_dofs, _ = bc.dof_indices()
+                np.testing.assert_allclose(b_vec.getArray(readonly=True)[bc_dofs], 0.0, atol=1e-14)
+
+                # Cross-space DG0 assembly into raw GPU Buffer + sync_device_to_function
+                ev_w0.assemble(d_eps, coeffs={u: u_vec}, constants={alpha: a_val})
+                cdx.sync_device_to_function(d_eps, eps)
+                ref_dg0 = np.asarray(fem.assemble_vector(fem.form(L_dg0)).array, dtype=np.float64)
+                np.testing.assert_allclose(eps.x.array, ref_dg0, rtol=1e-12)
+
+                # Function coefficient path
+                ev_w0.assemble(eps, coeffs={u: u}, constants={alpha: a_val})
+                np.testing.assert_allclose(eps.x.array, ref_dg0, rtol=1e-12)
+
+                val = ev_j.evaluate(coeffs={u: u_vec}, constants={alpha: a_val})
+                ref_j = float(fem.assemble_scalar(fem.form(J)))
+                np.testing.assert_allclose(val, ref_j, rtol=1e-12)
+        finally:
+            d_eps.close()
+            b_vec.destroy()
+            u_vec.destroy()
+
+
+@pytest.mark.dolfinx
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_tier1_nullspace_constants_and_pform(tmp_path: Path) -> None:
+    """Verify keyed MatShell constants, nullspaces, P/P_form, shift_constant, and Block P."""
+    import numpy as np
+    import ufl
+    from dolfinx import fem, mesh
+    from mpi4py import MPI
+
+    import cufem.dolfinx as cdx
+    from cufem import CompileOptions
+
+    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
+    V = fem.functionspace(msh, ("Lagrange", 1))
+    u_t, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+
+    # 1. Keyed MatShell.update_constants({c: val})
+    c1 = fem.Constant(msh, np.float64(2.0))
+    c2 = fem.Constant(msh, np.float64(3.0))
+    a_c = (c1 * ufl.inner(ufl.grad(u_t), ufl.grad(v)) + c2 * u_t * v) * ufl.dx
+    with cdx.mat_shell(a_c, compile_options=opts, warn_on_spills=False) as sh:
+        x, y = sh.create_vecs()
+        d1, d2 = sh.create_vecs()
+        try:
+            x.set(1.5)
+            sh.mat.mult(x, y)
+            np.testing.assert_allclose(y.sum(), 3.0 * 1.5, rtol=1e-12)
+            sh.update_constants({c2: np.float64(5.0)})
+            sh.mat.mult(x, y)
+            np.testing.assert_allclose(y.sum(), 5.0 * 1.5, rtol=1e-12)
+            sh.mat.getDiagonal(d1)
+            sh.update_constants({c1: np.float64(4.0)})
+            sh.mat.getDiagonal(d2)
+            assert float(d2.sum()) > float(d1.sum())
+        finally:
+            x.destroy()
+            y.destroy()
+            d1.destroy()
+            d2.destroy()
+
+    # 2. Pure-Neumann LinearProblem with constant nullspace and P=P_form
+    x_sp = ufl.SpatialCoordinate(msh)
+    a_neu = ufl.inner(ufl.grad(u_t), ufl.grad(v)) * ufl.dx
+    P_neu = (ufl.inner(ufl.grad(u_t), ufl.grad(v)) + 0.1 * u_t * v) * ufl.dx
+    L_neu = ufl.cos(np.pi * x_sp[0]) * v * ufl.dx
+    u_sol = fem.Function(V)
+    with cdx.LinearProblem(
+        a_neu,
+        L_neu,
+        u=u_sol,
+        P=P_neu,
+        petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-10},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as lp:
+        lp.set_nullspace(constant=True)
+        lp.solve()
+        assert lp.p_shell is not None
+        assert lp.ksp.getConvergedReason() > 0
+        # Zero-mean check via constant mode orthogonalization
+        u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts, warn_on_spills=False)
+        assert abs(u_mean) < 1e-7
+
+    # 3. Single-field NonlinearProblem with P=P_form
+    u_nl = fem.Function(V)
+    f_rhs = fem.Constant(msh, np.float64(1.0))
+    bcs_nl = [
+        fem.dirichletbc(
+            np.float64(0.0),
+            fem.locate_dofs_topological(
+                V,
+                1,
+                mesh.locate_entities_boundary(
+                    msh,
+                    1,
+                    lambda x: np.isclose(x[0], 0.0)
+                    | np.isclose(x[0], 1.0)
+                    | np.isclose(x[1], 0.0)
+                    | np.isclose(x[1], 1.0),
+                ),
+            ),
+            V,
+        )
+    ]
+    F_nl = (
+        ufl.inner(ufl.grad(u_nl), ufl.grad(v)) + 0.25 * u_nl**3 * v - f_rhs * v
+    ) * ufl.dx
+    alpha_p = fem.Constant(msh, np.float64(1.0))
+    P_nl = (alpha_p * ufl.inner(ufl.grad(u_t), ufl.grad(v)) + u_t * v) * ufl.dx
+    with cdx.NonlinearProblem(
+        F_nl,
+        u_nl,
+        P=P_nl,
+        bcs=bcs_nl,
+        petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "snes_rtol": 1e-8},
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as nlp:
+        assert nlp.problem.p_mat is not None
+        nlp.solve()
+        assert nlp.snes.getConvergedReason() > 0
+        alpha_p.value = 1.5
+        nlp.update_constants()
+        nlp.solve()
+        assert nlp.snes.getConvergedReason() > 0
+
+    # 4. ts_problem with P_form + shift_constant and public prob.shift
+    u_ts = fem.Function(V)
+    ud_ts = fem.Function(V)
+    shift_c = fem.Constant(msh, np.float64(1.0))
+    F_ts = (ud_ts * v + 0.1 * ufl.inner(ufl.grad(u_ts), ufl.grad(v))) * ufl.dx
+    P_ts = shift_c * u_t * v * ufl.dx
+    with cdx.ts_problem(
+        F_ts,
+        u_ts,
+        ud_ts,
+        P_form=P_ts,
+        shift_constant=shift_c,
+        bcs=bcs_nl,
+        ts_type="bdf",
+        bdf_order=1,
+        adapt_type="none",
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        assert prob.p_mat is not None
+        assert prob.shift_constant is shift_c
+        u_vec = prob.create_vec()
+        try:
+            u_vec.set(0.5)
+            prob.ts.setTime(0.0)
+            prob.ts.setTimeStep(0.05)
+            prob.ts.setMaxTime(0.1)
+            prob.ts.solve(u_vec)
+            assert prob.ts.getConvergedReason() > 0
+            assert np.isclose(prob.shift, 20.0, rtol=1e-12)
+        finally:
+            u_vec.destroy()
+
+    # 5. block_mat_shell(..., P=P_form)
+    import basix.ufl
+
+    Q = fem.functionspace(msh, ("Lagrange", 1))
+    W_mix = ufl.FunctionSpace(
+        msh.ufl_domain(), basix.ufl.mixed_element([V.ufl_element(), Q.ufl_element()])
+    )
+    u_b, p_b = ufl.TrialFunctions(W_mix)
+    v_b, q_b = ufl.TestFunctions(W_mix)
+    a_blk = (
+        ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * v_b + u_b * q_b
+    ) * ufl.dx
+    P_blk = (ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * q_b) * ufl.dx
+    with cdx.block_mat_shell(
+        a_blk, [V, Q], P=P_blk, compile_options=opts, warn_on_spills=False
+    ) as bsh:
+        assert bsh.p_shell is not None
+        assert bsh.p_mat is bsh.p_shell.mat
+        x_b, y_b = bsh.create_nest_vec(), bsh.create_nest_vec()
+        try:
+            x_b.set(1.0)
+            bsh.p_mat.mult(x_b, y_b)
+            assert float(y_b.norm()) > 0.0
+        finally:
+            x_b.destroy()
+            y_b.destroy()

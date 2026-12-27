@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
 )
@@ -47,7 +49,8 @@ class BlockMatShell:
         meshes: list[MeshGPU],
         *,
         comm: Any | None = None,
-        constants: npt.NDArray[Any] | list[float] | None = None,
+        constants: Mapping[Any, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
+        P_form: ufl.Form | None = None,
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
@@ -96,6 +99,20 @@ class BlockMatShell:
         self._mat.setVecType(PETSc.Vec.Type.CUDA)
         self._mat.setUp()
         self._stream = get_petsc_stream()
+        self.p_shell: BlockMatShell | None = (
+            BlockMatShell(
+                P_form,
+                meshes,
+                comm=self.comm,
+                constants=constants,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
+            if P_form is not None
+            else None
+        )
+        self._nullspaces: list[Any] = []
         self._extract_bc_kernel: Any | None = None
         self._sub_kernel: Any | None = None
         self._destroyed = False
@@ -103,6 +120,35 @@ class BlockMatShell:
     @property
     def mat(self) -> Any:
         return self._mat
+
+    @property
+    def p_mat(self) -> Any:
+        """Return the preconditioner ``MatNest`` (defaults to ``self.mat``)."""
+        return self.p_shell.mat if self.p_shell is not None else self._mat
+
+    def set_nullspace(
+        self,
+        vecs: Sequence[Any] = (),
+        *,
+        constant: bool = False,
+        transpose: bool = False,
+    ) -> Any:
+        """Attach a PETSc ``MatNullSpace`` to this ``MatNest``."""
+        PETSc = _import_petsc()
+        ns = PETSc.NullSpace().create(constant=constant, vectors=list(vecs), comm=self.comm)
+        self._mat.setNullSpace(ns)
+        if transpose:
+            self._mat.setTransposeNullSpace(ns)
+        self._nullspaces.append(ns)
+        return ns
+
+    def set_near_nullspace(self, vecs: Sequence[Any], *, constant: bool = False) -> Any:
+        """Attach a PETSc near-nullspace to this ``MatNest``."""
+        PETSc = _import_petsc()
+        ns = PETSc.NullSpace().create(constant=constant, vectors=list(vecs), comm=self.comm)
+        self._mat.setNearNullSpace(ns)
+        self._nullspaces.append(ns)
+        return ns
 
     def create_nest_vec(self) -> Any:
         """Create a GPU-resident PETSc ``VECNEST`` composed of ``VECCUDA`` sub-vectors."""
@@ -139,19 +185,25 @@ class BlockMatShell:
         if self._extract_bc_kernel is None or self._sub_kernel is None:
             ctype = "float" if petsc_scalar_type() == "float32" else "double"
             dev_id = self.meshes[0].device_id
-            self._extract_bc_kernel = compile_cuda_kernel(
-                _BC_LIFT_HELPERS.format(ctype=ctype),
-                "cufc_extract_bc_only",
-                device_id=dev_id,
-                block_size=256,
-                warn_on_spills=False,
+            self._extract_bc_kernel = mpi_compile_guard(
+                self.comm,
+                lambda: compile_cuda_kernel(
+                    _BC_LIFT_HELPERS.format(ctype=ctype),
+                    "cufc_extract_bc_only",
+                    device_id=dev_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
             )
-            self._sub_kernel = compile_cuda_kernel(
-                _SUBTRACT_VEC_KERNEL.format(ctype=ctype),
-                "cufc_sub_inplace",
-                device_id=dev_id,
-                block_size=256,
-                warn_on_spills=False,
+            self._sub_kernel = mpi_compile_guard(
+                self.comm,
+                lambda: compile_cuda_kernel(
+                    _SUBTRACT_VEC_KERNEL.format(ctype=ctype),
+                    "cufc_sub_inplace",
+                    device_id=dev_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
             )
 
         b_vecs = b_nest.getNestSubVecs()
@@ -350,6 +402,12 @@ class BlockMatShell:
     def destroy(self) -> None:
         if self._destroyed:
             return
+        for ns in self._nullspaces:
+            ns.destroy()
+        self._nullspaces.clear()
+        if self.p_shell is not None:
+            self.p_shell.destroy()
+            self.p_shell = None
         self._mat.destroy()
         for row in self.sub_shells:
             for sh in row:

@@ -130,3 +130,48 @@ def sync_function_to_device(
     d_buf.copy_from(hbuf, stream=active_stream)
     if stream is None:
         active_stream.sync()
+
+
+def sync_device_to_function(
+    d_buf: Any,
+    u: Any,
+    *,
+    dtype: Any | None = None,
+    stream: Any | None = None,
+    scatter_forward: bool = True,
+) -> Any:
+    """Copy a GPU ``Buffer`` back into a DOLFINx ``Function``'s host array."""
+    np_dtype = np.dtype(dtype if dtype is not None else u.x.array.dtype)
+    V = u.function_space
+    n_owned = _owned_dof_count(V)
+    n_total = int(u.x.array.size)
+    raw_bytes = int(d_buf.size)
+    if raw_bytes % np_dtype.itemsize != 0:
+        raise ValueError(
+            f"GPU buffer byte size ({raw_bytes}) is not divisible by dtype size "
+            f"({np_dtype.itemsize})."
+        )
+    buf_elems = raw_bytes // np_dtype.itemsize
+    if buf_elems not in (n_owned, n_total):
+        raise ValueError(
+            f"GPU buffer length ({buf_elems}) does not match Function owned ({n_owned}) "
+            f"or local ({n_total}) DOF count."
+        )
+
+    if buf_elems > 0:
+        host = np.empty(buf_elems, dtype=np_dtype)
+        cc = _import_cuda_core()
+        active_stream = stream if stream is not None else get_petsc_stream()
+        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+        hbuf.copy_from(d_buf, stream=active_stream)
+        active_stream.sync()
+
+        comm = getattr(getattr(V, "mesh", None), "comm", None)
+        if scatter_forward and comm_size(comm) > 1 and hasattr(u.x, "scatter_forward"):
+            u.x.array[:n_owned] = host[:n_owned]
+            u.x.scatter_forward()
+        elif buf_elems == n_total:
+            u.x.array[:] = host
+        else:
+            u.x.array[:n_owned] = host
+    return u

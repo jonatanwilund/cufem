@@ -13,6 +13,7 @@ import ufl
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.dolfinx.evaluators import CompiledScalar, CompiledVector
 from cufem.dolfinx.forms import (
     ExtractedFormData,
     extract_form_data,
@@ -24,9 +25,9 @@ from cufem.dolfinx.vectors import (
     cuda_vec_to_function,
     function_to_cuda_vec,
 )
-from cufem.petsc._halo import HaloExchange
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
+from cufem.petsc.block_snes import BlockSNESProblem
 from cufem.petsc.matshell import MatShell
 from cufem.petsc.pmultigrid import PMultigrid
 from cufem.petsc.snes import SNESProblem
@@ -34,11 +35,10 @@ from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
     _import_petsc,
     comm_size,
-    create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
-    validate_cuda_vec,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import MatrixFreeOperator, compile_form
@@ -177,7 +177,7 @@ def mat_shell(
             trial_mesh=trial_mesh_gpu,
             coeff_arrays=info.coeff_arrays or None,
             coeff_dofmaps=info.coeff_dofmaps or None,
-            constants=info.constants_flat,
+            constants=info.constants_map or None,
             compile_diagonal=compile_diagonal,
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
@@ -206,105 +206,17 @@ def assemble_vector(
     device_id: int | None = None,
 ) -> Any:
     """Assemble a DOLFINx rank-1 linear form ``L(v)`` on GPU into a PETSc ``VECCUDA``."""
-    st = petsc_scalar_type()
-    np_dtype = np.float32 if st == "float32" else np.float64
-    info = extract_form_data(L, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype)
-    V = info.function_space
-    comm = getattr(V.mesh, "comm", None)
-    is_dist = comm_size(comm) > 1
-
-    owns_mesh = mesh_gpu is None
-    if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(V, info, scalar_type=st, device_id=device_id)
-
-    try:
-        op = compile_form(
-            L,
-            mode="residual",
-            scalar_type=st,
-            device_id=mesh_gpu.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        )
-        stream = get_petsc_stream()
-        halo = HaloExchange(mesh_gpu, comm, stream=stream) if is_dist else None
-        cbufs, cdms, const_buf, owned_bufs = _upload_op_bindings(op, mesh_gpu, info, stream)
-        try:
-            if out is None:
-                out = (
-                    halo.create_global_vec()
-                    if halo is not None
-                    else create_cuda_vec(
-                        mesh_gpu.num_owned_total_dofs,
-                        comm=comm,
-                        block_size=mesh_gpu.block_size,
-                    )
-                )
-            else:
-                validate_cuda_vec(out)
-
-            saved_mask = mesh_gpu.d_bc_mask
-            if not zero_bc_dofs:
-                mesh_gpu.d_bc_mask = None
-            try:
-                if halo is not None:
-                    with petsc_vec_buffer(halo.y_local, "w") as d_loc:
-                        op.apply_device(
-                            mesh_gpu,
-                            None,
-                            d_loc,
-                            stream=stream,
-                            coeff_buffers=cbufs or None,
-                            coeff_dofmaps=cdms or None,
-                            constants_buffer=const_buf,
-                            zero_output=True,
-                            apply_bc_identity=False,
-                        )
-                    halo.local_to_global_add(halo.y_local, out, zero_output=True)
-                else:
-                    with petsc_vec_buffer(out, "w") as d_out:
-                        op.apply_device(
-                            mesh_gpu,
-                            None,
-                            d_out,
-                            stream=stream,
-                            coeff_buffers=cbufs or None,
-                            coeff_dofmaps=cdms or None,
-                            constants_buffer=const_buf,
-                            zero_output=True,
-                            apply_bc_identity=False,
-                        )
-            finally:
-                mesh_gpu.d_bc_mask = saved_mask
-
-            if (
-                halo is not None
-                and zero_bc_dofs
-                and mesh_gpu.d_bc_mask is not None
-                and mesh_gpu.num_owned_total_dofs > 0
-            ):
-                n_own = mesh_gpu.num_owned_total_dofs
-                d_zeros = mesh_gpu.device.allocate(n_own * mesh_gpu.dtype.itemsize, stream=stream)
-                try:
-                    d_zeros.fill(0, stream=stream)
-                    with petsc_vec_buffer(out, "rw") as d_out:
-                        mesh_gpu.apply_bc_values(
-                            d_out, d_values=d_zeros, owned_only=True, stream=stream
-                        )
-                finally:
-                    d_zeros.close()
-            stream.sync()
-        finally:
-            if halo is not None:
-                halo.destroy()
-            for b in owned_bufs:
-                b.close()
-    finally:
-        if owns_mesh:
-            mesh_gpu.close()
-
-    return out
+    with CompiledVector(
+        L,
+        mesh_gpu=mesh_gpu,
+        cell_tags=cell_tags,
+        facet_tags=facet_tags,
+        max_regs_32bit=max_regs_32bit,
+        compile_options=compile_options,
+        warn_on_spills=warn_on_spills,
+        device_id=device_id,
+    ) as ev:
+        return ev.assemble(out=out, zero_bc_dofs=zero_bc_dofs)
 
 
 def assemble_scalar(
@@ -320,51 +232,18 @@ def assemble_scalar(
     device_id: int | None = None,
 ) -> float:
     """Evaluate a DOLFINx rank-0 scalar functional on GPU (with MPI sum reduction)."""
-    scalar_type = "float64"
-    if mesh_gpu is not None:
-        scalar_type = mesh_gpu.scalar_type
-    elif V is not None and np.dtype(V.mesh.geometry.x.dtype) == np.float32:
-        scalar_type = "float32"
-
-    np_dtype = np.float32 if scalar_type == "float32" else np.float64
-    info = extract_form_data(J, V=V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype)
-    space = info.function_space
-
-    owns_mesh = mesh_gpu is None
-    if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(space, info, scalar_type=scalar_type, device_id=device_id)
-
-    try:
-        op = compile_form(
-            J,
-            mode="scalar",
-            scalar_type=mesh_gpu.scalar_type,
-            device_id=mesh_gpu.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        )
-        cbufs, cdms, const_buf, owned_bufs = _upload_op_bindings(
-            op, mesh_gpu, info, mesh_gpu.stream
-        )
-        try:
-            local_val = op.scalar_numpy(
-                mesh_gpu,
-                coeff_buffers=cbufs or None,
-                coeff_dofmaps=cdms or None,
-                constants_buffer=const_buf,
-            )
-        finally:
-            for b in owned_bufs:
-                b.close()
-    finally:
-        if owns_mesh:
-            mesh_gpu.close()
-
-    comm = getattr(space.mesh, "comm", None)
-    if comm is not None and comm_size(comm) > 1 and hasattr(comm, "allreduce"):
-        return float(comm.allreduce(local_val))
-    return float(local_val)
+    with CompiledScalar(
+        J,
+        V=V,
+        mesh_gpu=mesh_gpu,
+        cell_tags=cell_tags,
+        facet_tags=facet_tags,
+        max_regs_32bit=max_regs_32bit,
+        compile_options=compile_options,
+        warn_on_spills=warn_on_spills,
+        device_id=device_id,
+    ) as ev:
+        return ev.evaluate()
 
 
 class LinearProblem:
@@ -381,6 +260,7 @@ class LinearProblem:
         a: ufl.Form,
         L: ufl.Form,
         *,
+        P: ufl.Form | None = None,
         bcs: Sequence[Any] | None = None,
         u: Any | None = None,
         petsc_options: Mapping[str, Any] | None = None,
@@ -400,7 +280,7 @@ class LinearProblem:
 
         self.a = a
         self.L = L
-        self.bcs = list(bcs) if bcs is not None else []
+        self._bcs: list[Any] = list(bcs) if bcs is not None else []
         self._info_a = extract_form_data(
             a, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
         )
@@ -450,26 +330,53 @@ class LinearProblem:
         self._applied_option_keys: list[str] = []
 
         try:
+            self._info_p: ExtractedFormData | None = (
+                extract_form_data(
+                    P, V=self.V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+                )
+                if P is not None
+                else None
+            )
             self.shell = MatShell(
                 a,
                 self.mesh_gpu,
                 comm=self.comm,
                 coeff_arrays=self._info_a.coeff_arrays or None,
                 coeff_dofmaps=self._info_a.coeff_dofmaps or None,
-                constants=self._info_a.constants_flat,
+                constants=self._info_a.constants_map or None,
                 compile_diagonal=compile_diagonal,
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
             )
-            self.rhs_op = compile_form(
-                L,
-                mode="residual",
-                scalar_type=st,
-                device_id=self.mesh_gpu.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+            self.p_shell: MatShell | None = (
+                MatShell(
+                    P,
+                    self.mesh_gpu,
+                    comm=self.comm,
+                    coeff_arrays=self._info_p.coeff_arrays or None,
+                    coeff_dofmaps=self._info_p.coeff_dofmaps or None,
+                    constants=self._info_p.constants_map or None,
+                    compile_diagonal=compile_diagonal,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+                if (P is not None and self._info_p is not None)
+                else None
+            )
+            self._nullspace: Any | None = None
+            self.rhs_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    L,
+                    mode="residual",
+                    scalar_type=st,
+                    device_id=self.mesh_gpu.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                ),
             )
             self._stream = get_petsc_stream()
             (
@@ -486,7 +393,8 @@ class LinearProblem:
             self.x_vec, self.b_vec = self.shell.create_vecs()
 
             self.ksp = PETSc.KSP().create(comm=self.comm)
-            self.ksp.setOperators(self.shell.mat)
+            p_mat = self.p_shell.mat if self.p_shell is not None else self.shell.mat
+            self.ksp.setOperators(self.shell.mat, p_mat)
             self.ksp.setOptionsPrefix(self._prefix)
 
             opts = PETSc.Options()
@@ -516,6 +424,8 @@ class LinearProblem:
             arr = np.ascontiguousarray(c.x.array, dtype=self.mesh_gpu.dtype)
             if c in self.shell._coeff_bufs_by_obj:
                 self.shell.update_coefficient(c, arr, sync=False)
+            if self.p_shell is not None and c in self.p_shell._coeff_bufs_by_obj:
+                self.p_shell.update_coefficient(c, arr, sync=False)
             rhs_buf = self._rhs_coeff_bufs_by_obj.get(c)
             if rhs_buf is not None:
                 if arr.nbytes != rhs_buf.size:
@@ -533,6 +443,11 @@ class LinearProblem:
             c_a = pack_form_constants(self.a.constants(), dtype=self.mesh_gpu.dtype)
             assert c_a is not None
             self.shell.update_constants(c_a, sync=False)
+        if self.p_shell is not None and self.p_shell._constants_buffer is not None:
+            assert self.p_shell.form is not None
+            c_p = pack_form_constants(self.p_shell.form.constants(), dtype=self.mesh_gpu.dtype)
+            assert c_p is not None
+            self.p_shell.update_constants(c_p, sync=False)
         if self._rhs_const_buf is not None:
             c_L = pack_form_constants(
                 self.rhs_op.form_spec.constants, dtype=self.mesh_gpu.dtype
@@ -548,16 +463,35 @@ class LinearProblem:
             self._rhs_const_buf.copy_from(hbuf, stream=self._stream)
         self._stream.sync()
 
+    @property
+    def bcs(self) -> list[Any]:
+        return self._bcs
+
+    @bcs.setter
+    def bcs(self, value: Sequence[Any]) -> None:
+        self.update_bcs(value)
+
     def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
-        """Re-evaluate Dirichlet BC values in-place on GPU (DOF set must remain unchanged)."""
+        """Update Dirichlet BC values in-place, or rebuild GPU BC masks if DOFs changed."""
         if bcs is not None:
-            self.bcs = list(bcs)
-        bc_data = extract_bcs(self.V, self.bcs, dtype=self.mesh_gpu.dtype)
-        if not np.array_equal(bc_data.local_dofs, self._bc_dofs):
-            raise ValueError(
-                "BC DOF set changed; construct a new LinearProblem when constrained DOFs change."
+            self._bcs = list(bcs)
+        bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
+        local_changed = not np.array_equal(bc_data.local_dofs, self._bc_dofs)
+        halo = self.shell._row_halo
+        any_changed = halo.allreduce_any(local_changed) if halo is not None else local_changed
+        if any_changed:
+            self._bc_dofs = bc_data.local_dofs
+            self.mesh_gpu.set_bcs(
+                bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                bc_data.values,
+                stream=self._stream,
             )
-        if bc_data.values is not None:
+            self.shell.refresh_bcs()
+            if self.p_shell is not None:
+                self.p_shell.refresh_bcs()
+            self._stream.sync()
+            return
+        if bc_data.values is not None and self.mesh_gpu.num_bc_dofs > 0:
             self.mesh_gpu.set_bc_values(bc_data.values, stream=self._stream)
             self._stream.sync()
 
@@ -611,6 +545,8 @@ class LinearProblem:
         else:
             self.x_vec.set(0.0)
             self.ksp.setInitialGuessNonzero(False)
+        if self._nullspace is not None:
+            self._nullspace.remove(self.b_vec)
         self.ksp.solve(self.b_vec, self.x_vec)
         cuda_vec_to_function(self.x_vec, self.u, scatter_forward=True)
         return self.u
@@ -630,6 +566,9 @@ class LinearProblem:
             obj = getattr(self, attr, None)
             if obj is not None:
                 obj.destroy()
+        p_shell = getattr(self, "p_shell", None)
+        if p_shell is not None:
+            p_shell.destroy()
         shell = getattr(self, "shell", None)
         if shell is not None:
             shell.destroy()
@@ -639,6 +578,32 @@ class LinearProblem:
         if self._owns_mesh and hasattr(self, "mesh_gpu"):
             self.mesh_gpu.close()
 
+    def set_nullspace(
+        self,
+        functions: Sequence[Any] = (),
+        *,
+        constant: bool = False,
+        transpose: bool = False,
+    ) -> Any:
+        """Attach a PETSc ``MatNullSpace`` (and remove it from RHS inside ``solve()``)."""
+        vecs = [function_to_cuda_vec(fn) for fn in functions]
+        try:
+            ns = self.shell.set_nullspace(vecs, constant=constant, transpose=transpose)
+        finally:
+            for v in vecs:
+                v.destroy()
+        self._nullspace = ns
+        return ns
+
+    def set_near_nullspace(self, functions: Sequence[Any], *, constant: bool = False) -> Any:
+        """Attach a PETSc near-nullspace (e.g. rigid-body modes for AMG)."""
+        vecs = [function_to_cuda_vec(fn) for fn in functions]
+        try:
+            return self.shell.set_near_nullspace(vecs, constant=constant)
+        finally:
+            for v in vecs:
+                v.destroy()
+
     def __enter__(self) -> LinearProblem:
         return self
 
@@ -646,19 +611,50 @@ class LinearProblem:
         self.destroy()
 
 
-class NonlinearProblem:
-    """DOLFINx-idiomatic context manager for GPU-resident matrix-free nonlinear solves.
+def _route_block_bcs(
+    spaces: Sequence[Any],
+    bcs: Sequence[Any] | None,
+) -> list[list[Any]]:
+    """Route either per-block ``[[bc0], [bc1]]`` or flat ``[bc0, bc1, ...]`` BCs to blocks."""
+    n_blocks = len(spaces)
+    if bcs is None or len(bcs) == 0:
+        return [[] for _ in range(n_blocks)]
+    if isinstance(bcs[0], Sequence) and not isinstance(bcs[0], (str, bytes)):
+        if len(bcs) != n_blocks:
+            raise ValueError(f"Expected {n_blocks} per-block BC lists, got {len(bcs)}.")
+        return [list(blk) if blk is not None else [] for blk in bcs]
+    routed: list[list[Any]] = [[] for _ in range(n_blocks)]
+    for bc in bcs:
+        bc_v = bc.function_space
+        matched = False
+        for i, V_i in enumerate(spaces):
+            if V_i is bc_v or V_i == bc_v or (hasattr(V_i, "contains") and V_i.contains(bc_v)):
+                routed[i].append(bc)
+                matched = True
+                break
+        if not matched:
+            raise ValueError(f"DirichletBC on {bc_v!r} does not match any block space.")
+    return routed
 
-    Compiles the residual ``F(u; v)``, exact Jacobian action ``J(u) * dx``, and Jacobian
-    diagonal ``diag(J(u))`` via ``SNESProblem``, applies isolated PETSc options (defaulting
-    ``pc_type="jacobi"``), enforces Dirichlet BCs on GPU, and synchronizes ``self.u``.
+
+class NonlinearProblem:
+    """DOLFINx-idiomatic context manager for single-field or nested GPU nonlinear solves.
+
+    Single-field: ``NonlinearProblem(F, u, bcs=...)`` wraps ``SNESProblem`` (default
+    ``pc_type="jacobi"``).
+
+    Nested multi-field: ``NonlinearProblem([F0, F1, ...], [u0, u1, ...], bcs=...)`` wraps
+    ``BlockSNESProblem`` (``MatNest`` + ``VECNEST``, default ``pc_type="fieldsplit"`` with
+    per-field ``PCJACOBI``).
     """
 
     def __init__(
         self,
-        F: ufl.Form,
-        u: Any,
+        F: ufl.Form | Sequence[ufl.Form],
+        u: Any | Sequence[Any],
         *,
+        J: Sequence[Sequence[ufl.Form | None]] | None = None,
+        P: ufl.Form | None = None,
         bcs: Sequence[Any] | None = None,
         petsc_options: Mapping[str, Any] | None = None,
         petsc_options_prefix: str | None = None,
@@ -674,10 +670,121 @@ class NonlinearProblem:
         st = petsc_scalar_type()
         np_dtype = np.float32 if st == "float32" else np.float64
 
-        self.F = F
-        self.u = u
-        self.V = u.function_space
-        self.bcs = list(bcs) if bcs is not None else []
+        self._is_nested = isinstance(F, Sequence) and not isinstance(F, (str, bytes))
+        self._destroyed = False
+        self._prefix = (
+            petsc_options_prefix
+            if petsc_options_prefix is not None
+            else f"cufem_nlp_{next(_NLP_PREFIX_COUNTER)}_"
+        )
+        self._applied_option_keys: list[str] = []
+        self._stream = get_petsc_stream()
+        self.F: Any = F
+        self.u: Any = u
+
+        if self._is_nested:
+            assert isinstance(F, Sequence) and isinstance(u, Sequence)
+            F_list = list(F)
+            u_list = list(u)
+            if len(F_list) == 0 or len(F_list) != len(u_list):
+                raise ValueError(
+                    "Nested NonlinearProblem expects non-empty matching sequences F and u."
+                )
+            spaces = [ui.function_space for ui in u_list]
+            self.V: Any = spaces
+            comm = getattr(spaces[0].mesh, "comm", None)
+            self.comm = comm if comm is not None else PETSc.COMM_SELF
+            self._bcs_per_block = _route_block_bcs(spaces, bcs)
+            self._bcs: list[Any] = [bc for blk in self._bcs_per_block for bc in blk]
+
+            infos = [
+                extract_form_data(
+                    Fi,
+                    V=spaces[i],
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    exclude_coefficients=tuple(u_list),
+                    dtype=np_dtype,
+                )
+                for i, Fi in enumerate(F_list)
+            ]
+            self._meshes: list[MeshGPU] = []
+            self._bc_dofs_per_block: list[npt.NDArray[np.int32]] = [
+                extract_bcs(spaces[i], self._bcs_per_block[i], dtype=np_dtype).local_dofs
+                for i in range(len(spaces))
+            ]
+            self._owns_mesh = True
+            self._all_coeff_objs: tuple[Any, ...] = tuple(
+                dict.fromkeys(c for inf in infos for c in inf.coeff_arrays)
+            )
+            self._all_consts_map: dict[ufl.Constant, Any] = {}
+            for inf in infos:
+                self._all_consts_map.update(inf.constants_map)
+
+            coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+            coeff_dofmaps: dict[ufl.Coefficient, npt.NDArray[np.int32]] = {}
+            for inf in infos:
+                coeff_arrays.update(inf.coeff_arrays)
+                coeff_dofmaps.update(inf.coeff_dofmaps)
+
+            try:
+                for i, V_i in enumerate(spaces):
+                    m_i = _mesh_for_extracted(
+                        V_i,
+                        *infos,
+                        bcs=self._bcs_per_block[i],
+                        scalar_type=st,
+                        device_id=device_id,
+                    )
+                    self._meshes.append(m_i)
+                self.mesh_gpu: Any = self._meshes[0]
+                self.problem: Any = BlockSNESProblem(
+                    F_list,
+                    u_list,
+                    self._meshes,
+                    jacobian_forms=J,
+                    comm=self.comm,
+                    coeff_arrays=coeff_arrays or None,
+                    coeff_dofmaps=coeff_dofmaps or None,
+                    constants=self._all_consts_map or None,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+                self.snes = self.problem.snes
+                self.u_vec = self.problem.create_nest_vec()
+
+                self.snes.setOptionsPrefix(self._prefix)
+                opts = PETSc.Options()
+                effective_opts: dict[str, Any] = dict(petsc_options) if petsc_options else {}
+                pc = self.snes.getKSP().getPC()
+                if "pc_type" not in effective_opts:
+                    effective_opts["pc_type"] = "fieldsplit"
+                if effective_opts.get("pc_type") == "fieldsplit":
+                    pc.setType("fieldsplit")
+                    field_iss = self.problem.get_fieldsplit_is()
+                    pc.setFieldSplitIS(
+                        *((str(i), is_i) for i, is_i in enumerate(field_iss))
+                    )
+                    for i in range(len(field_iss)):
+                        sub_key = f"fieldsplit_{i}_pc_type"
+                        if sub_key not in effective_opts:
+                            effective_opts[sub_key] = "jacobi"
+                for key, val in effective_opts.items():
+                    full_key = f"{self._prefix}{key}"
+                    self._applied_option_keys.append(full_key)
+                    opts[full_key] = "" if (val is None or val is True) else str(val)
+                self.snes.setFromOptions()
+            except Exception:
+                self.destroy()
+                raise
+            return
+
+        assert isinstance(F, ufl.Form)
+        assert not isinstance(u, Sequence)
+        u_single: Any = u
+        self.V = u_single.function_space
+        self._bcs = list(bcs) if bcs is not None else []
         comm = getattr(self.V.mesh, "comm", None)
         self.comm = comm if comm is not None else PETSc.COMM_SELF
 
@@ -686,73 +793,102 @@ class NonlinearProblem:
             V=self.V,
             cell_tags=cell_tags,
             facet_tags=facet_tags,
-            exclude_coefficients=(u,),
+            exclude_coefficients=(u_single,),
             dtype=np_dtype,
         )
-        self._bc_dofs = extract_bcs(self.V, self.bcs, dtype=np_dtype).local_dofs
+        extracted_single = [self._info]
+        constants_single: dict[ufl.Constant, Any] = dict(self._info.constants_map)
+        if P is not None:
+            info_p = extract_form_data(
+                P,
+                V=self.V,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                exclude_coefficients=(u_single,),
+                dtype=np_dtype,
+            )
+            extracted_single.append(info_p)
+            constants_single.update(info_p.constants_map)
+        self._single_consts_map: dict[ufl.Constant, Any] = constants_single
+        self._bc_dofs = extract_bcs(self.V, self._bcs, dtype=np_dtype).local_dofs
         self._owns_mesh = mesh_gpu is None
+        self._meshes = []
         if mesh_gpu is None:
             self.mesh_gpu = _mesh_for_extracted(
                 self.V,
-                self._info,
-                bcs=self.bcs,
+                *extracted_single,
+                bcs=self._bcs,
                 scalar_type=st,
                 device_id=device_id,
             )
         else:
             self.mesh_gpu = mesh_gpu
 
-        self._destroyed = False
-        self._prefix = (
-            petsc_options_prefix
-            if petsc_options_prefix is not None
-            else f"cufem_nlp_{next(_NLP_PREFIX_COUNTER)}_"
-        )
-        self._applied_option_keys: list[str] = []
-
         try:
             self.problem = SNESProblem(
                 F,
-                u,
+                u_single,
                 self.mesh_gpu,
                 comm=self.comm,
+                P_form=P,
                 coeff_arrays=self._info.coeff_arrays or None,
                 coeff_dofmaps=self._info.coeff_dofmaps or None,
-                constants=self._info.constants_map or None,
+                constants=constants_single or None,
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
             )
             self.snes = self.problem.snes
             self.u_vec = self.problem.create_vec()
-            self._stream = get_petsc_stream()
 
             self.snes.setOptionsPrefix(self._prefix)
             opts = PETSc.Options()
-            effective_opts: dict[str, Any] = dict(petsc_options) if petsc_options else {}
+            effective_opts = dict(petsc_options) if petsc_options else {}
             if "pc_type" not in effective_opts:
                 effective_opts["pc_type"] = "jacobi"
             for key, val in effective_opts.items():
                 full_key = f"{self._prefix}{key}"
                 self._applied_option_keys.append(full_key)
-                if val is None or val is True:
-                    opts[full_key] = ""
-                else:
-                    opts[full_key] = str(val)
+                opts[full_key] = "" if (val is None or val is True) else str(val)
             self.snes.setFromOptions()
         except Exception:
             self.destroy()
             raise
 
+    @property
+    def bcs(self) -> list[Any]:
+        return self._bcs
+
+    @bcs.setter
+    def bcs(self, value: Sequence[Any]) -> None:
+        self.update_bcs(value)
+
+    def get_fieldsplit_is(self) -> tuple[Any, ...]:
+        """Return PETSc ``IS`` tuple for ``PCFIELDSPLIT`` (nested problems only)."""
+        if not self._is_nested:
+            raise TypeError("get_fieldsplit_is() is only available for nested NonlinearProblem.")
+        return tuple(self.problem.get_fieldsplit_is())
+
+    def set_update(self, callback: Callable[[Any, int], None] | None) -> None:
+        """Register a PETSc ``SNESSetUpdate`` callback invoked before each Newton iteration."""
+        self.problem.set_update(callback)
+
     def attach_block_jacobi(self) -> BlockJacobiPC:
         """Lazily compile & attach a GPU Point-Block Jacobi PC to the SNES KSP."""
-        return self.problem.attach_block_jacobi(self.snes.getKSP().getPC())
+        if self._is_nested:
+            raise TypeError("Use PCFIELDSPLIT for nested NonlinearProblem.")
+        bj: BlockJacobiPC = self.problem.attach_block_jacobi(self.snes.getKSP().getPC())
+        return bj
 
     def update_coefficients(self, coeffs: Sequence[Any] | None = None) -> None:
         """Re-upload auxiliary DOLFINx ``Function`` coefficients in-place on GPU."""
         targets: tuple[Any, ...] = (
-            tuple(self._info.coeff_arrays.keys()) if coeffs is None else tuple(coeffs)
+            self._all_coeff_objs
+            if self._is_nested
+            else tuple(self._info.coeff_arrays.keys())
         )
+        if coeffs is not None:
+            targets = tuple(coeffs)
         is_dist = comm_size(self.comm) > 1
         for c in targets:
             if c in self.problem._coeff_bufs_by_obj:
@@ -764,24 +900,75 @@ class NonlinearProblem:
 
     def update_constants(self) -> None:
         """Re-upload DOLFINx/UFL ``Constant`` values in-place across residual/Jacobian."""
-        if not self._info.constants_map:
+        cmap = self._all_consts_map if self._is_nested else self._single_consts_map
+        if not cmap:
             return
         updated = {
             c: np.asarray(getattr(c, "value"), dtype=self.mesh_gpu.dtype).ravel()  # noqa: B009
-            for c in self._info.constants_map
+            for c in cmap
         }
         self.problem.update_constants(updated, sync=True)
 
     def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
-        """Re-evaluate Dirichlet BC values in-place on GPU (DOF set must remain unchanged)."""
-        if bcs is not None:
-            self.bcs = list(bcs)
-        bc_data = extract_bcs(self.V, self.bcs, dtype=self.mesh_gpu.dtype)
-        if not np.array_equal(bc_data.local_dofs, self._bc_dofs):
-            raise ValueError(
-                "BC DOF set changed; construct a new NonlinearProblem when constrained DOFs change."
+        """Update Dirichlet BC values in-place, or rebuild GPU BC masks if DOFs changed."""
+        if self._is_nested:
+            if bcs is not None:
+                self._bcs_per_block = _route_block_bcs(self.V, bcs)
+                self._bcs = [bc for blk in self._bcs_per_block for bc in blk]
+            bc_datas = [
+                extract_bcs(self.V[i], self._bcs_per_block[i], dtype=self._meshes[i].dtype)
+                for i in range(len(self.V))
+            ]
+            local_changed = any(
+                not np.array_equal(bc_datas[i].local_dofs, self._bc_dofs_per_block[i])
+                for i in range(len(self.V))
             )
-        if bc_data.values is not None:
+            halos = self.problem._halos
+            any_changed = (
+                halos[0].allreduce_any(local_changed) if halos[0] is not None else local_changed
+            )
+            if any_changed:
+                for i, bc_data in enumerate(bc_datas):
+                    self._bc_dofs_per_block[i] = bc_data.local_dofs
+                    self._meshes[i].set_bcs(
+                        bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                        bc_data.values,
+                        stream=self._stream,
+                    )
+                    if self.problem._d_g_bc[i] is not None and bc_data.values is not None:
+                        self.problem.update_g_bc(i, bc_data.values, sync=False)
+                self.problem.refresh_bcs()
+                self._stream.sync()
+                return
+            for i, bc_data in enumerate(bc_datas):
+                if bc_data.values is not None and self._meshes[i].num_bc_dofs > 0:
+                    self._meshes[i].set_bc_values(bc_data.values, stream=self._stream)
+                    if self.problem._d_g_bc[i] is not None:
+                        self.problem.update_g_bc(i, bc_data.values, sync=False)
+                    else:
+                        self.problem._bc_res_g[i] = self._meshes[i].d_bc_values
+            self._stream.sync()
+            return
+
+        if bcs is not None:
+            self._bcs = list(bcs)
+        bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
+        local_changed = not np.array_equal(bc_data.local_dofs, self._bc_dofs)
+        halo = self.problem._halo
+        any_changed = halo.allreduce_any(local_changed) if halo is not None else local_changed
+        if any_changed:
+            self._bc_dofs = bc_data.local_dofs
+            self.mesh_gpu.set_bcs(
+                bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                bc_data.values,
+                stream=self._stream,
+            )
+            self.problem.refresh_bcs()
+            if self.problem._d_g_bc is not None and bc_data.values is not None:
+                self.problem.update_g_bc(bc_data.values, sync=False)
+            self._stream.sync()
+            return
+        if bc_data.values is not None and self.mesh_gpu.num_bc_dofs > 0:
             self.mesh_gpu.set_bc_values(bc_data.values, stream=self._stream)
             if self.problem._d_g_bc is not None:
                 self.problem.update_g_bc(bc_data.values, sync=False)
@@ -791,6 +978,15 @@ class NonlinearProblem:
 
     def solve(self) -> Any:
         """Solve ``F(u; v) = 0`` on GPU starting from ``self.u`` and return updated ``self.u``."""
+        if self._is_nested:
+            sub_vecs = self.u_vec.getNestSubVecs()
+            for ui, vi in zip(self.u, sub_vecs, strict=True):
+                function_to_cuda_vec(ui, vi)
+            self.problem.apply_bc_to_vec(self.u_vec)
+            self.snes.solve(None, self.u_vec)
+            for ui, vi in zip(self.u, sub_vecs, strict=True):
+                cuda_vec_to_function(vi, ui, scatter_forward=True)
+            return self.u
         function_to_cuda_vec(self.u, self.u_vec)
         self.problem.apply_bc_to_vec(self.u_vec)
         self.snes.solve(None, self.u_vec)
@@ -814,7 +1010,11 @@ class NonlinearProblem:
         prob = getattr(self, "problem", None)
         if prob is not None:
             prob.destroy()
-        if self._owns_mesh and hasattr(self, "mesh_gpu"):
+        if self._is_nested:
+            for m in self._meshes:
+                m.close()
+            self._meshes.clear()
+        elif self._owns_mesh and hasattr(self, "mesh_gpu"):
             self.mesh_gpu.close()
 
     def __enter__(self) -> NonlinearProblem:
@@ -824,10 +1024,80 @@ class NonlinearProblem:
         self.destroy()
 
 
+def block_snes_problem(
+    F: Sequence[ufl.Form],
+    u: Sequence[Any],
+    *,
+    J: Sequence[Sequence[ufl.Form | None]] | None = None,
+    bcs: Sequence[Any] | None = None,
+    cell_tags: Any | None = None,
+    facet_tags: Any | None = None,
+    max_regs_32bit: int = 64,
+    compile_options: CompileOptions | None = None,
+    warn_on_spills: bool = True,
+    device_id: int | None = None,
+) -> BlockSNESProblem:
+    """Build a GPU-resident nested ``BlockSNESProblem`` from DOLFINx residual forms."""
+    if len(F) == 0 or len(F) != len(u):
+        raise ValueError("F and u must be non-empty sequences of equal length.")
+    st = petsc_scalar_type()
+    np_dtype = np.float32 if st == "float32" else np.float64
+    spaces = [ui.function_space for ui in u]
+    comm = getattr(spaces[0].mesh, "comm", None)
+    bcs_per_block = _route_block_bcs(spaces, bcs)
+
+    infos = [
+        extract_form_data(
+            Fi,
+            V=spaces[i],
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=tuple(u),
+            dtype=np_dtype,
+        )
+        for i, Fi in enumerate(F)
+    ]
+    coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+    coeff_dofmaps: dict[ufl.Coefficient, npt.NDArray[np.int32]] = {}
+    constants_map: dict[ufl.Constant, Any] = {}
+    for inf in infos:
+        coeff_arrays.update(inf.coeff_arrays)
+        coeff_dofmaps.update(inf.coeff_dofmaps)
+        constants_map.update(inf.constants_map)
+
+    meshes: list[MeshGPU] = []
+    try:
+        for i, V_i in enumerate(spaces):
+            m_i = _mesh_for_extracted(
+                V_i, *infos, bcs=bcs_per_block[i], scalar_type=st, device_id=device_id
+            )
+            meshes.append(m_i)
+        prob = BlockSNESProblem(
+            F,
+            u,
+            meshes,
+            jacobian_forms=J,
+            comm=comm,
+            coeff_arrays=coeff_arrays or None,
+            coeff_dofmaps=coeff_dofmaps or None,
+            constants=constants_map or None,
+            max_regs_32bit=max_regs_32bit,
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        )
+    except Exception:
+        for m in meshes:
+            m.close()
+        raise
+
+    _attach_owned_meshes(prob, meshes)
+    return prob
+
 def block_mat_shell(
     a: ufl.Form,
     spaces: Sequence[Any],
     *,
+    P: ufl.Form | None = None,
     bcs: Sequence[Sequence[Any] | None] | None = None,
     cell_tags: Any | None = None,
     facet_tags: Any | None = None,
@@ -861,7 +1131,8 @@ def block_mat_shell(
             a,
             meshes,
             comm=comm,
-            constants=info.constants_flat,
+            constants=info.constants_map or None,
+            P_form=P,
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
@@ -879,6 +1150,7 @@ def snes_problem(
     F: ufl.Form,
     u: Any,
     *,
+    P_form: ufl.Form | None = None,
     bcs: Sequence[Any] | None = None,
     mesh_gpu: MeshGPU | None = None,
     cell_tags: Any | None = None,
@@ -902,10 +1174,25 @@ def snes_problem(
         exclude_coefficients=(u,),
         dtype=np_dtype,
     )
+    extracted_list = [info]
+    constants_map: dict[ufl.Constant, Any] = dict(info.constants_map)
+    if P_form is not None:
+        info_p = extract_form_data(
+            P_form,
+            V=V,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=(u,),
+            dtype=np_dtype,
+        )
+        extracted_list.append(info_p)
+        constants_map.update(info_p.constants_map)
 
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(V, info, bcs=bcs, scalar_type=st, device_id=device_id)
+        mesh_gpu = _mesh_for_extracted(
+            V, *extracted_list, bcs=bcs, scalar_type=st, device_id=device_id
+        )
         owned_meshes.append(mesh_gpu)
 
     orig_coeffs = F.coefficients()
@@ -923,9 +1210,10 @@ def snes_problem(
             u,
             mesh_gpu,
             comm=comm,
+            P_form=P_form,
             coeff_arrays=coeff_arrays_idx or None,
             coeff_dofmaps=coeff_dms_idx or None,
-            constants=info.constants_map or None,
+            constants=constants_map or None,
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
@@ -945,6 +1233,8 @@ def ts_problem(
     u_dot: Any,
     *,
     rhs_form: ufl.Form | None = None,
+    P_form: ufl.Form | None = None,
+    shift_constant: ufl.Constant | None = None,
     time_constant: ufl.Constant | None = None,
     bcs: Sequence[Any] | None = None,
     g_bc_fn: Callable[[float], npt.NDArray[Any]] | None = None,
@@ -995,6 +1285,20 @@ def ts_problem(
         coeff_dofmaps.update(info_rhs.coeff_dofmaps)
         constants_map.update(info_rhs.constants_map)
 
+    if P_form is not None:
+        info_p = extract_form_data(
+            P_form,
+            V=V,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=(u, u_dot),
+            dtype=np_dtype,
+        )
+        extracted_list.append(info_p)
+        coeff_arrays.update(info_p.coeff_arrays)
+        coeff_dofmaps.update(info_p.coeff_dofmaps)
+        constants_map.update(info_p.constants_map)
+
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
         mesh_gpu = _mesh_for_extracted(
@@ -1009,6 +1313,8 @@ def ts_problem(
             u_dot,
             mesh_gpu,
             rhs_form=rhs_form,
+            P_form=P_form,
+            shift_constant=shift_constant,
             time_constant=time_constant,
             comm=comm,
             g_bc_fn=g_bc_fn,

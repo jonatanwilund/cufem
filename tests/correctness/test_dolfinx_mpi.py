@@ -156,6 +156,24 @@ def test_dolfinx_mpi_linear_problem_and_updates(tmp_path: Path) -> None:
             compile_options=opts,
             warn_on_spills=False,
         ) as prob:
+            from cufem.cufc.jit.introspection import _import_cuda_core
+            from cufem.petsc import cuda_pointer_device_id
+
+            dev_id = prob.mesh_gpu.device_id
+            assert cuda_pointer_device_id(int(prob.mesh_gpu.d_coords.handle)) == dev_id
+            assert prob.shell._row_halo is not None
+            for vec_obj in (prob.x_vec, prob.b_vec, prob.shell._row_halo.x_local):
+                vh = vec_obj.getCUDAHandle("r")
+                try:
+                    assert cuda_pointer_device_id(int(vh)) == dev_id
+                finally:
+                    vec_obj.restoreCUDAHandle(vh, "r")
+            num_gpus = int(_import_cuda_core().system.get_num_devices())
+            if num_gpus >= 2:
+                all_devs = comm.allgather(dev_id)
+                assert len(set(all_devs)) == min(comm.size, num_gpus), (
+                    f"Expected distinct GPUs: {all_devs}"
+                )
             n_shell_bufs = len(prob.shell._owned_buffers)
             for step in range(3):
                 if step == 1:
@@ -717,5 +735,302 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
             P_nest.destroy()
             b_nest.destroy()
             x_nest.destroy()
+        """,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_mpi_bc_change_and_nested_nonlinear(tmp_path: Path) -> None:
+    """2-rank MPI LinearProblem BC DOF-set change and nested NonlinearProblem (Q2 x Q1)."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_bc_and_nested",
+        """
+        from __future__ import annotations
+
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, la, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+
+        msh = mesh.create_unit_square(comm, 10, 6, mesh.CellType.quadrilateral)
+        msh.topology.create_connectivity(1, 2)
+        V0 = fem.functionspace(msh, ("Lagrange", 2))
+        V1 = fem.functionspace(msh, ("Lagrange", 1))
+        n0_own = int(V0.dofmap.index_map.size_local)
+        n1_own = int(V1.dofmap.index_map.size_local)
+
+        # 1. Localized BC change (only x=0 rank changes local BC set)
+        u, v = ufl.TrialFunction(V0), ufl.TestFunction(V0)
+        x = ufl.SpatialCoordinate(msh)
+        a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+        L = (1.0 + x[0]) * v * ufl.dx
+        f_x0 = mesh.locate_entities_boundary(msh, 1, lambda p: np.isclose(p[0], 0.0))
+        d_x0 = fem.locate_dofs_topological(V0, 1, f_x0)
+        u_D = fem.Function(V0)
+        u_D.interpolate(lambda p: 0.4 + 0.2 * p[1])
+        bc_x0 = fem.dirichletbc(u_D, d_x0)
+
+        uh = fem.Function(V0)
+        with cdx.LinearProblem(
+            a,
+            L,
+            bcs=[],
+            u=uh,
+            petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as prob:
+            prob.solve()
+            prob.bcs = [bc_x0]
+            prob.solve()
+            assert prob.ksp.getConvergedReason() > 0
+
+        u_ref = fem_petsc.LinearProblem(
+            a,
+            L,
+            bcs=[bc_x0],
+            petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-13},
+            petsc_options_prefix="ref_mpi_bc_chg_",
+        ).solve()
+        diff = uh.x.array[:n0_own] - u_ref.x.array[:n0_own]
+        ref_own = u_ref.x.array[:n0_own]
+        rel_err = np.sqrt(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM)) / np.sqrt(
+            comm.allreduce(float(np.dot(ref_own, ref_own)), op=MPI.SUM)
+        )
+        assert rel_err < 1e-9, f"MPI BC change rel_err={rel_err:.3e}"
+
+        # 2. Nested 2-field NonlinearProblem (Q2 x Q1) on 2 GPUs with PCFIELDSPLIT
+        u0, u1 = fem.Function(V0), fem.Function(V1)
+        v0, v1 = ufl.TestFunction(V0), ufl.TestFunction(V1)
+        alpha = fem.Constant(msh, 0.7)
+        F0 = (
+            ufl.inner(ufl.grad(u0), ufl.grad(v0)) + alpha * u0**3 * v0 + u1 * v0 - (1.0 + x[0]) * v0
+        ) * ufl.dx
+        F1 = (
+            ufl.inner(ufl.grad(u1), ufl.grad(v1)) + (1.0 + u0**2) * u1 * v1 - 0.5 * v1
+        ) * ufl.dx
+        f_lr = mesh.locate_entities_boundary(
+            msh, 1, lambda p: np.isclose(p[0], 0.0) | np.isclose(p[0], 1.0)
+        )
+        d0 = fem.locate_dofs_topological(V0, 1, f_lr)
+        d1 = fem.locate_dofs_topological(V1, 1, f_lr)
+        g0 = fem.Function(V0)
+        g0.interpolate(lambda p: 0.2 + 0.1 * p[1])
+        g1 = fem.Function(V1)
+        g1.interpolate(lambda p: -0.1 + 0.1 * p[0])
+        bc0 = fem.dirichletbc(g0, d0)
+        bc1 = fem.dirichletbc(g1, d1)
+
+        with cdx.NonlinearProblem(
+            [F0, F1],
+            [u0, u1],
+            bcs=[bc0, bc1],
+            petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as prob:
+            prob.solve()
+            assert prob.snes.getConvergedReason() > 0
+
+        for Fi, di, n_own in ((F0, d0, n0_own), (F1, d1, n1_own)):
+            r_vec = fem.assemble_vector(fem.form(Fi))
+            r_vec.scatter_reverse(la.InsertMode.add)
+            r_own = np.asarray(r_vec.array[:n_own], dtype=np.float64).copy()
+            d_own = di[di < n_own]
+            r_own[d_own] = 0.0
+            norm_sq = comm.allreduce(float(np.dot(r_own, r_own)), op=MPI.SUM)
+            assert np.sqrt(norm_sq) < 1e-9
+        """,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_mpi_compiled_evaluators_and_sync_device(tmp_path: Path) -> None:
+    """Verify 2-GPU CompiledVector, CompiledScalar, and sync_device_to_function."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_compiled_evaluators",
+        """
+        from __future__ import annotations
+
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, la, mesh
+        from mpi4py import MPI
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+
+        msh = mesh.create_unit_square(comm, 8, 8, mesh.CellType.triangle)
+        V = fem.functionspace(msh, ("Lagrange", 1))
+        W0 = fem.functionspace(msh, ("DG", 0))
+        n_own = int(V.dofmap.index_map.size_local)
+        n_cells = int(msh.topology.index_map(2).size_local)
+        n_w0_tot = n_cells + int(W0.dofmap.index_map.num_ghosts)
+
+        u = fem.Function(V)
+        u.interpolate(lambda x: 1.0 + x[0] - 0.5 * x[1])
+        u_vec = cdx.function_to_cuda_vec(u)
+        alpha = fem.Constant(msh, np.float64(2.0))
+
+        v = ufl.TestFunction(V)
+        q = ufl.TestFunction(W0)
+        L = alpha * u * v * ufl.dx
+        L_dg0 = (alpha * u / ufl.CellVolume(msh)) * q * ufl.dx(metadata={"quadrature_degree": 1})
+        J = alpha * u * u * ufl.dx
+        eps = fem.Function(W0)
+
+        with (
+            cdx.mesh_from_dolfinx(V) as mesh_v,
+            cdx.mesh_from_dolfinx(W0) as mesh_w0,
+            cdx.CompiledVector(
+                L, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False
+            ) as ev_v,
+            cdx.CompiledVector(
+                L_dg0, mesh_gpu=mesh_w0, compile_options=opts, warn_on_spills=False
+            ) as ev_w0,
+            cdx.CompiledScalar(
+                J, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False
+            ) as ev_j,
+        ):
+            b_vec = ev_v.create_vec()
+            d_eps = mesh_w0.device.allocate(n_w0_tot * 8, stream=mesh_w0.stream)
+            try:
+                ev_v.assemble(b_vec, coeffs={u: u_vec}, constants={alpha: 2.0})
+                ref_b = fem.assemble_vector(fem.form(L))
+                ref_b.scatter_reverse(la.InsertMode.add)
+                np.testing.assert_allclose(
+                    b_vec.getArray(readonly=True), ref_b.array[:n_own], rtol=1e-12
+                )
+
+                ev_w0.assemble(d_eps, coeffs={u: u_vec}, constants={alpha: 2.0})
+                cdx.sync_device_to_function(d_eps, eps)
+                ref_dg0 = np.asarray(
+                    fem.assemble_vector(fem.form(L_dg0)).array[:n_cells], dtype=np.float64
+                )
+                np.testing.assert_allclose(eps.x.array[:n_cells], ref_dg0, rtol=1e-12)
+
+                val = ev_j.evaluate(coeffs={u: u_vec}, constants={alpha: 2.0})
+                ref_j = float(comm.allreduce(fem.assemble_scalar(fem.form(J)), op=MPI.SUM))
+                np.testing.assert_allclose(val, ref_j, rtol=1e-12)
+            finally:
+                d_eps.close()
+                b_vec.destroy()
+                u_vec.destroy()
+        """,
+    )
+
+
+@pytest.mark.dolfinx
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
+    """Verify 2-GPU shared cold-cache mpi_compile_guard, nullspace LinearProblem, and TS P_form."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_tier1_nullspace_and_pform",
+        """
+        from __future__ import annotations
+
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from mpi4py import MPI
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        # Deliberately share a single cold cache directory across both ranks.
+        opts = CompileOptions(cache_dir=Path(sys.argv[1]), use_cache=True)
+
+        msh = mesh.create_unit_square(comm, 12, 12, mesh.CellType.triangle)
+        V = fem.functionspace(msh, ("Lagrange", 1))
+        u_t, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+        x_sp = ufl.SpatialCoordinate(msh)
+
+        # 1. Pure-Neumann LinearProblem with constant nullspace and P=P_form
+        a_neu = ufl.inner(ufl.grad(u_t), ufl.grad(v)) * ufl.dx
+        P_neu = (ufl.inner(ufl.grad(u_t), ufl.grad(v)) + 0.1 * u_t * v) * ufl.dx
+        L_neu = ufl.cos(np.pi * x_sp[0]) * v * ufl.dx
+        u_sol = fem.Function(V)
+        with cdx.LinearProblem(
+            a_neu,
+            L_neu,
+            u=u_sol,
+            P=P_neu,
+            petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-10},
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as lp:
+            lp.set_nullspace(constant=True)
+            lp.solve()
+            assert lp.p_shell is not None
+            assert lp.ksp.getConvergedReason() > 0
+            u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts, warn_on_spills=False)
+            assert abs(u_mean) < 1e-7
+
+        # 2. 2-GPU ts_problem with P_form + shift_constant and public prob.shift
+        u_ts = fem.Function(V)
+        ud_ts = fem.Function(V)
+        shift_c = fem.Constant(msh, np.float64(1.0))
+        F_ts = (ud_ts * v + 0.1 * ufl.inner(ufl.grad(u_ts), ufl.grad(v))) * ufl.dx
+        P_ts = shift_c * u_t * v * ufl.dx
+        with cdx.ts_problem(
+            F_ts,
+            u_ts,
+            ud_ts,
+            P_form=P_ts,
+            shift_constant=shift_c,
+            ts_type="bdf",
+            bdf_order=1,
+            adapt_type="none",
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as prob:
+            assert prob.p_mat is not None
+            assert prob.shift_constant is shift_c
+            u_vec = prob.create_vec()
+            try:
+                u_vec.set(0.5)
+                prob.ts.setTime(0.0)
+                prob.ts.setTimeStep(0.05)
+                prob.ts.setMaxTime(0.1)
+                prob.ts.solve(u_vec)
+                assert prob.ts.getConvergedReason() > 0
+                assert np.isclose(prob.shift, 20.0, rtol=1e-12)
+                # Constant solution is preserved under pure Neumann BCs
+                _, u_min = u_vec.min()
+                _, u_max = u_vec.max()
+                assert abs(float(u_min) - 0.5) < 1e-10
+                assert abs(float(u_max) - 0.5) < 1e-10
+            finally:
+                u_vec.destroy()
         """,
     )
