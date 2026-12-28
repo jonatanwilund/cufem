@@ -458,3 +458,184 @@ def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
 
     rate = float(np.log2(errors[0] / errors[1]))
     assert rate > 3.7, f"Expected Q3 O(h^4) convergence, got rate={rate:.2f} (errors={errors})"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("degree", [2, 3])
+@pytest.mark.parametrize("use_gll", [False, True])
+@pytest.mark.parametrize("mode", ["action", "residual", "diagonal", "block_diagonal"])
+def test_2d_quad_vector_batched_with_dg0_matches_direct(
+    tmp_path: Path,
+    degree: int,
+    use_gll: bool,
+    mode: str,
+) -> None:
+    """PR 1a: 2D quad batched sum-fact with DG0 coeff matches direct kernel across modes."""
+    rng = np.random.default_rng(100 + degree * 17 + (3 if use_gll else 0))
+    coords, coord_dm = _unit_square_quads(3, 2)
+    if use_gll:
+        be_p = basix.create_tp_element(
+            basix.ElementFamily.P,
+            basix.CellType.quadrilateral,
+            degree,
+            basix.LagrangeVariant.gll_warped,
+        )
+        el_p = basix.ufl.blocked_element(basix.ufl.wrap_element(be_p), shape=(4,))
+        q_deg = 2 * degree - 1
+        q_rule = "gll"
+    else:
+        el_p = basix.ufl.element("Lagrange", "quadrilateral", degree, shape=(4,))
+        be_p = basix.ufl.element("Lagrange", "quadrilateral", degree).basix_element
+        q_deg = 2 * degree
+        q_rule = "default"
+
+    dofmap, dof_coords = _build_element_dofmap(coords, coord_dm, be_p, coord_degree=1)
+    n_nodes = dof_coords.shape[0]
+    n_cells = coord_dm.shape[0]
+    n_dofs = n_nodes * 4
+    dg0_dm = np.arange(n_cells, dtype=np.int32)[:, None]
+
+    domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    V = ufl.FunctionSpace(domain, el_p)
+    V_eps = ufl.FunctionSpace(domain, basix.ufl.element("DG", "quadrilateral", 0))
+    dxq = ufl.dx(metadata={"quadrature_degree": q_deg, "quadrature_rule": q_rule})
+
+    u_coeff = ufl.Coefficient(V)
+    eps_coeff = ufl.Coefficient(V_eps)
+    v = ufl.TestFunction(V)
+    du = ufl.TrialFunction(V)
+    form_res = (
+        ufl.inner(u_coeff, v)
+        + eps_coeff * ufl.inner(ufl.grad(u_coeff), ufl.grad(v))
+        + 0.2 * ufl.dot(u_coeff, u_coeff) * ufl.inner(u_coeff, v)
+    ) * dxq
+    form_jac = ufl.derivative(form_res, u_coeff, du)
+
+    u_arr = rng.uniform(0.5, 1.5, size=n_dofs).astype(np.float64)
+    eps_arr = rng.uniform(0.05, 0.25, size=n_cells).astype(np.float64)
+    dx_arr = rng.normal(size=n_dofs).astype(np.float64)
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    ref_strat = ExecutionStrategy.WARP_PER_CELL
+
+    with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, block_size=4) as mesh:
+        if mode == "residual":
+            form = form_res
+            op_sf = compile_form(
+                form, mode="residual", scalar_type="float64", compile_options=opts,
+                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+            )
+            op_ref = compile_form(
+                form, mode="residual", scalar_type="float64", compile_options=opts,
+                strategy=ref_strat, warn_on_spills=False,
+            )
+            u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
+            e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
+            mesh.register_coeff_dofmap(e_idx, dg0_dm)
+            y_sf = op_sf.apply_numpy(mesh, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+            y_ref = op_ref.apply_numpy(mesh, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+        elif mode == "action":
+            act_dx = ufl.Coefficient(V)
+            form = ufl.action(form_jac, act_dx)
+            op_sf = compile_form(
+                form, mode="action", action_coefficient=act_dx, scalar_type="float64",
+                compile_options=opts, strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+                warn_on_spills=False,
+            )
+            op_ref = compile_form(
+                form, mode="action", action_coefficient=act_dx, scalar_type="float64",
+                compile_options=opts, strategy=ref_strat, warn_on_spills=False,
+            )
+            u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
+            e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
+            mesh.register_coeff_dofmap(e_idx, dg0_dm)
+            y_sf = op_sf.apply_numpy(mesh, x=dx_arr, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+            y_ref = op_ref.apply_numpy(mesh, x=dx_arr, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+        else:
+            op_sf = compile_form(
+                form_jac, mode=mode, scalar_type="float64", compile_options=opts,  # type: ignore[arg-type]
+                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+            )
+            op_ref = compile_form(
+                form_jac, mode=mode, scalar_type="float64", compile_options=opts,  # type: ignore[arg-type]
+                strategy=ref_strat, warn_on_spills=False,
+            )
+            u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
+            e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
+            mesh.register_coeff_dofmap(e_idx, dg0_dm)
+            y_sf = op_sf.apply_numpy(mesh, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+            y_ref = op_ref.apply_numpy(mesh, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
+
+    np.testing.assert_allclose(y_sf, y_ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.gpu
+def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct(tmp_path: Path) -> None:
+    """PR 1a: DG0-only 2D quad (s_coords sync edge case) and 3D hex vector + DG0 match ref."""
+    rng = np.random.default_rng(77)
+    opts = CompileOptions(cache_dir=tmp_path)
+
+    # 1. 2D quad with ONLY a DG0 coefficient (forces explicit s_coords barrier before Stage 3)
+    coords2, cdm2 = _unit_square_quads(3, 3)
+    el2 = basix.ufl.element("Lagrange", "quadrilateral", 2, shape=(2,))
+    be2 = basix.ufl.element("Lagrange", "quadrilateral", 2).basix_element
+    dm2, dc2 = _build_element_dofmap(coords2, cdm2, be2, coord_degree=1)
+    n2 = dc2.shape[0] * 2
+    dg0_2 = np.arange(cdm2.shape[0], dtype=np.int32)[:, None]
+    dom2 = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    V2 = ufl.FunctionSpace(dom2, el2)
+    Ve2 = ufl.FunctionSpace(dom2, basix.ufl.element("DG", "quadrilateral", 0))
+    eps2 = ufl.Coefficient(Ve2)
+    form2 = (
+        eps2 * ufl.inner(ufl.grad(ufl.TrialFunction(V2)), ufl.grad(ufl.TestFunction(V2))) * ufl.dx
+    )
+    eps2_arr = rng.uniform(0.2, 1.3, size=cdm2.shape[0]).astype(np.float64)
+    x2_arr = rng.normal(size=n2).astype(np.float64)
+
+    with MeshGPU(coords2, cdm2, dm2, num_dofs=n2, block_size=2) as mesh2:
+        op_sf2 = compile_form(
+            form2, mode="action", scalar_type="float64", compile_options=opts,
+            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+        )
+        op_ref2 = compile_form(
+            form2, mode="action", scalar_type="float64", compile_options=opts,
+            strategy=ExecutionStrategy.ONE_THREAD_PER_CELL, warn_on_spills=False,
+        )
+        e2_idx = next(i for i, c in enumerate(op_sf2.form_spec.coefficients) if c == eps2)
+        mesh2.register_coeff_dofmap(e2_idx, dg0_2)
+        y_sf2 = op_sf2.apply_numpy(mesh2, x=x2_arr, coeff_arrays={e2_idx: eps2_arr})
+        y_ref2 = op_ref2.apply_numpy(mesh2, x=x2_arr, coeff_arrays={e2_idx: eps2_arr})
+    np.testing.assert_allclose(y_sf2, y_ref2, rtol=1e-12, atol=1e-12)
+
+    # 2. 3D hex Q2 vector (bs=3) with DG0 coefficient
+    coords3, cdm3 = _unit_cube_hexes(2, 2, 2, distort=True)
+    el3 = basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,))
+    be3 = basix.ufl.element("Lagrange", "hexahedron", 2).basix_element
+    dm3, dc3 = _build_element_dofmap(coords3, cdm3, be3, coord_degree=1)
+    n3 = dc3.shape[0] * 3
+    dg0_3 = np.arange(cdm3.shape[0], dtype=np.int32)[:, None]
+    dom3 = ufl.Mesh(basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,)))
+    V3 = ufl.FunctionSpace(dom3, el3)
+    Ve3 = ufl.FunctionSpace(dom3, basix.ufl.element("DG", "hexahedron", 0))
+    eps3 = ufl.Coefficient(Ve3)
+    form3 = (
+        ufl.inner(ufl.TrialFunction(V3), ufl.TestFunction(V3))
+        + eps3 * ufl.inner(ufl.grad(ufl.TrialFunction(V3)), ufl.grad(ufl.TestFunction(V3)))
+    ) * ufl.dx(metadata={"quadrature_degree": 4})
+    eps3_arr = rng.uniform(0.1, 0.9, size=cdm3.shape[0]).astype(np.float64)
+    x3_arr = rng.normal(size=n3).astype(np.float64)
+
+    with MeshGPU(coords3, cdm3, dm3, num_dofs=n3, block_size=3) as mesh3:
+        op_sf3 = compile_form(
+            form3, mode="action", scalar_type="float64", compile_options=opts,
+            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+        )
+        op_ref3 = compile_form(
+            form3, mode="action", scalar_type="float64", compile_options=opts,
+            strategy=ExecutionStrategy.WARP_PER_CELL, warn_on_spills=False,
+        )
+        e3_idx = next(i for i, c in enumerate(op_sf3.form_spec.coefficients) if c == eps3)
+        mesh3.register_coeff_dofmap(e3_idx, dg0_3)
+        y_sf3 = op_sf3.apply_numpy(mesh3, x=x3_arr, coeff_arrays={e3_idx: eps3_arr})
+        y_ref3 = op_ref3.apply_numpy(mesh3, x=x3_arr, coeff_arrays={e3_idx: eps3_arr})
+    np.testing.assert_allclose(y_sf3, y_ref3, rtol=1e-12, atol=1e-12)
