@@ -240,7 +240,7 @@ def test_register_scheduler_rematerializes_under_tight_budget() -> None:
     [
         ("triangle", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
         ("tetrahedron", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
-        ("tetrahedron", 3, 1, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
+        ("tetrahedron", 3, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
         ("tetrahedron", 3, 3, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
         ("tetrahedron", 4, 1, ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX, DofmapLayout.AOS),
         ("quadrilateral", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
@@ -313,10 +313,10 @@ def test_launch_strategy_q1_vector_system_and_overrides() -> None:
     ) * ufl.dx(metadata={"quadrature_degree": 2})
 
     ir = lower_integral_to_ir(analyze_form(a, mode="action"))
-    # Multi-coefficient Q1 vector system avoids sum-fact __syncthreads() overhead via sub-warp
+    # Multi-coefficient Q1 vector system prefers zero-barrier 1-thread/cell over cooperative/sumfact
     plan_auto = select_launch_plan(ir, scalar_bits=64)
-    assert plan_auto.strategy == ExecutionStrategy.WARP_PER_CELL
-    assert plan_auto.block_dim[0] == 4
+    assert plan_auto.strategy == ExecutionStrategy.ONE_THREAD_PER_CELL
+    assert plan_auto.dofmap_layout == DofmapLayout.SOA
 
     # Explicit overrides work across both direct and sum-factorization strategies
     for strat in (
@@ -382,3 +382,121 @@ def test_build_scalar_graph_unwraps_unstripped_variables() -> None:
         g_stripped, root_stripped = build_scalar_graph(strip_variables(raw_integrand), spec)
         assert root_unstripped == root_stripped
         assert len(g_unstripped.nodes) == len(g_stripped.nodes)
+
+
+def test_launch_strategy_multicomponent_euler_sm86_and_sm90() -> None:
+    """Recalibrated cost model picks fast strategies across Ampere (sm_86) and Hopper (sm_90)."""
+    from cufem.cufc.jit.introspection import DeviceInfo
+
+    gh200 = DeviceInfo(
+        0, "GH200", "90", (9, 0), 132, 32, 1024, 2048, 65536, 65536,
+        49152, 232448, 233472, 65536, 1980000, 2619000, 5120,
+    )
+    rtx3090 = DeviceInfo(
+        0, "RTX3090", "86", (8, 6), 82, 32, 1024, 1536, 65536, 65536,
+        49152, 101376, 102400, 65536, 1695000, 9751000, 384,
+    )
+
+    def _make_euler_irs(cell_name: str, degree: int) -> tuple[Any, Any]:
+        dom = _domain(cell_name)
+        V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", cell_name, degree, shape=(4,)))
+        V_eps = ufl.FunctionSpace(dom, basix.ufl.element("DG", cell_name, 0))
+        U, U_dot = ufl.Coefficient(V), ufl.Coefficient(V)
+        eps = ufl.Coefficient(V_eps)
+        W, dU, dx_c = ufl.TestFunction(V), ufl.TrialFunction(V), ufl.Coefficient(V)
+        shift = ufl.Constant(dom)
+
+        rho, mx, my, E = U[0], U[1], U[2], U[3]
+        inv_rho = 1.0 / rho
+        ux, uy = mx * inv_rho, my * inv_rho
+        ke = 0.5 * (ux * ux + uy * uy)
+        p = 0.4 * (E - rho * ke)
+        Ep = E + p
+        g = ufl.grad(U)
+        dUdx, dUdy = g[:, 0], g[:, 1]
+        div_rel = (dUdx[1] - ux * dUdx[0]) * inv_rho + (dUdy[2] - uy * dUdy[0]) * inv_rho
+        dpdx = 0.4 * (dUdx[3] - ux * dUdx[1] - uy * dUdx[2] + ke * dUdx[0])
+        dpdy = 0.4 * (dUdy[3] - ux * dUdy[1] - uy * dUdy[2] + ke * dUdy[0])
+        divF = ufl.as_vector(
+            [
+                dUdx[1] + dUdy[2],
+                mx * div_rel + ux * dUdx[1] + uy * dUdy[1] + dpdx,
+                my * div_rel + ux * dUdx[2] + uy * dUdy[2] + dpdy,
+                Ep * div_rel + ux * (dUdx[3] + dpdx) + uy * (dUdy[3] + dpdy),
+            ]
+        )
+        dxq = ufl.dx(metadata={"quadrature_degree": 2 * degree})
+        F = (ufl.inner(U_dot + divF, W) + eps * ufl.inner(ufl.grad(U), ufl.grad(W))) * dxq
+        J_act = ufl.action(ufl.derivative(F, U, dU) + shift * ufl.derivative(F, U_dot, dU), dx_c)
+        return (
+            lower_integral_to_ir(analyze_form(F, mode="residual")),
+            lower_integral_to_ir(analyze_form(J_act, mode="action", action_coefficient=dx_c)),
+        )
+
+    expected = [
+        ("triangle", 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("triangle", 2, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("triangle", 3, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
+        ("quadrilateral", 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("quadrilateral", 2, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
+        ("quadrilateral", 3, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
+    ]
+    for dev in (gh200, rtx3090):
+        for cell_name, deg, exp_strat, exp_layout in expected:
+            ir_f, ir_j = _make_euler_irs(cell_name, deg)
+            for ir in (ir_f, ir_j):
+                plan = select_launch_plan(ir, scalar_bits=64, device_info=dev)
+                assert plan.strategy == exp_strat
+                assert plan.dofmap_layout == exp_layout
+
+        # 3D Tet P3 vector (bs=3) stays on WARP_PER_CELL to avoid heavy spilling
+        tet_dom = _domain("tetrahedron")
+        V_tet = ufl.FunctionSpace(
+            tet_dom, basix.ufl.element("Lagrange", "tetrahedron", 3, shape=(3,))
+        )
+        u_t, v_t = ufl.TrialFunction(V_tet), ufl.TestFunction(V_tet)
+        ir_tet = lower_integral_to_ir(
+            analyze_form(ufl.inner(ufl.grad(u_t), ufl.grad(v_t)) * ufl.dx, mode="action")
+        )
+        plan_tet = select_launch_plan(ir_tet, scalar_bits=64, device_info=dev)
+        assert plan_tet.strategy == ExecutionStrategy.WARP_PER_CELL
+        assert plan_tet.dofmap_layout == DofmapLayout.AOS
+
+
+def test_eager_root_sinks_and_neohookean_tet_block_diagonal_strategy() -> None:
+    """Eager root sinking lowers multi-root peak live count and avoids heavy 1tpc spilling."""
+    from cufem.cufc.jit.introspection import DeviceInfo
+
+    gh200 = DeviceInfo(
+        0, "GH200", "90", (9, 0), 132, 32, 1024, 2048, 65536, 65536,
+        49152, 232448, 233472, 65536, 1980000, 2619000, 5120,
+    )
+    rtx3090 = DeviceInfo(
+        0, "RTX3090", "86", (8, 6), 82, 32, 1024, 1536, 65536, 65536,
+        49152, 101376, 102400, 65536, 1695000, 9751000, 384,
+    )
+
+    dom = _domain("tetrahedron")
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    u, v, du = ufl.Coefficient(V), ufl.TestFunction(V), ufl.TrialFunction(V)
+    I3 = ufl.Identity(3)
+    F_def = I3 + ufl.grad(u)
+    J_det = ufl.det(F_def)
+    FinvT = ufl.inv(F_def).T
+    P1 = 1.2 * (F_def - FinvT) + 2.5 * ufl.ln(J_det) * FinvT
+    F_res = ufl.inner(P1, ufl.grad(v)) * ufl.dx(metadata={"quadrature_degree": 3})
+    J_form = ufl.derivative(F_res, u, du)
+    ir = lower_integral_to_ir(analyze_form(J_form, mode="block_diagonal"))
+
+    sched_pinned = schedule_graph(
+        ir.qpoint_graph, ir.output_roots, scalar_bits=64, max_regs_32bit=64, eager_root_sinks=False
+    )
+    sched_eager = schedule_graph(
+        ir.qpoint_graph, ir.output_roots, scalar_bits=64, max_regs_32bit=64, eager_root_sinks=True
+    )
+    assert sched_eager.peak_live_scalars < sched_pinned.peak_live_scalars
+
+    for dev in (None, gh200, rtx3090):
+        plan = select_launch_plan(ir, scalar_bits=64, device_info=dev)
+        assert plan.strategy == ExecutionStrategy.WARP_PER_CELL
+        assert plan.dofmap_layout == DofmapLayout.AOS

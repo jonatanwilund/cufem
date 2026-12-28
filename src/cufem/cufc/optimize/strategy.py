@@ -98,6 +98,19 @@ def _estimate_occupancy(
     return (active_blocks * threads_per_block) / max(1, max_threads_sm)
 
 
+def _saturating_occupancy(occ: float, half_sat: float = 0.125) -> float:
+    """Model diminishing throughput returns once an SM has 4-8 active warps."""
+    return occ / (occ + half_sat) if occ > 0.0 else 0.0
+
+
+def _spill_penalty(est_regs_32bit: int) -> float:
+    """Superlinear penalty above the 255-register hardware limit (L1->L2/HBM thrashing)."""
+    if est_regs_32bit <= 255:
+        return 1.0
+    excess = est_regs_32bit - 255
+    return 1.0 / (1.0 + 0.1 * excess + 0.005 * excess * excess)
+
+
 _SUMFACT_STRATEGIES = (
     ExecutionStrategy.BLOCK_3D_SUMFACT,
     ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
@@ -157,6 +170,7 @@ def _score_direct_strategies(
         scalar_bits=scalar_bits,
         max_regs_32bit=max_regs_32bit,
         baseline_regs_32bit=20,
+        eager_root_sinks=(not is_scalar),
     )
 
     smem_1tpc = (128 // 32) * scalar_bytes if is_scalar else 0
@@ -215,35 +229,49 @@ def _score_direct_strategies(
     )
 
     # Candidate A: ONE_THREAD_PER_CELL (100% active warp lanes, zero/tiny shared memory)
-    coord_regs = (n_coord * gdim) if needs_coords else 0
+    is_block_diag = kernel_ir.mode == "block_diagonal"
+    geom_regs = (
+        (gdim * gdim + 1 if kernel_ir.geometry.is_affine else n_coord * gdim)
+        if needs_coords
+        else 0
+    )
     coeff_regs = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
     y_acc_regs = 1 if is_scalar else (n_dofs * out_bs)
-    est_regs_1tpc = 16 + rps * (
-        coord_regs + coeff_regs + y_acc_regs + dag_sched_1tpc.peak_live_scalars
+    bdiag_regs = n_outputs if is_block_diag else 0
+    unroll_regs = (n_dofs * gdim) if (not is_scalar and n_dofs >= 12) else 0
+    est_regs_1tpc = (
+        16
+        + rps
+        * (
+            geom_regs
+            + coeff_regs
+            + y_acc_regs
+            + bdiag_regs
+            + unroll_regs
+            + dag_sched_1tpc.peak_live_scalars
+        )
     )
     occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, smem_1tpc, device_info)
-    spill_penalty_1tpc = (
-        1.0 / (1.0 + 0.1 * (est_regs_1tpc - 224)) if est_regs_1tpc > 224 else 1.0
-    )
-    score_1tpc = occ_1tpc * 1.0 * spill_penalty_1tpc
+    score_1tpc = _saturating_occupancy(occ_1tpc) * _spill_penalty(est_regs_1tpc)
 
     # Candidate B: Sub-warp cooperative WARP_PER_CELL (tpc in {4, 8, 16, 32}, 2 __syncwarp()s)
     # Stage D outputs are sunk eagerly to __shared__ as each root is produced, freeing root
     # registers before later roots run; Stage B^T y_acc (out_bs) is live only after __syncwarp().
     sw_threads = tpc_opt * cpb
-    est_dag_coop = max(1, dag_sched_coop.peak_live_scalars - n_outputs // 2)
-    est_regs_coop = 18 + rps * max(out_bs, est_dag_coop)
+    est_regs_coop = 28 + rps * (gdim * gdim + out_bs + dag_sched_coop.peak_live_scalars)
     occ_coop = _estimate_occupancy(est_regs_coop, sw_threads, sw_smem, device_info)
     q_iters = max(1, (n_q + tpc_opt - 1) // tpc_opt)
     d_iters = max(1, (n_dofs + tpc_opt - 1) // tpc_opt)
     eta_q = n_q / (tpc_opt * q_iters)
     eta_d = n_dofs / (tpc_opt * d_iters)
     eta_lanes = 0.7 * eta_q + 0.3 * eta_d
-    coop_overhead = 0.85
-    spill_penalty_coop = (
-        1.0 / (1.0 + 0.1 * (est_regs_coop - 224)) if est_regs_coop > 224 else 1.0
+    coop_overhead = 0.45
+    score_coop = (
+        _saturating_occupancy(occ_coop)
+        * eta_lanes
+        * coop_overhead
+        * _spill_penalty(est_regs_coop)
     )
-    score_coop = occ_coop * eta_lanes * coop_overhead * spill_penalty_coop
 
     return cand_1tpc, score_1tpc, cand_subwarp, score_coop, cand_block
 
@@ -283,7 +311,6 @@ def _build_and_score_sumfact_candidate(
         )
         bs_test = 1
         out_bs = 1
-        n_outputs = 1
     else:
         assert kernel_ir.test_table is not None and test_tp is not None
         dim = test_tp.dim
@@ -291,11 +318,6 @@ def _build_and_score_sumfact_candidate(
         p1 = test_tp.num_dofs_1d[0]
         bs_test = kernel_ir.test_table.block_size
         out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
-        n_outputs = (
-            len(kernel_ir.diagonal_terms)
-            if kernel_ir.mode in ("diagonal", "block_diagonal")
-            else len(kernel_ir.fluxes)
-        )
     m1 = max(q1, p1)
     pad_m1 = _padded_stride(m1)
     needs_coords = (
@@ -364,7 +386,10 @@ def _build_and_score_sumfact_candidate(
         baseline_regs_32bit=baseline_regs,
     )
     sf_threads = block_dim[0] * block_dim[1] * block_dim[2]
-    est_regs_sf = baseline_regs + rps * (out_bs + n_outputs + dag_sched_sf.peak_live_scalars)
+    bdiag_regs = len(kernel_ir.diagonal_terms) if kernel_ir.mode == "block_diagonal" else 0
+    est_regs_sf = baseline_regs + rps * (
+        gdim * gdim + out_bs + bdiag_regs + dag_sched_sf.peak_live_scalars
+    )
     occ_sf = _estimate_occupancy(est_regs_sf, sf_threads, shared_bytes, device_info)
     eta_lanes_sf = 0.7 * eta_q + 0.3 * eta_d
 
@@ -381,9 +406,14 @@ def _build_and_score_sumfact_candidate(
     # Account for per-component __syncthreads() barriers in shared-memory sum-factorization
     n_coeff_comps = sum(ce.num_components for ce in kernel_ir.coeff_evals)
     n_barriers = (1 if needs_coords else 0) + 2 * n_coeff_comps + 2 * out_bs
-    barrier_eff = 1.0 / (1.0 + 0.05 * n_barriers)
-    spill_penalty_sf = 0.1 if est_regs_sf > 224 else 1.0
-    score_sf = occ_sf * eta_lanes_sf * work_speedup * barrier_eff * spill_penalty_sf
+    barrier_eff = 1.0 / (1.0 + 0.02 * n_barriers)
+    score_sf = (
+        _saturating_occupancy(occ_sf)
+        * eta_lanes_sf
+        * work_speedup
+        * barrier_eff
+        * _spill_penalty(est_regs_sf)
+    )
 
     cand_sf = (
         strategy,

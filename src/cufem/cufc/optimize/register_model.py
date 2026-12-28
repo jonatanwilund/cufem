@@ -74,6 +74,8 @@ def _simulate_liveness(
     order: tuple[int, ...],
     roots: tuple[int, ...],
     rematerialized: frozenset[int],
+    *,
+    eager_root_sinks: bool = False,
 ) -> tuple[int, dict[int, int]]:
     """Simulate scalar register liveness along ``order``.
 
@@ -112,11 +114,12 @@ def _simulate_liveness(
         for inp in _effective_inputs(nid):
             last_use[inp] = max(last_use.get(inp, step_idx), step_idx)
 
-    # Roots stay live until the end of the block.
-    end_step = len(order)
-    for r in root_set:
-        if not _is_free_constant(r):
-            last_use[r] = end_step
+    # Roots stay live until the end of the block unless sunk eagerly to __shared__.
+    if not eager_root_sinks:
+        end_step = len(order)
+        for r in root_set:
+            if not _is_free_constant(r):
+                last_use[r] = end_step
 
     live: set[int] = set()
     peak = 0
@@ -134,8 +137,10 @@ def _simulate_liveness(
 
         # Release inputs whose last use was this step.
         for inp in _effective_inputs(nid):
-            if last_use.get(inp, -1) <= step_idx and inp not in root_set:
+            if last_use.get(inp, -1) <= step_idx and (eager_root_sinks or inp not in root_set):
                 live.discard(inp)
+        if eager_root_sinks and nid in root_set and last_use.get(nid, -1) <= step_idx:
+            live.discard(nid)
 
         if not node.is_terminal and nid not in root_set:
             spans[nid] = max(0, last_use.get(nid, step_idx) - pos_map[nid])
@@ -150,6 +155,7 @@ def schedule_graph(
     scalar_bits: int = 64,
     max_regs_32bit: int = 64,
     baseline_regs_32bit: int = 16,
+    eager_root_sinks: bool = False,
 ) -> ScheduledGraph:
     """Schedule a ``ScalarGraph`` to minimize GPU register pressure and avoid spilling.
 
@@ -165,6 +171,9 @@ def schedule_graph(
         Target per-thread 32-bit register budget (e.g., 64 for >=50% occupancy on modern SMs).
     baseline_regs_32bit:
         Reserve for loop indices, pointer bases, thread IDs, and predicates.
+    eager_root_sinks:
+        When ``True``, treat output roots as freed immediately after their last in-DAG use
+        (matching cooperative kernels that sink each root directly to ``__shared__``).
     """
     if scalar_bits not in (32, 64):
         raise ValueError(f"scalar_bits must be 32 or 64, got {scalar_bits}.")
@@ -174,7 +183,13 @@ def schedule_graph(
     root_set = set(roots)
 
     rematerialized: set[int] = set()
-    peak_live, spans = _simulate_liveness(graph, order, roots, frozenset(rematerialized))
+    peak_live, spans = _simulate_liveness(
+        graph,
+        order,
+        roots,
+        frozenset(rematerialized),
+        eager_root_sinks=eager_root_sinks,
+    )
     best_peak = peak_live
     best_remat: frozenset[int] = frozenset()
     est_regs = baseline_regs_32bit + best_peak * regs_per_scalar
@@ -203,7 +218,13 @@ def schedule_graph(
         candidates.sort(reverse=True)
         _, best_nid = candidates[0]
         trial_remat = frozenset(rematerialized | {best_nid})
-        trial_peak, trial_spans = _simulate_liveness(graph, order, roots, trial_remat)
+        trial_peak, trial_spans = _simulate_liveness(
+            graph,
+            order,
+            roots,
+            trial_remat,
+            eager_root_sinks=eager_root_sinks,
+        )
         if trial_peak <= best_peak + 1:
             rematerialized.add(best_nid)
             peak_live = trial_peak
