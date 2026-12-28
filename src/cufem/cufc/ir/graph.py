@@ -47,6 +47,7 @@ from ufl.classes import (
     ReferenceValue,
     ScalarValue,
     SpatialCoordinate,
+    Variable,
     Zero,
 )
 from ufl.mathfunctions import Cos, Exp, Ln, Sin, Sqrt, Tan
@@ -389,6 +390,9 @@ class _UFLScalarLowerer:
         if isinstance(expr, NegativeRestricted):
             return self._eval_indexed(expr.ufl_operands[0], indices, env, side=1)
 
+        if isinstance(expr, Variable):
+            return self._eval_indexed(expr.ufl_operands[0], indices, env, side=side)
+
         if isinstance(expr, Identity):
             return self.graph.literal(1.0 if indices[0] == indices[1] else 0.0)
 
@@ -487,18 +491,17 @@ class _UFLScalarLowerer:
             (inner,) = expr.ufl_operands
             deriv_axis = indices[-1]
             comp_indices = indices[:-1]
-            if isinstance(inner, PositiveRestricted):
+            while isinstance(
+                inner, (PositiveRestricted, NegativeRestricted, ReferenceValue, Variable)
+            ):
+                if isinstance(inner, PositiveRestricted):
+                    side = 0
+                elif isinstance(inner, NegativeRestricted):
+                    side = 1
                 inner = inner.ufl_operands[0]
-                side = 0
-            elif isinstance(inner, NegativeRestricted):
-                inner = inner.ufl_operands[0]
-                side = 1
-            if isinstance(inner, ReferenceValue):
-                (leaf,) = inner.ufl_operands
-                return self._lower_ref_terminal(
-                    leaf, comp_indices, deriv_axis=deriv_axis, side=side
-                )
-            return self._lower_ref_terminal(inner, comp_indices, deriv_axis=deriv_axis, side=side)
+            return self._lower_ref_terminal(
+                inner, comp_indices, deriv_axis=deriv_axis, side=side
+            )
 
         if isinstance(expr, (Coefficient, Argument)):
             return self._lower_ref_terminal(expr, indices, deriv_axis=None, side=side)
@@ -543,13 +546,11 @@ class _UFLScalarLowerer:
         deriv_axis: int | None,
         side: int = 0,
     ) -> int:
-        if isinstance(leaf, PositiveRestricted):
-            leaf = leaf.ufl_operands[0]
-            side = 0
-        elif isinstance(leaf, NegativeRestricted):
-            leaf = leaf.ufl_operands[0]
-            side = 1
-        if isinstance(leaf, ReferenceValue):
+        while isinstance(leaf, (PositiveRestricted, NegativeRestricted, ReferenceValue, Variable)):
+            if isinstance(leaf, PositiveRestricted):
+                side = 0
+            elif isinstance(leaf, NegativeRestricted):
+                side = 1
             leaf = leaf.ufl_operands[0]
 
         vshape = tuple(int(s) for s in leaf.ufl_shape)
@@ -589,6 +590,9 @@ class _UFLScalarLowerer:
 
         if isinstance(expr, NegativeRestricted):
             return self._eval_scalar(expr.ufl_operands[0], env, side=1)
+
+        if isinstance(expr, Variable):
+            return self._eval_scalar(expr.ufl_operands[0], env, side=side)
 
         if isinstance(expr, ScalarValue):
             return self.graph.literal(float(expr))

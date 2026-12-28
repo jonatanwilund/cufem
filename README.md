@@ -181,7 +181,7 @@ If you use `cufem` in your research, please cite it using [CITATION.cff](CITATIO
   author  = {Wilund, Jonatan},
   title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
   url     = {https://github.com/jonatanwilund/cufem},
-  version = {0.4.0},
+  version = {0.4.1},
   year    = {2026}
 }
 ```

@@ -336,3 +336,49 @@ def test_launch_strategy_q1_vector_system_and_overrides() -> None:
     )
     with pytest.raises(ValueError, match="non-tensor-product"):
         select_launch_plan(ir_tri, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT)
+
+
+def test_build_scalar_graph_unwraps_unstripped_variables() -> None:
+    """build_scalar_graph unwraps unstripped scalar/tensor Variable nodes directly."""
+    from ufl.algorithms import compute_form_data, strip_variables
+    from ufl.classes import Variable
+    from ufl.corealg.traversal import unique_pre_traversal
+
+    from cufem.cufc.ir.graph import build_scalar_graph
+
+    dom = _domain("quadrilateral")
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "quadrilateral", 1))
+    Vv = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    c, v = ufl.Coefficient(V), ufl.TestFunction(V)
+    u, vv = ufl.Coefficient(Vv), ufl.TestFunction(Vv)
+
+    c_var = ufl.variable(c)
+    form_scalar = ufl.diff(100.0 * c_var**2 * (1.0 - c_var) ** 2, c_var) * v * ufl.dx
+
+    F_mat = ufl.variable(ufl.Identity(2) + ufl.grad(u))
+    C = ufl.variable(F_mat.T * F_mat)
+    psi = 0.5 * (ufl.tr(C) - 2.0) - ufl.ln(ufl.det(F_mat))
+    form_tensor = ufl.inner(ufl.diff(psi, F_mat), ufl.grad(vv)) * ufl.dx
+
+    for form in (form_scalar, form_tensor):
+        # FormSpec provides coefficient/constant tables; feed raw unstripped integrand directly
+        spec = analyze_form(form, mode="residual")
+        fd = compute_form_data(
+            form,
+            do_apply_function_pullbacks=True,
+            do_apply_integral_scaling=True,
+            do_apply_geometry_lowering=True,
+            preserve_geometry_types=(ufl.Jacobian, ufl.JacobianInverse, ufl.JacobianDeterminant),
+            do_apply_default_restrictions=True,
+            do_apply_restrictions=True,
+            do_estimate_degrees=True,
+            do_append_everywhere_integrals=False,
+            do_replace_functions=False,
+        )
+        raw_integrand = fd.integral_data[0].integrals[0].integrand()
+        assert any(isinstance(n, Variable) for n in unique_pre_traversal(raw_integrand))
+
+        g_unstripped, root_unstripped = build_scalar_graph(raw_integrand, spec)
+        g_stripped, root_stripped = build_scalar_graph(strip_variables(raw_integrand), spec)
+        assert root_unstripped == root_stripped
+        assert len(g_unstripped.nodes) == len(g_stripped.nodes)

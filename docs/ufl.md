@@ -86,6 +86,8 @@ Matrix-free preconditioners (Jacobi, Chebyshev smoothers, $p$-multigrid) require
 | 6 | `apply_integral_scaling` | Multiplies each integrand by $|\det J|$ (or facet surface measure) so quadrature weights integrate directly on the reference cell. |
 | 7 | `estimate_total_polynomial_degree` | Estimates the polynomial degree of each integrand to choose exact (or user-overridden) quadrature rules. |
 
+- **`ufl.variable` / `ufl.diff` handling**: `apply_derivatives` inside `compute_form_data()` expands `VariableDerivative` nodes, leaving `ufl.classes.Variable(expr, Label(k))` wrappers in the integrand. `analyze_form()` strips those wrappers afterward via `ufl.algorithms.strip_variables()` (removing auto-incrementing `Label(k)` counters for canonical `IntegralSpec`s), and `_UFLScalarLowerer` in `graph.py` also unwraps `Variable` defensively (mirroring FFCx's `ValueNumberer.variable()`), letting `ScalarGraph` hash-consing deduplicate shared subexpressions.
+
 ### Crucial `compute_form_data` Options for `cufc`
 When invoking `compute_form_data` for GPU compilation, pay special attention to:
 - `do_apply_function_pullbacks=True`

@@ -314,7 +314,7 @@ def analyze_form(
                 IntegralSpec(
                     integral_type=str(idata.integral_type),
                     subdomain_id=_normalize_subdomain_id(integral.subdomain_id()),
-                    integrand=integral.integrand(),
+                    integrand=ufl.algorithms.strip_variables(integral.integrand()),
                     estimated_degree=est_deg,
                     quadrature_degree=q_deg,
                     quadrature_rule=q_rule,
