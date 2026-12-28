@@ -171,7 +171,7 @@ def solve_cufem(
         bcs=problem["bcs"],
         u=u_gpu,
         petsc_options={
-            "ksp_type": "gmres",
+            "ksp_type": "bcgs",
             "pc_type": "jacobi",
             "ksp_rtol": 1e-12,
             "ksp_max_it": 2000,
@@ -208,7 +208,7 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
 
     comm = problem["msh"].comm
     ref_opts: dict[str, Any] = (
-        {"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-13, "ksp_max_it": 2000}
+        {"ksp_type": "bcgs", "pc_type": "jacobi", "ksp_rtol": 1e-13, "ksp_max_it": 2000}
         if comm.size > 1
         else {"ksp_type": "preonly", "pc_type": "lu"}
     )
@@ -342,12 +342,12 @@ def main() -> None:
         if res["cufem"] is not None:
             ci = res["cufem"]
             print(
-                f"  cufem:   reason={ci['converged_reason']}, GMRES its={ci['its']}, "
+                f"  cufem:   reason={ci['converged_reason']}, BCGS its={ci['its']}, "
                 f"compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s, J={ci['scalar']:.12e}"
             )
         if res["dolfinx"] is not None:
             di = res["dolfinx"]
-            label = "GMRES+Jacobi" if comm.size > 1 else "LU"
+            label = "BCGS+Jacobi" if comm.size > 1 else "LU"
             print(
                 f"  dolfinx: {label}, reason={di['converged_reason']}, its={di['its']}, "
                 f"solve={di['time_s']:.4f}s, J={di['scalar']:.12e}"

@@ -140,6 +140,12 @@ cufem/
     ├── hyperelasticity.py          # 3D Neo-Hookean beam (SNES continuation + BlockJacobiPC)
     ├── stokes.py                   # 2D/3D Taylor-Hood lid-driven cavity (MatNest + MINRES)
     ├── cahn_hilliard.py            # 2D blocked [c, mu] phase separation (BlockSNESProblem)
+    ├── sipg_dg_poisson.py          # 2D SIPG DG Poisson (dS + ds, GhostMode.shared_facet)
+    ├── supg_convection_diffusion.py # 2D SUPG boundary layer (CellDiameter, CompiledScalar)
+    ├── allen_cahn.py               # 2D transient Allen-Cahn (ts_problem TSBEULER + P_form)
+    ├── mixed_biharmonic.py         # 2D clamped mixed biharmonic (MatNest + MINRES)
+    ├── helmholtz.py                # 2D real indefinite Helmholtz (shifted-Laplacian P)
+    ├── curved_geometry.py          # 2D curved quarter-annulus (DOLFINx 0.12 interpolate_geometry)
     └── sod_shock_tube_bdf_rv.py    # DOLFINx + GPU 2D compressible Euler Sod shock tube (TS + RV + VTX)
 ```
 

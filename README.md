@@ -130,7 +130,7 @@ mpirun -n 2 python examples/sod_shock_tube_bdf_rv.py \
 
 ### DOLFINx + `cufem` GPU Examples (`cufem.dolfinx`)
 
-See [examples/README.md](examples/README.md) for the full catalog (`poisson.py`, `linear_elasticity.py`, `hyperelasticity.py`, `stokes.py`, `cahn_hilliard.py`, and `run_all.py`; requires `dolfinx` + `mpi4py` + CUDA `petsc4py` in the same environment, see [docs/dolfinx.md](docs/dolfinx.md)):
+See [examples/README.md](examples/README.md) for the full catalog of 11 standardized `--backend cufem|dolfinx|both` examples (`poisson`, `linear_elasticity`, `hyperelasticity`, `stokes`, `cahn_hilliard`, `sipg_dg_poisson`, `supg_convection_diffusion`, `allen_cahn`, `mixed_biharmonic`, `helmholtz`, `curved_geometry`) plus `run_all.py` (requires `dolfinx` + `mpi4py` + CUDA `petsc4py` in the same environment, see [docs/dolfinx.md](docs/dolfinx.md)):
 
 ```bash
 # 2D Q2 advection-diffusion with MeshTags, DG0 coeff, & vector Constant, compared vs. DOLFINx
