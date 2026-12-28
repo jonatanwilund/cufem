@@ -279,12 +279,12 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
         "ksp_max_it": 500,
         "pc_type": "fieldsplit",
         "pc_fieldsplit_type": "additive",
-        "fieldsplit_0_ksp_type": "cg",
-        "fieldsplit_0_pc_type": "jacobi",
-        "fieldsplit_0_ksp_rtol": 1e-7,
-        "fieldsplit_1_ksp_type": "cg",
-        "fieldsplit_1_pc_type": "jacobi",
-        "fieldsplit_1_ksp_rtol": 1e-7,
+        "fieldsplit_u_0_ksp_type": "cg",
+        "fieldsplit_u_0_pc_type": "jacobi",
+        "fieldsplit_u_0_ksp_rtol": 1e-7,
+        "fieldsplit_p_1_ksp_type": "cg",
+        "fieldsplit_p_1_pc_type": "jacobi",
+        "fieldsplit_p_1_ksp_rtol": 1e-7,
     }
     t0 = time.perf_counter()
     ref_prob = fem_petsc.LinearProblem(

@@ -49,6 +49,36 @@ _SPECS: dict[str, dict[str, Any]] = {
         "quick": {"n": 8, "steps": 3, "dt": 5e-6},
         "tol": 1e-8,
     },
+    "sipg_dg_poisson": {
+        "default": {"n": 16, "degree": 2},
+        "quick": {"n": 6, "degree": 2},
+        "tol": 1e-8,
+    },
+    "supg_convection_diffusion": {
+        "default": {"n": 32, "degree": 1, "nu": 1e-3},
+        "quick": {"n": 8, "degree": 1, "nu": 1e-3},
+        "tol": 1e-9,
+    },
+    "allen_cahn": {
+        "default": {"n": 32, "steps": 5, "dt": 0.01},
+        "quick": {"n": 8, "steps": 3, "dt": 0.01},
+        "tol": 1e-8,
+    },
+    "mixed_biharmonic": {
+        "default": {"n": 12, "degree": 2},
+        "quick": {"n": 6, "degree": 2},
+        "tol": 1e-7,
+    },
+    "helmholtz": {
+        "default": {"n": 24, "degree": 2, "k": 5.0},
+        "quick": {"n": 8, "degree": 2, "k": 5.0},
+        "tol": 1e-9,
+    },
+    "curved_geometry": {
+        "default": {"n": 16, "degree": 2},
+        "quick": {"n": 6, "degree": 2},
+        "tol": 1e-9,
+    },
 }
 
 
@@ -123,7 +153,7 @@ def main() -> None:
 
     if comm.rank == 0:
         header = (
-            f"{'Example':<18} | {'DOFs':>8} | {'Rel Err':>9} | {'DOLFINx (s)':>11} | "
+            f"{'Example':<25} | {'DOFs':>8} | {'Rel Err':>9} | {'DOLFINx (s)':>11} | "
             f"{'cufem (s)':>9} | {'Speedup':>7} | Status"
         )
         print(f"Summary ({comm.size} rank(s), backend={args.backend}, mode={mode}):")
@@ -131,7 +161,7 @@ def main() -> None:
         print("-" * len(header))
         for name, dofs, err_s, di_s, ci_s, spd_s, status in rows:
             print(
-                f"{name:<18} | {dofs:>8d} | {err_s:>9} | {di_s:>11} | "
+                f"{name:<25} | {dofs:>8d} | {err_s:>9} | {di_s:>11} | "
                 f"{ci_s:>9} | {spd_s:>7} | {status}"
             )
 

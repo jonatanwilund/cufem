@@ -161,7 +161,7 @@ with cdx.ts_problem(
   ```bash
   pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py tests/correctness/test_dolfinx_mpi.py
   ```
-- **Examples**: See [examples/README.md](../examples/README.md) for standardized serial & MPI `--backend cufem|dolfinx|both` examples ([poisson.py](../examples/poisson.py), [linear_elasticity.py](../examples/linear_elasticity.py), [hyperelasticity.py](../examples/hyperelasticity.py), [stokes.py](../examples/stokes.py), [cahn_hilliard.py](../examples/cahn_hilliard.py)), plus [run_all.py](../examples/run_all.py) and the GPU-native [sod_shock_tube_bdf_rv.py](../examples/sod_shock_tube_bdf_rv.py).
+- **Examples**: See [examples/README.md](../examples/README.md) for all 11 standardized serial & MPI `--backend cufem|dolfinx|both` examples ([poisson.py](../examples/poisson.py), [linear_elasticity.py](../examples/linear_elasticity.py), [hyperelasticity.py](../examples/hyperelasticity.py), [stokes.py](../examples/stokes.py), [cahn_hilliard.py](../examples/cahn_hilliard.py), [sipg_dg_poisson.py](../examples/sipg_dg_poisson.py), [supg_convection_diffusion.py](../examples/supg_convection_diffusion.py), [allen_cahn.py](../examples/allen_cahn.py), [mixed_biharmonic.py](../examples/mixed_biharmonic.py), [helmholtz.py](../examples/helmholtz.py), [curved_geometry.py](../examples/curved_geometry.py)), plus [run_all.py](../examples/run_all.py) and the GPU-native [sod_shock_tube_bdf_rv.py](../examples/sod_shock_tube_bdf_rv.py).
 
 ---
 
