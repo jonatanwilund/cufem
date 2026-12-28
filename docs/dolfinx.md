@@ -161,7 +161,7 @@ with cdx.ts_problem(
   ```bash
   pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py tests/correctness/test_dolfinx_mpi.py
   ```
-- **Example**: See [examples/dolfinx_poisson_gpu.py](../examples/dolfinx_poisson_gpu.py) for a complete serial & MPI 2D/3D advection-diffusion-reaction example with `MeshTags`, DG0 coefficients, vector/scalar `Constant`s, inhomogeneous `DirichletBC`s, optional `--verify` against `dolfinx.fem.petsc`, and optional XDMF export.
+- **Examples**: See [examples/README.md](../examples/README.md) for standardized serial & MPI `--backend cufem|dolfinx|both` examples ([poisson.py](../examples/poisson.py), [linear_elasticity.py](../examples/linear_elasticity.py), [hyperelasticity.py](../examples/hyperelasticity.py), [stokes.py](../examples/stokes.py), [cahn_hilliard.py](../examples/cahn_hilliard.py)), plus [run_all.py](../examples/run_all.py) and the GPU-native [sod_shock_tube_bdf_rv.py](../examples/sod_shock_tube_bdf_rv.py).
 
 ---
 
