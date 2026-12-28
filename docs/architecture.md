@@ -133,7 +133,13 @@ cufem/
 ├── spack/
 │   └── spack.yaml                  # Portable Spack env (DOLFINx 0.11+ / 0.12 + CUDA PETSc)
 └── examples/
-    ├── dolfinx_poisson_gpu.py      # DOLFINx + cufem.dolfinx advection-diffusion example
+    ├── README.md                   # Catalog of standardized DOLFINx vs. cufem examples
+    ├── run_all.py                  # Summary runner comparing cufem vs. plain DOLFINx
+    ├── poisson.py                  # 2D/3D advection-diffusion-reaction (MeshTags, DG0, VTX)
+    ├── linear_elasticity.py        # 3D cantilevered beam (CG + BlockJacobiPC)
+    ├── hyperelasticity.py          # 3D Neo-Hookean beam (SNES continuation + BlockJacobiPC)
+    ├── stokes.py                   # 2D/3D Taylor-Hood lid-driven cavity (MatNest + MINRES)
+    ├── cahn_hilliard.py            # 2D blocked [c, mu] phase separation (BlockSNESProblem)
     └── sod_shock_tube_bdf_rv.py    # DOLFINx + GPU 2D compressible Euler Sod shock tube (TS + RV + VTX)
 ```
 

@@ -128,19 +128,19 @@ mpirun -n 2 python examples/sod_shock_tube_bdf_rv.py \
   --cell-type quadrilateral --nx 400 --ny 80 --save-every 0
 ```
 
-### DOLFINx + `cufem` GPU Example (`cufem.dolfinx`)
+### DOLFINx + `cufem` GPU Examples (`cufem.dolfinx`)
 
-Run [examples/dolfinx_poisson_gpu.py](examples/dolfinx_poisson_gpu.py) (requires `dolfinx` + `mpi4py` + CUDA `petsc4py` in the same environment; see [docs/dolfinx.md](docs/dolfinx.md)):
+See [examples/README.md](examples/README.md) for the full catalog (`poisson.py`, `linear_elasticity.py`, `hyperelasticity.py`, `stokes.py`, `cahn_hilliard.py`, and `run_all.py`; requires `dolfinx` + `mpi4py` + CUDA `petsc4py` in the same environment, see [docs/dolfinx.md](docs/dolfinx.md)):
 
 ```bash
-# 2D Q2 advection-diffusion with MeshTags, DG0 coeff, & vector Constant, verified vs. DOLFINx LU
-python examples/dolfinx_poisson_gpu.py --n 16 --verify
+# 2D Q2 advection-diffusion with MeshTags, DG0 coeff, & vector Constant, compared vs. DOLFINx
+python examples/poisson.py --n 16 --backend both
 
 # Multi-rank MPI GPU solve (uses PETSc VecScatter halos + MPI_COMM_WORLD)
-mpirun -n 2 python examples/dolfinx_poisson_gpu.py --n 16 --verify
+OMP_NUM_THREADS=1 mpirun -n 2 python examples/poisson.py --n 16 --backend both
 
-# 3D Q2 hexahedral solve with XDMF output
-python examples/dolfinx_poisson_gpu.py --dim 3 --n 12 --output poisson_3d.xdmf
+# Run all standardized examples side-by-side against plain DOLFINx
+python examples/run_all.py --quick
 ```
 
 ### CEED Bake-Off Problems (`BP1`–`BP6`)
