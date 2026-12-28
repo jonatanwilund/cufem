@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cufem"
-version = "0.4.6"
+version = "0.4.7"
 description = "GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler"
 readme = "README.md"
 license = "MIT"

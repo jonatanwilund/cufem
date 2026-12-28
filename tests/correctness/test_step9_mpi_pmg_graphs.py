@@ -18,6 +18,7 @@ import ufl
 from cufem import CapturedOperatorGraph, CompileOptions, MeshGPU, compile_form
 from cufem.cufc.jit.nvrtc_backend import from_device, to_device
 from cufem.petsc import (
+    MatShell,
     PMultigrid,
     PTransferMat,
     create_cuda_vec,
@@ -352,6 +353,86 @@ def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
                 b.destroy()
                 x_pmg.destroy()
                 x_jac.destroy()
+    finally:
+        for _, m, _ in levels:
+            m.close()
+
+
+def test_gpu_pmultigrid_options_fine_shell_and_block_jacobi(tmp_path: Path) -> None:
+    """Verify fine_shell reuse, BlockJacobiPC smoother, W-cycle, FGMRES, and options cleanup."""
+    from petsc4py import PETSc  # type: ignore[import-untyped]
+
+    coords, cells = _unit_square_quads(4, 4)
+    mesh_el = basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,))
+    domain = ufl.Mesh(mesh_el)
+
+    levels: list[tuple[ufl.Form, MeshGPU, object]] = []
+    fine_bc: np.ndarray | None = None
+    for p in (1, 2):
+        el = basix.ufl.element(
+            "Lagrange", "quadrilateral", p, basix.LagrangeVariant.gll_warped, shape=(2,)
+        )
+        dm, pts = _build_element_dofmap(coords, cells, el.basix_element)
+        sc_bc = np.where(np.any((pts < 1e-10) | (pts > 1.0 - 1e-10), axis=1))[0]
+        bc_dofs = np.sort(np.concatenate([2 * sc_bc, 2 * sc_bc + 1])).astype(np.int32)
+        V = ufl.FunctionSpace(domain, el)
+        u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+        eps_u = ufl.sym(ufl.grad(u))
+        eps_v = ufl.sym(ufl.grad(v))
+        a = (2.0 * ufl.inner(eps_u, eps_v) + ufl.div(u) * ufl.div(v)) * ufl.dx
+        levels.append(
+            (
+                a,
+                MeshGPU(coords, cells, dm, num_dofs=pts.shape[0], block_size=2, bc_dofs=bc_dofs),
+                el,
+            )
+        )
+        if p == 2:
+            fine_bc = bc_dofs
+
+    assert fine_bc is not None
+    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    try:
+        with (
+            MatShell(levels[-1][0], levels[-1][1], compile_options=opts) as shared_fine,
+            PMultigrid(
+                levels,
+                fine_shell=shared_fine,
+                smoother_its=2,
+                smoother_type="gmres",
+                smoother_pc_type="block_jacobi",
+                cycle_type="w",
+                petsc_options={"pc_mg_smoothup": 2},
+                compile_options=opts,
+            ) as pmg,
+        ):
+            assert pmg.fine_shell is shared_fine
+            u_exact, b = shared_fine.create_vecs()
+            x_sol = u_exact.duplicate()
+            try:
+                rng = np.random.default_rng(42)
+                arr = rng.standard_normal(u_exact.getLocalSize())
+                arr[fine_bc] = 0.0
+                u_exact.setArray(arr)
+                shared_fine.mat.mult(u_exact, b)
+
+                ksp = pmg.create_ksp(ksp_type="fgmres", rtol=1e-10, max_it=100)
+                ksp.solve(b, x_sol)
+                assert ksp.getConvergedReason() > 0
+                applied_keys = list(pmg._applied_option_keys)
+                assert applied_keys
+                ksp.destroy()
+                np.testing.assert_allclose(
+                    x_sol.getArray(readonly=True), arr, rtol=1e-8, atol=1e-9
+                )
+            finally:
+                u_exact.destroy()
+                b.destroy()
+                x_sol.destroy()
+        # Options cleaned up (PMultigrid exited while MatShell exited too)
+        petsc_opts = PETSc.Options()
+        for k in applied_keys:
+            assert k not in petsc_opts
     finally:
         for _, m, _ in levels:
             m.close()

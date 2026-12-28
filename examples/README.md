@@ -6,10 +6,10 @@ This directory contains standalone, idiomatic DOLFINx + `cufem` examples. Each s
 
 | Script | Physics & Formulation | Key `cufem.dolfinx` / PETSc Features |
 | :--- | :--- | :--- |
-| [poisson.py](poisson.py) | 2D/3D advection-diffusion-reaction | `MeshTags` (`dx`/`ds`), cross-space `DG0` coefficient, vector/scalar `Constant`, inhomogeneous `DirichletBC`, `LinearProblem`, `assemble_scalar` |
-| [linear_elasticity.py](linear_elasticity.py) | 3D cantilevered beam (isotropic Lamé) | Vector Lagrange elements, `ds` end traction, `CG` + nodal `BlockJacobiPC`, elastic strain energy |
+| [poisson.py](poisson.py) | 2D/3D advection-diffusion-reaction | `MeshTags` (`dx`/`ds`), cross-space `DG0` coefficient, vector/scalar `Constant`, inhomogeneous `DirichletBC`, `LinearProblem`, `--pc jacobi\|pmg` (`FGMRES`+`PCGAMG`), `assemble_scalar` |
+| [linear_elasticity.py](linear_elasticity.py) | 3D cantilevered beam (isotropic Lamé) | Vector Lagrange elements, `ds` end traction, `CG` + `--pc block_jacobi\|jacobi\|pmg` (`BlockJacobiPC` smoother + rigid-body near-nullspace + `PCGAMG`), elastic strain energy |
 | [hyperelasticity.py](hyperelasticity.py) | 3D finite-strain Neo-Hookean beam | Automatic `ufl.derivative`, load-stepping continuation, `NonlinearProblem` (`SNES`), `update_constants()`, `BlockJacobiPC` |
-| [stokes.py](stokes.py) | 2D/3D Taylor–Hood lid-driven cavity | Mixed `block_mat_shell` (`MatNest`), pressure mass-matrix `P`, constant-pressure `MatNullSpace`, `MINRES` + `PCFIELDSPLIT` |
+| [stokes.py](stokes.py) | 2D/3D Taylor–Hood lid-driven cavity | Mixed `block_mat_shell` (`MatNest`), pressure mass-matrix `P`, constant-pressure `MatNullSpace`, `MINRES` + `PCFIELDSPLIT` + `--pc jacobi\|pmg` |
 | [cahn_hilliard.py](cahn_hilliard.py) | 2D transient phase separation (`[c, mu]`) | Blocked nested `NonlinearProblem` (`BlockSNESProblem`), `theta`-method, double-well `ufl.variable`/`ufl.diff`, mass/energy diagnostics |
 | [sipg_dg_poisson.py](sipg_dg_poisson.py) | 2D SIPG Discontinuous Galerkin Poisson | `DG` space, `dS` interior facets (`GhostMode.shared_facet`), Nitsche `ds` BCs, `CellDiameter` penalty |
 | [supg_convection_diffusion.py](supg_convection_diffusion.py) | 2D advection-dominated SUPG boundary layer | Pure-UFL SUPG stabilization (`CellDiameter`, `min_value`), `GMRES`, reusable `CompiledScalar` |

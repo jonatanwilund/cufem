@@ -20,6 +20,7 @@ from cufem.dolfinx.mesh import (
 from cufem.dolfinx.solvers import (
     LinearProblem,
     NonlinearProblem,
+    assemble_coarse_matrix,
     assemble_scalar,
     assemble_vector,
     block_mat_shell,
@@ -44,6 +45,7 @@ __all__ = [
     "ExtractedFormData",
     "LinearProblem",
     "NonlinearProblem",
+    "assemble_coarse_matrix",
     "assemble_scalar",
     "assemble_vector",
     "block_mat_shell",

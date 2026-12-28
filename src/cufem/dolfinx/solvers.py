@@ -29,7 +29,7 @@ from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
 from cufem.petsc.block_snes import BlockSNESProblem
 from cufem.petsc.matshell import MatShell
-from cufem.petsc.pmultigrid import PMultigrid
+from cufem.petsc.pmultigrid import PMultigrid, _orthonormalize_cuda_vecs
 from cufem.petsc.snes import SNESProblem
 from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
@@ -1362,6 +1362,54 @@ def ts_problem(
     return prob
 
 
+def assemble_coarse_matrix(
+    a_coarse: ufl.Form,
+    *,
+    bcs: Sequence[Any] | None = None,
+    mat_type: str = "aijcusparse",
+    diagonal: float = 1.0,
+    near_nullspace: Sequence[Any] | None = None,
+) -> Any:
+    """Assemble a coarse-level bilinear form on CPU via DOLFINx and convert to GPU PETSc ``Mat``.
+
+    Produces a PETSc ``MATAIJCUSPARSE`` (serial ``seqaijcusparse`` or MPI ``mpiaijcusparse``)
+    matrix with symmetric Dirichlet BC elimination matching ``MatShell`` and ``PTransferMat``,
+    ready for GPU-resident ``PCGAMG`` / ``PCHYPRE`` / direct coarse solves inside ``PMultigrid``.
+    """
+    from dolfinx import fem
+    from dolfinx.fem import petsc as fem_petsc
+
+    PETSc = _import_petsc()
+    a_compiled = fem.form(a_coarse)
+    bc_list = list(bcs) if bcs is not None else []
+    A = fem_petsc.assemble_matrix(a_compiled, bcs=bc_list, diag=diagonal)
+    A.assemble()
+    bs = int(A.getBlockSize())
+    if mat_type:
+        A.convert(mat_type)
+        if bs > 1 and int(A.getBlockSize()) != bs:
+            A.setBlockSize(bs)
+
+    if near_nullspace:
+        raw_vecs = [function_to_cuda_vec(fn) for fn in near_nullspace]
+        ortho: list[Any] = []
+        ns: Any | None = None
+        try:
+            ortho = _orthonormalize_cuda_vecs(raw_vecs)
+            comm = A.getComm()
+            ns = PETSc.NullSpace().create(constant=False, vectors=ortho, comm=comm)
+            A.setNearNullSpace(ns)
+        finally:
+            if ns is not None:
+                ns.destroy()
+            for v in ortho:
+                v.destroy()
+            for v in raw_vecs:
+                v.destroy()
+
+    return A
+
+
 def p_multigrid(
     a_levels: Sequence[ufl.Form],
     spaces: Sequence[Any],
@@ -1369,13 +1417,37 @@ def p_multigrid(
     bcs: Sequence[Sequence[Any] | None] | None = None,
     cell_tags: Any | None = None,
     facet_tags: Any | None = None,
+    assemble_coarse: bool = False,
+    coarse_mat: Any | None = None,
+    coarse_mat_type: str = "aijcusparse",
+    coarse_near_nullspace: Sequence[Any] | None = None,
+    fine_shell: MatShell | None = None,
+    owns_fine_shell: bool = False,
     smoother_its: int = 2,
+    smoother_type: str = "chebyshev",
+    smoother_pc_type: str = "jacobi",
+    coarse_ksp_type: str | None = None,
+    coarse_pc_type: str | None = None,
+    coarse_rtol: float = 1e-6,
     coarse_max_it: int = 100,
+    cycle_type: str = "v",
+    mg_type: str = "multiplicative",
+    options_prefix: str | None = None,
+    petsc_options: Mapping[str, Any] | None = None,
+    max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
+    warn_on_spills: bool = True,
     device_id: int | None = None,
 ) -> PMultigrid:
-    """Build a GPU matrix-free ``PMultigrid`` hierarchy from coarse-to-fine DOLFINx spaces."""
-    if len(a_levels) < 2 or len(a_levels) != len(spaces):
+    """Build a GPU ``PMultigrid`` hierarchy from coarse-to-fine DOLFINx spaces.
+
+    By default (``assemble_coarse=False``), all levels remain pure matrix-free. Set
+    ``assemble_coarse=True`` to assemble the coarsest ``p=1`` operator into a GPU-resident
+    ``MATAIJCUSPARSE`` matrix via :func:`assemble_coarse_matrix` (defaulting the coarse
+    solver to ``preonly`` + ``PCGAMG``).
+    """
+    n_levels = len(a_levels)
+    if n_levels < 2 or n_levels != len(spaces):
         raise ValueError("p_multigrid requires at least 2 matching (a_levels, spaces) entries.")
     if bcs is not None and len(bcs) != len(spaces):
         raise ValueError(f"Expected {len(spaces)} per-level BC lists, got {len(bcs)}.")
@@ -1384,28 +1456,87 @@ def p_multigrid(
     np_dtype = np.float32 if st == "float32" else np.float64
     comm = getattr(spaces[-1].mesh, "comm", None)
 
-    meshes: list[MeshGPU] = []
+    owned_meshes: list[MeshGPU] = []
     levels: list[tuple[ufl.Form, MeshGPU, Any]] = []
+    level_coeff_arrays: list[dict[Any, npt.NDArray[Any]] | None] = []
+    level_coeff_dofmaps: list[dict[Any, npt.NDArray[np.int32]] | None] = []
+    level_constants: list[dict[Any, Any] | None] = []
+    assembled_coarse: Any | None = None
+
     try:
         for lvl, (a_l, V_l) in enumerate(zip(a_levels, spaces, strict=True)):
-            info_l = extract_form_data(
-                a_l, V=V_l, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
-            )
             bcs_l = bcs[lvl] if bcs is not None else None
-            m_l = _mesh_for_extracted(V_l, info_l, bcs=bcs_l, scalar_type=st, device_id=device_id)
-            meshes.append(m_l)
+            if lvl == n_levels - 1 and fine_shell is not None:
+                m_l = fine_shell.mesh
+                level_coeff_arrays.append(None)
+                level_coeff_dofmaps.append(None)
+                level_constants.append(None)
+            else:
+                info_l = extract_form_data(
+                    a_l, V=V_l, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+                )
+                m_l = _mesh_for_extracted(
+                    V_l, info_l, bcs=bcs_l, scalar_type=st, device_id=device_id
+                )
+                owned_meshes.append(m_l)
+                level_coeff_arrays.append(info_l.coeff_arrays or None)
+                level_coeff_dofmaps.append(info_l.coeff_dofmaps or None)
+                level_constants.append(info_l.constants_map or None)
             levels.append((a_l, m_l, V_l.ufl_element()))
+
+        owns_coarse = False
+        effective_coarse = coarse_mat
+        if assemble_coarse and effective_coarse is None:
+            assembled_coarse = assemble_coarse_matrix(
+                a_levels[0],
+                bcs=bcs[0] if bcs is not None else None,
+                mat_type=coarse_mat_type,
+                near_nullspace=coarse_near_nullspace,
+            )
+            effective_coarse = assembled_coarse
+            owns_coarse = True
+
         pmg = PMultigrid(
             levels,
             comm=comm,
+            coarse_mat=effective_coarse,
+            owns_coarse_mat=owns_coarse,
+            fine_shell=fine_shell,
+            owns_fine_shell=owns_fine_shell,
+            level_coeff_arrays=level_coeff_arrays,
+            level_coeff_dofmaps=level_coeff_dofmaps,
+            level_constants=level_constants,
             smoother_its=smoother_its,
+            smoother_type=smoother_type,
+            smoother_pc_type=smoother_pc_type,
+            coarse_ksp_type=coarse_ksp_type,
+            coarse_pc_type=coarse_pc_type,
+            coarse_rtol=coarse_rtol,
             coarse_max_it=coarse_max_it,
+            cycle_type=cycle_type,
+            mg_type=mg_type,
+            options_prefix=options_prefix,
+            petsc_options=petsc_options,
+            max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
         )
+        # Ownership of assembled_coarse transferred to pmg
+        assembled_coarse = None
+
+        if coarse_near_nullspace and coarse_mat is not None:
+            raw_vecs = [function_to_cuda_vec(fn) for fn in coarse_near_nullspace]
+            try:
+                pmg.set_coarse_near_nullspace(raw_vecs)
+            finally:
+                for v in raw_vecs:
+                    v.destroy()
     except Exception:
-        for m in meshes:
+        if assembled_coarse is not None:
+            assembled_coarse.destroy()
+        for m in owned_meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(pmg, meshes)
+    _attach_owned_meshes(pmg, owned_meshes)
     return pmg

@@ -1051,3 +1051,112 @@ def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
                 u_vec.destroy()
         """,
     )
+
+
+@pytest.mark.dolfinx
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
+    """Verify 2-GPU MPI assembled p=1 MATAIJCUSPARSE+PCGAMG PMultigrid and Stokes fieldsplit."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_scalable_pmultigrid_and_stokes",
+        """
+        from __future__ import annotations
+
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+
+        import cufem.dolfinx as cdx
+        import examples.stokes as ex_stokes
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions(cache_dir=Path(sys.argv[1]), use_cache=True)
+
+        # Part A: 3D Q1->Q2 Poisson with assembled mpiaijcusparse + PCGAMG
+        msh3 = mesh.create_unit_cube(comm, 4, 4, 4, mesh.CellType.hexahedron)
+        msh3.topology.create_connectivity(2, 3)
+        V1 = fem.functionspace(msh3, ("Lagrange", 1))
+        V2 = fem.functionspace(msh3, ("Lagrange", 2))
+        n_q2 = int(V2.dofmap.index_map.size_local)
+        bd_f3 = mesh.locate_entities_boundary(
+            msh3,
+            2,
+            lambda x: np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+            | np.isclose(x[2], 0.0)
+            | np.isclose(x[2], 1.0),
+        )
+        a_levels = []
+        bcs_levels = []
+        for V_l in (V1, V2):
+            ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+            a_levels.append(ufl.inner(ufl.grad(ul), ufl.grad(vl)) * ufl.dx)
+            dofs_l = fem.locate_dofs_topological(V_l, 2, bd_f3)
+            bcs_levels.append([fem.dirichletbc(np.float64(0.0), dofs_l, V_l)])
+        L3 = 1.0 * ufl.TestFunction(V2) * ufl.dx
+        u3_ref = fem_petsc.LinearProblem(
+            a_levels[-1],
+            L3,
+            bcs=bcs_levels[-1],
+            petsc_options={"ksp_type": "cg", "pc_type": "gamg", "ksp_rtol": 1e-12},
+            petsc_options_prefix="ref_mpi_pmg_gamg_",
+        ).solve()
+
+        with cdx.p_multigrid(
+            a_levels,
+            [V1, V2],
+            bcs=bcs_levels,
+            assemble_coarse=True,
+            coarse_pc_type="gamg",
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as pmg:
+            assert "cusparse" in str(pmg.coarse_mat.getType()).lower()
+            b_vec = cdx.assemble_vector(
+                L3, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
+            )
+            x_vec, _ = pmg.fine_shell.create_vecs()
+            ksp = pmg.create_ksp(ksp_type="cg", rtol=1e-11, atol=1e-14, max_it=100)
+            try:
+                ksp.solve(b_vec, x_vec)
+                assert ksp.getConvergedReason() > 0
+                u3_gpu = fem.Function(V2)
+                cdx.cuda_vec_to_function(x_vec, u3_gpu)
+            finally:
+                ksp.destroy()
+                x_vec.destroy()
+                b_vec.destroy()
+
+        diff3 = u3_gpu.x.array[:n_q2] - u3_ref.x.array[:n_q2]
+        ref3 = u3_ref.x.array[:n_q2]
+        rel3 = np.sqrt(comm.allreduce(float(np.dot(diff3, diff3)), op=MPI.SUM)) / max(
+            np.sqrt(comm.allreduce(float(np.dot(ref3, ref3)), op=MPI.SUM)), 1e-30
+        )
+        assert rel3 < 1e-9, f"MPI scalable PMG rel_err={rel3:.3e}"
+
+        # Part B: 2D Taylor-Hood Stokes with PMultigrid+PCGAMG on FieldSplit velocity block
+        r_s = ex_stokes.run(
+            dim=2,
+            n=8,
+            degree=2,
+            backend="both",
+            pc="pmg",
+            compile_options=opts,
+            warn_on_spills=False,
+        )
+        assert r_s["cufem"]["converged_reason"] > 0
+        assert r_s["u_rel_err"] < 1e-8
+        assert r_s["p_rel_err"] < 1e-7
+        """,
+    )

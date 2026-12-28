@@ -15,6 +15,7 @@ from cufem.petsc._halo import HaloExchange
 from cufem.petsc.vec_interop import (
     _import_petsc,
     get_petsc_stream,
+    mpi_compile_guard,
     petsc_scalar_type,
     validate_cuda_vec,
 )
@@ -192,14 +193,21 @@ class BlockJacobiPC:
         self._state_vec_getter = state_vec_getter
         self._dynamic_vecs_getter = dynamic_vecs_getter
 
-        self.block_diag_op: MatrixFreeOperator = compile_form(
-            bilinear_form,
-            mode="block_diagonal",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+        def _compile_bdiag() -> MatrixFreeOperator:
+            return compile_form(
+                bilinear_form,
+                mode="block_diagonal",
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
+
+        self.block_diag_op: MatrixFreeOperator = (
+            mpi_compile_guard(self.comm, _compile_bdiag)
+            if self.comm is not None
+            else _compile_bdiag()
         )
 
         # Map original-form or pre-mapped coefficient buffers/dofmaps
@@ -229,21 +237,32 @@ class BlockJacobiPC:
 
         # Compile batched invert & apply kernels
         src = _generate_block_jacobi_kernels(b, scalar_type)
-        self._invert_ker = compile_cuda_kernel(
-            src,
-            f"cufc_invert_nodal_blocks_b{b}",
-            options=compile_options,
-            device_id=mesh.device_id,
-            block_size=128,
-            warn_on_spills=False,
+
+        def _compile_inv() -> Any:
+            return compile_cuda_kernel(
+                src,
+                f"cufc_invert_nodal_blocks_b{b}",
+                options=compile_options,
+                device_id=mesh.device_id,
+                block_size=128,
+                warn_on_spills=False,
+            )
+
+        def _compile_app() -> Any:
+            return compile_cuda_kernel(
+                src,
+                f"cufc_apply_nodal_blocks_b{b}",
+                options=compile_options,
+                device_id=mesh.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            )
+
+        self._invert_ker = (
+            mpi_compile_guard(self.comm, _compile_inv) if self.comm is not None else _compile_inv()
         )
-        self._apply_ker = compile_cuda_kernel(
-            src,
-            f"cufc_apply_nodal_blocks_b{b}",
-            options=compile_options,
-            device_id=mesh.device_id,
-            block_size=256,
-            warn_on_spills=False,
+        self._apply_ker = (
+            mpi_compile_guard(self.comm, _compile_app) if self.comm is not None else _compile_app()
         )
         self._inv_cfg = self._invert_ker.get_launch_config((n_sc_owned + 127) // 128, 128)
         self._app_cfg = self._apply_ker.get_launch_config((n_sc_owned + 255) // 256, 256)

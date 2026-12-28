@@ -17,7 +17,7 @@
   - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P_form`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
   - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with optional `P_form`/`p_shell`, `set_nullspace()`/`set_near_nullspace()`, and MPI-collective GPU `lift_rhs`)
-  - `PMultigrid` (matrix-free $p$-multigrid with multi-GPU prolongation/restriction) & `CapturedOperatorGraph` (CUDA Graphs)
+  - `PMultigrid` (scalable $p$-multigrid with optional `MATAIJCUSPARSE` + `PCGAMG` coarse solves, `BlockJacobiPC` smoothers, non-SPD `FGMRES`/`GMRES`, `fine_shell` reuse, and `PCFIELDSPLIT` integration) & `CapturedOperatorGraph` (CUDA Graphs)
 
 ## Installation (`uv`)
 
@@ -181,7 +181,7 @@ If you use `cufem` in your research, please cite it using [CITATION.cff](CITATIO
   author  = {Wilund, Jonatan},
   title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
   url     = {https://github.com/jonatanwilund/cufem},
-  version = {0.4.6},
+  version = {0.4.7},
   year    = {2026}
 }
 ```

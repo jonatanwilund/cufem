@@ -141,6 +141,13 @@ def build_problem(
         "dx": dx,
         "ds": ds,
         "bcs": bcs,
+        "cell_tags": cell_tags,
+        "facet_tags": facet_tags,
+        "kappa": kappa,
+        "beta": beta,
+        "robin_alpha": robin_alpha,
+        "dir_facets": dir_facets,
+        "fdim": fdim,
         "dim": dim,
         "degree": degree,
         "cell_type": ct_name,
@@ -156,29 +163,85 @@ def _functional(u_sol: Any, dx: Any, ds: Any) -> ufl.Form:
 def solve_cufem(
     problem: dict[str, Any],
     *,
+    pc: str = "jacobi",
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Solve the problem GPU-resident using ``cufem.dolfinx.LinearProblem``."""
+    import contextlib
+
     import cufem.dolfinx as cdx
+
+    if pc not in ("jacobi", "pmg"):
+        raise ValueError(f"Invalid pc={pc!r}; choose 'jacobi' or 'pmg'.")
+    degree = int(problem["degree"])
+    if pc == "pmg" and degree < 2:
+        raise ValueError("p-multigrid (--pc pmg) requires --degree >= 2.")
 
     V = problem["V"]
     u_gpu = fem.Function(V, name="u")
+    ksp_opts: dict[str, Any] = (
+        {"ksp_type": "fgmres", "ksp_rtol": 1e-12, "ksp_max_it": 500}
+        if pc == "pmg"
+        else {"ksp_type": "bcgs", "pc_type": "jacobi", "ksp_rtol": 1e-12, "ksp_max_it": 2000}
+    )
     t0 = time.perf_counter()
-    with cdx.LinearProblem(
-        problem["a"],
-        problem["L"],
-        bcs=problem["bcs"],
-        u=u_gpu,
-        petsc_options={
-            "ksp_type": "bcgs",
-            "pc_type": "jacobi",
-            "ksp_rtol": 1e-12,
-            "ksp_max_it": 2000,
-        },
-        compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
-    ) as prob:
+    with (
+        contextlib.ExitStack() as stack,
+        cdx.LinearProblem(
+            problem["a"],
+            problem["L"],
+            bcs=problem["bcs"],
+            u=u_gpu,
+            petsc_options=ksp_opts,
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        ) as prob,
+    ):
+        if pc == "pmg":
+            msh = problem["msh"]
+            dx, ds = problem["dx"], problem["ds"]
+            kappa, beta, robin_alpha = problem["kappa"], problem["beta"], problem["robin_alpha"]
+            dir_facets, fdim = problem["dir_facets"], problem["fdim"]
+            degrees = [1, degree] if degree <= 3 else [1, 2, degree]
+            spaces = []
+            a_levels = []
+            bcs_levels = []
+            for p_lvl in degrees:
+                if p_lvl == degree:
+                    V_l = V
+                    a_l = problem["a"]
+                    bcs_l = problem["bcs"]
+                else:
+                    V_l = fem.functionspace(msh, ("Lagrange", p_lvl))
+                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+                    a_l = (
+                        kappa * ufl.inner(ufl.grad(ul), ufl.grad(vl)) * dx(1)
+                        + 2.0 * kappa * ufl.inner(ufl.grad(ul), ufl.grad(vl)) * dx(2)
+                        + ufl.dot(beta, ufl.grad(ul)) * vl * dx
+                        + robin_alpha * ul * vl * ds(10)
+                    )
+                    dofs_l = fem.locate_dofs_topological(V_l, fdim, dir_facets)
+                    bcs_l = [fem.dirichletbc(np.float64(0.0), dofs_l, V_l)]
+                spaces.append(V_l)
+                a_levels.append(a_l)
+                bcs_levels.append(bcs_l)
+            pmg = stack.enter_context(
+                cdx.p_multigrid(
+                    a_levels,
+                    spaces,
+                    bcs=bcs_levels,
+                    cell_tags=problem["cell_tags"],
+                    facet_tags=problem["facet_tags"],
+                    fine_shell=prob.shell,
+                    assemble_coarse=True,
+                    smoother_type="gmres",
+                    coarse_pc_type="gamg",
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+            )
+            pmg.configure_pc(prob.ksp.getPC())
         t_compile = time.perf_counter() - t0
         t1 = time.perf_counter()
         prob.solve()
@@ -199,6 +262,7 @@ def solve_cufem(
         "its": its,
         "converged_reason": reason,
         "scalar": j_gpu,
+        "pc": pc,
     }
 
 
@@ -243,6 +307,7 @@ def run(
     degree: int = 2,
     cell_type: str | None = None,
     backend: str = "cufem",
+    pc: str = "jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
@@ -261,7 +326,7 @@ def run(
 
     if backend in ("cufem", "both"):
         u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
+            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
         )
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
@@ -318,6 +383,12 @@ def main() -> None:
         help="Solver backend to run",
     )
     parser.add_argument(
+        "--pc",
+        choices=("jacobi", "pmg"),
+        default="jacobi",
+        help="cufem preconditioner ('jacobi' or scalable 'pmg' p-multigrid with PCGAMG coarse)",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -331,6 +402,7 @@ def main() -> None:
         degree=args.degree,
         cell_type=args.cell_type,
         backend=args.backend,
+        pc=args.pc,
         output=args.output,
     )
     comm = MPI.COMM_WORLD
@@ -341,8 +413,9 @@ def main() -> None:
         )
         if res["cufem"] is not None:
             ci = res["cufem"]
+            ksp_label = "FGMRES+PMG" if ci.get("pc") == "pmg" else "BCGS"
             print(
-                f"  cufem:   reason={ci['converged_reason']}, BCGS its={ci['its']}, "
+                f"  cufem:   reason={ci['converged_reason']}, {ksp_label} its={ci['its']}, "
                 f"compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s, J={ci['scalar']:.12e}"
             )
         if res["dolfinx"] is not None:
