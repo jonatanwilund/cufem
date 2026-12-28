@@ -142,6 +142,9 @@ def build_problem(
         "V_u": V_u,
         "V_p": V_p,
         "bcs_u": bcs_u,
+        "lid_facets": lid_facets,
+        "wall_facets": wall_facets,
+        "fdim": fdim,
         "dim": dim,
         "degree": degree,
         "cell_type": ct_name,
@@ -155,18 +158,27 @@ def build_problem(
 def solve_cufem(
     problem: dict[str, Any],
     *,
+    pc: str = "jacobi",
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Solve Stokes GPU-resident via ``BlockMatShell`` + ``MINRES`` + ``PCFIELDSPLIT``."""
+    import contextlib
+
     from petsc4py import PETSc
 
     import cufem.dolfinx as cdx
+    from cufem.petsc import set_pc_jacobi_fix_diagonal
+
+    if pc not in ("jacobi", "pmg"):
+        raise ValueError(f"Invalid pc={pc!r}; choose 'jacobi' or 'pmg'.")
 
     msh = problem["msh"]
     V_u = problem["V_u"]
     V_p = problem["V_p"]
     comm = msh.comm
+    dim = int(problem["dim"])
+    degree = int(problem["degree"])
 
     W = ufl.FunctionSpace(
         msh.ufl_domain(),
@@ -183,14 +195,17 @@ def solve_cufem(
     p_gpu = fem.Function(V_p, name="p")
 
     t0 = time.perf_counter()
-    with cdx.block_mat_shell(
-        a_stokes,
-        [V_u, V_p],
-        P=P_stokes,
-        bcs=[problem["bcs_u"], []],
-        compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
-    ) as bshell:
+    with (
+        contextlib.ExitStack() as stack,
+        cdx.block_mat_shell(
+            a_stokes,
+            [V_u, V_p],
+            P=P_stokes,
+            bcs=[problem["bcs_u"], []],
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        ) as bshell,
+    ):
         ns_vec = bshell.create_nest_vec()
         b_nest = bshell.create_nest_vec()
         x_nest = bshell.create_nest_vec()
@@ -205,18 +220,57 @@ def solve_cufem(
             ksp.setOperators(bshell.mat, bshell.p_mat)
             ksp.setType("minres")
             ksp.setTolerances(rtol=1e-11, atol=1e-13, max_it=500)
-            pc = ksp.getPC()
-            pc.setType("fieldsplit")
+            ksp_pc = ksp.getPC()
+            ksp_pc.setType("fieldsplit")
             is_u, is_p = bshell.get_fieldsplit_is()
-            pc.setFieldSplitIS(("u", is_u), ("p", is_p))
-            pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
-            pc.setUp()
-            sub_u, sub_p = pc.getFieldSplitSubKSP()
-            sub_u.setType("cg")
-            sub_u.getPC().setType("jacobi")
-            sub_u.setTolerances(rtol=1e-7)
+            ksp_pc.setFieldSplitIS(("u", is_u), ("p", is_p))
+            ksp_pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
+            if pc == "pmg":
+                assert bshell.p_shell is not None
+                u_fine_shell = bshell.p_shell.sub_shells[0][0]
+                assert u_fine_shell is not None
+                all_bdry = np.concatenate([problem["lid_facets"], problem["wall_facets"]])
+                fdim = problem["fdim"]
+                u_zero = np.zeros(dim, dtype=np.float64)
+                degrees = [1, degree] if degree <= 3 else [1, 2, degree]
+                u_spaces = []
+                a_u_levels = []
+                bcs_u_levels = []
+                for p_lvl in degrees:
+                    V_l = (
+                        V_u
+                        if p_lvl == degree
+                        else fem.functionspace(msh, ("Lagrange", p_lvl, (dim,)))
+                    )
+                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+                    a_u_levels.append(ufl.inner(ufl.grad(ul), ufl.grad(vl)) * ufl.dx)
+                    dofs_l = fem.locate_dofs_topological(V_l, fdim, all_bdry)
+                    bcs_u_levels.append([fem.dirichletbc(u_zero, dofs_l, V_l)])
+                    u_spaces.append(V_l)
+                pmg_u = stack.enter_context(
+                    cdx.p_multigrid(
+                        a_u_levels,
+                        u_spaces,
+                        bcs=bcs_u_levels,
+                        fine_shell=u_fine_shell,
+                        assemble_coarse=True,
+                        coarse_pc_type="gamg",
+                        compile_options=compile_options,
+                        warn_on_spills=warn_on_spills,
+                    )
+                )
+                pmg_u.attach_to_fieldsplit(ksp_pc, split=0, sub_ksp_type="preonly")
+                _, sub_p = ksp_pc.getFieldSplitSubKSP()
+            else:
+                ksp_pc.setUp()
+                sub_u, sub_p = ksp_pc.getFieldSplitSubKSP()
+                sub_u.setType("cg")
+                sub_u.getPC().setType("jacobi")
+                set_pc_jacobi_fix_diagonal(sub_u.getPC(), False)
+                sub_u.setTolerances(rtol=1e-7)
             sub_p.setType("cg")
             sub_p.getPC().setType("jacobi")
+            set_pc_jacobi_fix_diagonal(sub_p.getPC(), False)
             sub_p.setTolerances(rtol=1e-7)
             t_compile = time.perf_counter() - t0
 
@@ -244,6 +298,7 @@ def solve_cufem(
         "compile_s": t_compile,
         "its": its,
         "converged_reason": reason,
+        "pc": pc,
     }
 
 
@@ -334,6 +389,7 @@ def run(
     degree: int = 2,
     cell_type: str | None = None,
     backend: str = "cufem",
+    pc: str = "jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
@@ -352,7 +408,7 @@ def run(
 
     if backend in ("cufem", "both"):
         u_gpu, p_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
+            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
         )
     if backend in ("dolfinx", "both"):
         u_ref, p_ref, dolfinx_info = solve_dolfinx(problem)
@@ -418,6 +474,12 @@ def main() -> None:
         help="Solver backend to run",
     )
     parser.add_argument(
+        "--pc",
+        choices=("jacobi", "pmg"),
+        default="jacobi",
+        help="cufem velocity-block preconditioner ('jacobi' or scalable 'pmg' with PCGAMG)",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -431,6 +493,7 @@ def main() -> None:
         degree=args.degree,
         cell_type=args.cell_type,
         backend=args.backend,
+        pc=args.pc,
         output=args.output,
     )
     comm = MPI.COMM_WORLD
@@ -443,8 +506,8 @@ def main() -> None:
         if res["cufem"] is not None:
             ci = res["cufem"]
             print(
-                f"  cufem:   reason={ci['converged_reason']}, MINRES its={ci['its']}, "
-                f"compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s"
+                f"  cufem:   reason={ci['converged_reason']}, MINRES+{ci.get('pc', 'jacobi')} "
+                f"its={ci['its']}, compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s"
             )
         if res["dolfinx"] is not None:
             di = res["dolfinx"]

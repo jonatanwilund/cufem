@@ -1076,3 +1076,115 @@ def test_dolfinx_equivalence_ufl_variable_and_diff(tmp_path: Path) -> None:
     ref_v.solve()
     assert ref_v.solver.getConvergedReason() > 0
     np.testing.assert_allclose(w_gpu.x.array, w_ref.x.array, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs(tmp_path: Path) -> None:
+    """Verify assembled MATAIJCUSPARSE + PCGAMG coarse h-independence and coeff forwarding."""
+    opts = CompileOptions(cache_dir=tmp_path)
+
+    # Part A: 3D Q2 Poisson h-independence (n=4 vs n=8) with variable DG0 coeff & Constant
+    its_by_n: dict[int, int] = {}
+    for n in (4, 8):
+        msh3 = mesh.create_unit_cube(MPI.COMM_SELF, n, n, n, mesh.CellType.hexahedron)
+        msh3.topology.create_connectivity(2, 3)
+        W0 = fem.functionspace(msh3, ("DG", 0))
+        kappa = fem.Function(W0)
+        kappa.interpolate(lambda x: 1.0 + 0.5 * x[0] + 0.25 * x[1])
+        alpha_c = fem.Constant(msh3, np.float64(0.2))
+        bd_f = mesh.locate_entities_boundary(
+            msh3,
+            2,
+            lambda x: np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+            | np.isclose(x[2], 0.0)
+            | np.isclose(x[2], 1.0),
+        )
+        V1 = fem.functionspace(msh3, ("Lagrange", 1))
+        V2 = fem.functionspace(msh3, ("Lagrange", 2))
+        a_levels = []
+        bcs_levels = []
+        for V_l in (V1, V2):
+            ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+            a_levels.append(
+                (kappa * ufl.inner(ufl.grad(ul), ufl.grad(vl)) + alpha_c * ul * vl) * ufl.dx
+            )
+            dofs_l = fem.locate_dofs_topological(V_l, 2, bd_f)
+            bcs_levels.append([fem.dirichletbc(np.float64(0.0), dofs_l, V_l)])
+        L2 = 1.0 * ufl.TestFunction(V2) * ufl.dx
+
+        u_ref = fem_petsc.LinearProblem(
+            a_levels[-1],
+            L2,
+            bcs=bcs_levels[-1],
+            petsc_options={"ksp_type": "cg", "pc_type": "gamg", "ksp_rtol": 1e-12},
+            petsc_options_prefix=f"ref_pmg_gamg_{n}_",
+        ).solve()
+
+        with cdx.p_multigrid(
+            a_levels,
+            [V1, V2],
+            bcs=bcs_levels,
+            assemble_coarse=True,
+            coarse_pc_type="gamg",
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as pmg:
+            assert "cusparse" in str(pmg.coarse_mat.getType()).lower()
+            b_vec = cdx.assemble_vector(
+                L2, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
+            )
+            x_vec, _ = pmg.fine_shell.create_vecs()
+            ksp = pmg.create_ksp(ksp_type="cg", rtol=1e-10, atol=1e-13, max_it=100)
+            try:
+                ksp.solve(b_vec, x_vec)
+                assert ksp.getConvergedReason() > 0
+                its_by_n[n] = int(ksp.getIterationNumber())
+                u_gpu = fem.Function(V2)
+                cdx.cuda_vec_to_function(x_vec, u_gpu)
+            finally:
+                ksp.destroy()
+                x_vec.destroy()
+                b_vec.destroy()
+
+        np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-9, atol=1e-10)
+
+    assert its_by_n[8] <= its_by_n[4] + 3, (
+        f"Expected h-independent CG+PMG+GAMG iterations, got n=4:{its_by_n[4]}, n=8:{its_by_n[8]}"
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_examples_pmg_mode(tmp_path: Path) -> None:
+    """Verify --pc pmg across poisson (non-SPD), linear_elasticity (BlockJacobi), and stokes."""
+    import examples.linear_elasticity as ex_elast
+    import examples.poisson as ex_pois
+    import examples.stokes as ex_stokes
+
+    opts = CompileOptions(cache_dir=tmp_path)
+
+    r_p = ex_pois.run(
+        dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
+    )
+    assert r_p["cufem"]["converged_reason"] > 0
+    assert r_p["rel_err"] < 1e-10
+
+    r_e = ex_elast.run(
+        n=3, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
+    )
+    assert r_e["cufem"]["converged_reason"] > 0
+    assert r_e["rel_err"] < 1e-10
+    assert r_e["energy_rel_err"] < 1e-10
+
+    r_s = ex_stokes.run(
+        dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
+    )
+    assert r_s["cufem"]["converged_reason"] > 0
+    assert r_s["u_rel_err"] < 1e-8
+    assert r_s["p_rel_err"] < 1e-7

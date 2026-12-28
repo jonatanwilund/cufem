@@ -105,6 +105,8 @@ def build_problem(
         "a": a,
         "L": L,
         "bcs": bcs,
+        "clamp_facets": clamp_facets,
+        "fdim": fdim,
         "mu": mu,
         "lam": lam,
         "degree": degree,
@@ -118,27 +120,112 @@ def _energy_form(u_sol: Any, mu: float, lam: float) -> ufl.Form:
     return 0.5 * ufl.inner(_stress(u_sol, mu, lam), ufl.grad(u_sol)) * ufl.dx
 
 
+def _rigid_body_modes_3d(V: Any) -> list[Any]:
+    modes = []
+    for k in range(3):
+        fn = fem.Function(V)
+
+        def _trans(x: Any, _k: int = k) -> Any:
+            out = np.zeros((3, x.shape[1]), dtype=np.float64)
+            out[_k] = 1.0
+            return out
+
+        fn.interpolate(_trans)
+        modes.append(fn)
+    rot_specs = (
+        lambda x: np.vstack([np.zeros_like(x[0]), -x[2], x[1]]),
+        lambda x: np.vstack([x[2], np.zeros_like(x[0]), -x[0]]),
+        lambda x: np.vstack([-x[1], x[0], np.zeros_like(x[0])]),
+    )
+    for fn_expr in rot_specs:
+        fn = fem.Function(V)
+        fn.interpolate(fn_expr)
+        modes.append(fn)
+    return modes
+
+
 def solve_cufem(
     problem: dict[str, Any],
     *,
+    pc: str = "block_jacobi",
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
-    """Solve 3D linear elasticity GPU-resident using CG + ``BlockJacobiPC``."""
+    """Solve 3D linear elasticity GPU-resident using CG + BlockJacobiPC, Jacobi, or PMG."""
+    import contextlib
+
     import cufem.dolfinx as cdx
 
+    if pc not in ("block_jacobi", "jacobi", "pmg"):
+        raise ValueError(f"Invalid pc={pc!r}; choose 'block_jacobi', 'jacobi', or 'pmg'.")
+    degree = int(problem["degree"])
+    if pc == "pmg" and degree < 2:
+        raise ValueError("p-multigrid (--pc pmg) requires --degree >= 2.")
+
     u_gpu = fem.Function(problem["V"], name="u")
+    ksp_opts: dict[str, Any] = {
+        "ksp_type": "cg",
+        "ksp_rtol": 1e-12,
+        "ksp_atol": 1e-14,
+        "ksp_max_it": 2000,
+    }
+    if pc == "jacobi":
+        ksp_opts["pc_type"] = "jacobi"
+
     t0 = time.perf_counter()
-    with cdx.LinearProblem(
-        problem["a"],
-        problem["L"],
-        bcs=problem["bcs"],
-        u=u_gpu,
-        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14, "ksp_max_it": 2000},
-        compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
-    ) as prob:
-        prob.shell.attach_block_jacobi(prob.ksp.getPC())
+    with (
+        contextlib.ExitStack() as stack,
+        cdx.LinearProblem(
+            problem["a"],
+            problem["L"],
+            bcs=problem["bcs"],
+            u=u_gpu,
+            petsc_options=ksp_opts,
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        ) as prob,
+    ):
+        if pc == "block_jacobi":
+            prob.shell.attach_block_jacobi(prob.ksp.getPC())
+        elif pc == "pmg":
+            msh = problem["msh"]
+            mu, lam = problem["mu"], problem["lam"]
+            clamp_facets, fdim = problem["clamp_facets"], problem["fdim"]
+            degrees = [1, degree] if degree <= 3 else [1, 2, degree]
+            spaces = []
+            a_levels = []
+            bcs_levels = []
+            u_zero = np.zeros(3, dtype=np.float64)
+            for p_lvl in degrees:
+                if p_lvl == degree:
+                    V_l = problem["V"]
+                    a_l = problem["a"]
+                    bcs_l = problem["bcs"]
+                else:
+                    V_l = fem.functionspace(msh, ("Lagrange", p_lvl, (3,)))
+                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
+                    a_l = ufl.inner(_stress(ul, mu, lam), ufl.grad(vl)) * ufl.dx
+                    dofs_l = fem.locate_dofs_topological(V_l, fdim, clamp_facets)
+                    bcs_l = [fem.dirichletbc(u_zero, dofs_l, V_l)]
+                spaces.append(V_l)
+                a_levels.append(a_l)
+                bcs_levels.append(bcs_l)
+            rbm = _rigid_body_modes_3d(spaces[0])
+            pmg = stack.enter_context(
+                cdx.p_multigrid(
+                    a_levels,
+                    spaces,
+                    bcs=bcs_levels,
+                    fine_shell=prob.shell,
+                    assemble_coarse=True,
+                    smoother_pc_type="block_jacobi",
+                    coarse_pc_type="gamg",
+                    coarse_near_nullspace=rbm,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+            )
+            pmg.configure_pc(prob.ksp.getPC())
         t_compile = time.perf_counter() - t0
         t1 = time.perf_counter()
         prob.solve()
@@ -159,6 +246,7 @@ def solve_cufem(
         "its": its,
         "converged_reason": reason,
         "energy": energy,
+        "pc": pc,
     }
 
 
@@ -204,6 +292,7 @@ def run(
     degree: int = 2,
     cell_type: str = "hexahedron",
     backend: str = "cufem",
+    pc: str = "block_jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
     warn_on_spills: bool = True,
@@ -222,7 +311,7 @@ def run(
 
     if backend in ("cufem", "both"):
         u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
+            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
         )
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
@@ -276,6 +365,12 @@ def main() -> None:
         help="Solver backend to run",
     )
     parser.add_argument(
+        "--pc",
+        choices=("block_jacobi", "jacobi", "pmg"),
+        default="block_jacobi",
+        help="cufem preconditioner ('block_jacobi', 'jacobi', or scalable 'pmg' with PCGAMG)",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -288,6 +383,7 @@ def main() -> None:
         degree=args.degree,
         cell_type=args.cell_type,
         backend=args.backend,
+        pc=args.pc,
         output=args.output,
     )
     comm = MPI.COMM_WORLD
@@ -299,8 +395,8 @@ def main() -> None:
         if res["cufem"] is not None:
             ci = res["cufem"]
             print(
-                f"  cufem:   reason={ci['converged_reason']}, CG its={ci['its']}, "
-                f"compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s, "
+                f"  cufem:   reason={ci['converged_reason']}, CG+{ci.get('pc', 'block_jacobi')} "
+                f"its={ci['its']}, compile={ci['compile_s']:.3f}s, solve={ci['time_s']:.4f}s, "
                 f"E={ci['energy']:.12e}"
             )
         if res["dolfinx"] is not None:

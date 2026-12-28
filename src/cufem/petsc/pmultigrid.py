@@ -1,7 +1,9 @@
-"""Matrix-free GPU p-multigrid (PETSc PCMG) with exact Basix prolongation/restriction."""
+"""GPU-resident p-multigrid (PETSc PCMG) with exact Basix prolongation/restriction."""
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import basix
@@ -25,6 +27,30 @@ from cufem.petsc.vec_interop import (
     set_pc_jacobi_fix_diagonal,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
+
+_PMG_PREFIX_COUNTER = itertools.count(1)
+_CPU_ONLY_MAT_TYPES = frozenset(
+    {"seqaij", "mpiaij", "aij", "seqbaij", "mpibaij", "baij", "seqsbaij", "mpisbaij", "sbaij"}
+)
+
+
+def _orthonormalize_cuda_vecs(vecs: Sequence[Any], *, tol: float = 1e-12) -> list[Any]:
+    """Return a Gram-Schmidt orthonormalized list of duplicated PETSc ``VECCUDA`` vectors."""
+    ortho: list[Any] = []
+    for raw in vecs:
+        v = raw.duplicate()
+        raw.copy(v)
+        for q in ortho:
+            alpha = v.dot(q)
+            if alpha != 0.0:
+                v.axpy(-alpha, q)
+        nrm = float(v.norm())
+        if nrm > tol:
+            v.scale(1.0 / nrm)
+            ortho.append(v)
+        else:
+            v.destroy()
+    return ortho
 
 
 def _generate_p_transfer_source(
@@ -311,101 +337,355 @@ class PTransferMat:
 
 
 class PMultigrid:
-    """100% GPU-resident matrix-free p-multigrid hierarchy wired to PETSc ``PCMG``.
+    """GPU-resident p-multigrid hierarchy wired to PETSc ``PCMG``.
+
+    Supports pure matrix-free coarse solves as well as optional GPU-resident assembled
+    sparse ``p=1`` coarse operators (e.g., ``MATAIJCUSPARSE`` with ``PCGAMG``),
+    reusable ``fine_shell`` operators (e.g., from ``LinearProblem`` or ``BlockMatShell``),
+    per-level coefficients/constants, configurable smoothers (including ``BlockJacobiPC``),
+    and non-SPD outer Krylov solvers.
 
     Parameters
     ----------
     levels:
         Sequence of ``(form, mesh, ufl_element)`` tuples ordered **coarsest to finest**
         (e.g., ``p=1``, ``p=2``, ``p=4``).
+    coarse_mat:
+        Optional pre-assembled GPU-compatible PETSc ``Mat`` (e.g., ``MATAIJCUSPARSE``)
+        replacing the coarsest level matrix-free ``MatShell``.
+    fine_shell:
+        Optional existing ``MatShell`` to reuse on the finest level without recompiling.
     """
 
     def __init__(
         self,
-        levels: list[tuple[ufl.Form, MeshGPU, Any]],
+        levels: Sequence[tuple[ufl.Form, MeshGPU, Any]],
         *,
         comm: Any | None = None,
+        coarse_mat: Any | None = None,
+        owns_coarse_mat: bool = False,
+        fine_shell: MatShell | None = None,
+        owns_fine_shell: bool = False,
+        level_coeff_arrays: Sequence[Mapping[Any, npt.NDArray[Any]] | None] | None = None,
+        level_coeff_dofmaps: Sequence[Mapping[Any, npt.NDArray[np.int32]] | None] | None = None,
+        level_constants: (
+            Sequence[Mapping[Any, Any] | npt.NDArray[Any] | Sequence[float] | None] | None
+        ) = None,
         smoother_its: int = 2,
+        smoother_type: str = "chebyshev",
+        smoother_pc_type: str = "jacobi",
+        coarse_ksp_type: str | None = None,
+        coarse_pc_type: str | None = None,
+        coarse_rtol: float = 1e-6,
         coarse_max_it: int = 100,
+        cycle_type: str = "v",
+        mg_type: str = "multiplicative",
+        options_prefix: str | None = None,
+        petsc_options: Mapping[str, Any] | None = None,
+        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
+        warn_on_spills: bool = True,
     ) -> None:
         PETSc = _import_petsc()
-        if len(levels) < 2:
+        n_levels = len(levels)
+        if n_levels < 2:
             raise ValueError("PMultigrid requires at least 2 polynomial levels.")
-        self.comm = comm if comm is not None else PETSc.COMM_SELF
-        self.smoother_its = smoother_its
-        self.coarse_max_it = coarse_max_it
+        for label, seq in (
+            ("level_coeff_arrays", level_coeff_arrays),
+            ("level_coeff_dofmaps", level_coeff_dofmaps),
+            ("level_constants", level_constants),
+        ):
+            if seq is not None and len(seq) != n_levels:
+                raise ValueError(f"Expected {n_levels} entries for {label}, got {len(seq)}.")
 
-        self.level_shells: list[MatShell] = [
-            MatShell(
-                form,
-                mesh,
-                comm=self.comm,
-                compile_diagonal=True,
-                compile_options=compile_options,
+        if cycle_type.lower() not in ("v", "w"):
+            raise ValueError(f"Unsupported cycle_type={cycle_type!r}; expected 'v' or 'w'.")
+        if mg_type.lower() not in ("multiplicative", "additive", "full", "kaskade"):
+            raise ValueError(
+                f"Unsupported mg_type={mg_type!r}; expected "
+                "'multiplicative', 'additive', 'full', or 'kaskade'."
             )
-            for form, mesh, _ in levels
-        ]
-        self.transfers: list[PTransferMat] = [
-            PTransferMat(
-                levels[i][2],
-                levels[i + 1][2],
-                levels[i][1],
-                levels[i + 1][1],
-                comm=self.comm,
-                compile_options=compile_options,
-            )
-            for i in range(len(levels) - 1)
-        ]
+
+        if coarse_mat is not None:
+            m_type = str(coarse_mat.getType()).lower()
+            if m_type in _CPU_ONLY_MAT_TYPES:
+                raise ValueError(
+                    f"coarse_mat has CPU-only PETSc type {m_type!r}, which cannot interoperate "
+                    "with GPU PTransferMat. Convert it first via coarse_mat.convert('aijcusparse')."
+                )
+            nrows, ncols = coarse_mat.getLocalSize()
+            expected_c = levels[0][1].num_owned_total_dofs
+            if int(nrows) != expected_c or int(ncols) != expected_c:
+                raise ValueError(
+                    f"coarse_mat local size ({nrows}, {ncols}) does not match coarse mesh "
+                    f"owned DOF count ({expected_c})."
+                )
+
+        if fine_shell is not None:
+            fine_mesh = levels[-1][1]
+            if (
+                fine_shell.mesh.num_owned_total_dofs != fine_mesh.num_owned_total_dofs
+                or fine_shell.mesh.block_size != fine_mesh.block_size
+            ):
+                raise ValueError(
+                    "fine_shell mesh does not match finest level mesh dimensions/block_size."
+                )
+
+        self.comm = comm if comm is not None else PETSc.COMM_SELF
+        self._coarse_mat = coarse_mat
+        self._owns_coarse_mat = owns_coarse_mat
+        self.smoother_its = smoother_its
+        self.smoother_type = smoother_type
+        self.smoother_pc_type = smoother_pc_type
+        self.coarse_ksp_type = coarse_ksp_type
+        self.coarse_pc_type = coarse_pc_type
+        self.coarse_rtol = coarse_rtol
+        self.coarse_max_it = coarse_max_it
+        self.cycle_type = cycle_type.lower()
+        self.mg_type = mg_type.lower()
+        self._options_prefix = options_prefix
+        self._petsc_options: dict[str, Any] = dict(petsc_options) if petsc_options else {}
+        self._applied_option_keys: list[str] = []
+        self._nullspaces: list[Any] = []
+        self.level_shells: list[MatShell | None] = []
+        self._owned_shells: list[MatShell] = []
+        self.transfers: list[PTransferMat] = []
         self._destroyed = False
+
+        try:
+            for idx, (form, mesh, _) in enumerate(levels):
+                if idx == 0 and coarse_mat is not None:
+                    self.level_shells.append(None)
+                    continue
+                if idx == n_levels - 1 and fine_shell is not None:
+                    self.level_shells.append(fine_shell)
+                    if owns_fine_shell:
+                        self._owned_shells.append(fine_shell)
+                    continue
+                c_arr = level_coeff_arrays[idx] if level_coeff_arrays is not None else None
+                c_dm = level_coeff_dofmaps[idx] if level_coeff_dofmaps is not None else None
+                consts = level_constants[idx] if level_constants is not None else None
+                sh = MatShell(
+                    form,
+                    mesh,
+                    comm=self.comm,
+                    coeff_arrays=c_arr or None,
+                    coeff_dofmaps=c_dm or None,
+                    constants=consts if consts is not None else None,
+                    compile_diagonal=True,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+                self.level_shells.append(sh)
+                self._owned_shells.append(sh)
+
+            finest = self.level_shells[-1]
+            assert finest is not None
+            self._fine_shell: MatShell = finest
+
+            for i in range(n_levels - 1):
+                self.transfers.append(
+                    PTransferMat(
+                        levels[i][2],
+                        levels[i + 1][2],
+                        levels[i][1],
+                        levels[i + 1][1],
+                        comm=self.comm,
+                        compile_options=compile_options,
+                    )
+                )
+        except Exception:
+            self.destroy()
+            raise
 
     @property
     def fine_shell(self) -> MatShell:
-        return self.level_shells[-1]
+        return self._fine_shell
+
+    @property
+    def coarse_mat(self) -> Any:
+        """Return the coarsest-level PETSc ``Mat`` (assembled or matrix-free)."""
+        if self._coarse_mat is not None:
+            return self._coarse_mat
+        sh0 = self.level_shells[0]
+        assert sh0 is not None
+        return sh0.mat
+
+    def set_coarse_near_nullspace(
+        self,
+        vecs: Sequence[Any],
+        *,
+        constant: bool = False,
+    ) -> Any:
+        """Attach an orthonormalized near-nullspace (e.g., rigid-body modes) to the coarse mat."""
+        PETSc = _import_petsc()
+        ortho = _orthonormalize_cuda_vecs(vecs)
+        try:
+            ns = PETSc.NullSpace().create(constant=constant, vectors=ortho, comm=self.comm)
+        finally:
+            for v in ortho:
+                v.destroy()
+        self.coarse_mat.setNearNullSpace(ns)
+        self._nullspaces.append(ns)
+        return ns
 
     def configure_pc(self, pc: Any) -> None:
-        """Configure a PETSc ``PC`` as a matrix-free GPU ``PCMG`` V-cycle preconditioner."""
+        """Configure a PETSc ``PC`` as a GPU ``PCMG`` hierarchy preconditioner."""
         PETSc = _import_petsc()
         n_levels = len(self.level_shells)
+        mg_type_map = {
+            "multiplicative": PETSc.PC.MGType.MULTIPLICATIVE,
+            "additive": PETSc.PC.MGType.ADDITIVE,
+            "full": PETSc.PC.MGType.FULL,
+            "kaskade": PETSc.PC.MGType.KASKADE,
+        }
+        cycle_map = {
+            "v": PETSc.PC.MGCycleType.V,
+            "w": PETSc.PC.MGCycleType.W,
+        }
+
         pc.setType(PETSc.PC.Type.MG)
         pc.setMGLevels(n_levels)
-        pc.setMGType(PETSc.PC.MGType.MULTIPLICATIVE)
+        pc.setMGType(mg_type_map[self.mg_type])
+        pc.setMGCycleType(cycle_map[self.cycle_type])
 
         for lvl in range(1, n_levels):
             pc.setMGInterpolation(lvl, self.transfers[lvl - 1].mat)
             pc.setMGRestriction(lvl, self.transfers[lvl - 1].mat)
+            sh = self.level_shells[lvl]
+            assert sh is not None
             smoother = pc.getMGSmoother(lvl)
-            smoother.setOperators(self.level_shells[lvl].mat)
-            smoother.setType(PETSc.KSP.Type.CHEBYSHEV)
+            smoother.setOperators(sh.mat, sh.mat)
+            smoother.setType(self.smoother_type)
             smoother.setTolerances(max_it=self.smoother_its)
-            smoother.getPC().setType(PETSc.PC.Type.JACOBI)
-            set_pc_jacobi_fix_diagonal(smoother.getPC(), False)
+            smoother_pc = smoother.getPC()
+            if self.smoother_pc_type.lower() == "block_jacobi" and sh.mesh.block_size > 1:
+                sh.attach_block_jacobi(smoother_pc)
+            else:
+                spc = (
+                    "jacobi"
+                    if self.smoother_pc_type.lower() == "block_jacobi"
+                    else self.smoother_pc_type
+                )
+                smoother_pc.setType(spc)
+                if spc.lower() == "jacobi":
+                    set_pc_jacobi_fix_diagonal(smoother_pc, False)
 
+        c_pc = (
+            self.coarse_pc_type
+            if self.coarse_pc_type is not None
+            else ("gamg" if self._coarse_mat is not None else "jacobi")
+        )
+        c_ksp = (
+            self.coarse_ksp_type
+            if self.coarse_ksp_type is not None
+            else ("preonly" if c_pc.lower() in ("gamg", "hypre", "lu", "cholesky") else "cg")
+        )
         coarse_ksp = pc.getMGCoarseSolve()
-        coarse_ksp.setOperators(self.level_shells[0].mat)
-        coarse_ksp.setType(PETSc.KSP.Type.CG)
-        coarse_ksp.getPC().setType(PETSc.PC.Type.JACOBI)
-        set_pc_jacobi_fix_diagonal(coarse_ksp.getPC(), False)
-        coarse_ksp.setTolerances(rtol=1e-6, max_it=self.coarse_max_it)
+        coarse_ksp.setOperators(self.coarse_mat, self.coarse_mat)
+        coarse_ksp.setType(c_ksp)
+        coarse_pc = coarse_ksp.getPC()
+        sh0 = self.level_shells[0]
+        if c_pc.lower() == "block_jacobi":
+            if sh0 is not None and sh0.mesh.block_size > 1:
+                sh0.attach_block_jacobi(coarse_pc)
+            else:
+                coarse_pc.setType("pbjacobi" if self._coarse_mat is not None else "jacobi")
+                if self._coarse_mat is None:
+                    set_pc_jacobi_fix_diagonal(coarse_pc, False)
+        else:
+            coarse_pc.setType(c_pc)
+            if c_pc.lower() == "jacobi":
+                set_pc_jacobi_fix_diagonal(coarse_pc, False)
+            elif c_pc.lower() == "lu" and comm_size(self.comm) > 1:
+                coarse_pc.setFactorSolverType("mumps")
+        if c_ksp.lower() != "preonly":
+            coarse_ksp.setTolerances(rtol=self.coarse_rtol, max_it=self.coarse_max_it)
 
-    def create_ksp(self, *, rtol: float = 1e-10, max_it: int = 200) -> Any:
-        """Build a GPU-resident PETSc CG KSP preconditioned by this p-multigrid hierarchy."""
+        if self._options_prefix is not None:
+            pc.setOptionsPrefix(self._options_prefix)
+        if self._petsc_options:
+            prefix = pc.getOptionsPrefix() or ""
+            if prefix == "":
+                prefix = f"cufem_pmg_{next(_PMG_PREFIX_COUNTER)}_"
+                pc.setOptionsPrefix(prefix)
+            opts = PETSc.Options()
+            for key, val in self._petsc_options.items():
+                full_key = f"{prefix}{key}"
+                if full_key not in self._applied_option_keys:
+                    self._applied_option_keys.append(full_key)
+                opts[full_key] = "" if (val is None or val is True) else str(val)
+            pc.setFromOptions()
+
+    def attach_to_fieldsplit(
+        self,
+        pc: Any,
+        split: int = 0,
+        *,
+        sub_ksp_type: str = "preonly",
+        rtol: float | None = None,
+        max_it: int | None = None,
+    ) -> Any:
+        """Attach this ``PMultigrid`` PC to a ``PCFIELDSPLIT`` diagonal sub-block."""
+        pc.setUp()
+        sub_ksps = pc.getFieldSplitSubKSP()
+        if not (0 <= split < len(sub_ksps)):
+            raise IndexError(
+                f"split index {split} out of range for PCFIELDSPLIT with {len(sub_ksps)} splits."
+            )
+        sub_ksp = sub_ksps[split]
+        sub_ksp.setType(sub_ksp_type)
+        if sub_ksp_type.lower() != "preonly" and (rtol is not None or max_it is not None):
+            tol_kw: dict[str, Any] = {}
+            if rtol is not None:
+                tol_kw["rtol"] = rtol
+            if max_it is not None:
+                tol_kw["max_it"] = max_it
+            sub_ksp.setTolerances(**tol_kw)
+        self.configure_pc(sub_ksp.getPC())
+        return sub_ksp
+
+    def create_ksp(
+        self,
+        *,
+        ksp_type: str = "cg",
+        rtol: float = 1e-10,
+        atol: float = 1e-13,
+        max_it: int = 200,
+    ) -> Any:
+        """Build a GPU-resident PETSc ``KSP`` preconditioned by this p-multigrid hierarchy."""
         PETSc = _import_petsc()
         ksp = PETSc.KSP().create(comm=self.comm)
-        ksp.setOperators(self.fine_shell.mat)
-        ksp.setType(PETSc.KSP.Type.CG)
-        ksp.setTolerances(rtol=rtol, atol=1e-13, max_it=max_it)
+        ksp.setOperators(self.fine_shell.mat, self.fine_shell.mat)
+        ksp.setType(ksp_type)
+        ksp.setTolerances(rtol=rtol, atol=atol, max_it=max_it)
         self.configure_pc(ksp.getPC())
         return ksp
 
     def destroy(self) -> None:
         if self._destroyed:
             return
+        self._destroyed = True
+        if self._applied_option_keys:
+            PETSc = _import_petsc()
+            opts = PETSc.Options()
+            for k in self._applied_option_keys:
+                if k in opts:
+                    del opts[k]
+            self._applied_option_keys.clear()
+        for ns in self._nullspaces:
+            ns.destroy()
+        self._nullspaces.clear()
         for tr in self.transfers:
             tr.destroy()
-        for sh in self.level_shells:
+        self.transfers.clear()
+        for sh in self._owned_shells:
             sh.destroy()
-        self._destroyed = True
+        self._owned_shells.clear()
+        if self._owns_coarse_mat and self._coarse_mat is not None:
+            self._coarse_mat.destroy()
+            self._coarse_mat = None
 
     def __enter__(self) -> PMultigrid:
         return self
