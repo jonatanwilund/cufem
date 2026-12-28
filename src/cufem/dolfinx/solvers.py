@@ -401,6 +401,11 @@ class LinearProblem:
             effective_opts: dict[str, Any] = dict(petsc_options) if petsc_options else {}
             if "pc_type" not in effective_opts:
                 effective_opts["pc_type"] = "jacobi"
+            if (
+                str(effective_opts.get("pc_type", "")).lower() == "jacobi"
+                and "pc_jacobi_fixdiagonal" not in effective_opts
+            ):
+                effective_opts["pc_jacobi_fixdiagonal"] = "false"
             for key, val in effective_opts.items():
                 full_key = f"{self._prefix}{key}"
                 self._applied_option_keys.append(full_key)
@@ -771,6 +776,12 @@ class NonlinearProblem:
                         sub_key = f"fieldsplit_{i}_pc_type"
                         if sub_key not in effective_opts:
                             effective_opts[sub_key] = "jacobi"
+                        fix_key = f"fieldsplit_{i}_pc_jacobi_fixdiagonal"
+                        if (
+                            str(effective_opts.get(sub_key, "")).lower() == "jacobi"
+                            and fix_key not in effective_opts
+                        ):
+                            effective_opts[fix_key] = "false"
                 for key, val in effective_opts.items():
                     full_key = f"{self._prefix}{key}"
                     self._applied_option_keys.append(full_key)
@@ -848,6 +859,11 @@ class NonlinearProblem:
             effective_opts = dict(petsc_options) if petsc_options else {}
             if "pc_type" not in effective_opts:
                 effective_opts["pc_type"] = "jacobi"
+            if (
+                str(effective_opts.get("pc_type", "")).lower() == "jacobi"
+                and "pc_jacobi_fixdiagonal" not in effective_opts
+            ):
+                effective_opts["pc_jacobi_fixdiagonal"] = "false"
             for key, val in effective_opts.items():
                 full_key = f"{self._prefix}{key}"
                 self._applied_option_keys.append(full_key)

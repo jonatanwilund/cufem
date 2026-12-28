@@ -224,6 +224,29 @@ def petsc_vec_buffer(vec: Any, mode: AccessMode = "r") -> Iterator[Any]:
         vec.restoreCUDAHandle(handle, mode)
 
 
+def set_pc_jacobi_fix_diagonal(pc: Any, fix: bool = False) -> None:
+    """Disable PETSc ``PCJACOBI``'s host-side ``fixdiagonal`` check to prevent PCIe copies.
+
+    PETSc's default ``PCJacobiSetFixDiagonal(pc, PETSC_TRUE)`` inspects the diagonal vector
+    on the host during every ``PCSetUp``, forcing a GPU->CPU copy followed by a CPU->GPU
+    copy on the first ``PCApply``. Passing ``fix=False`` keeps ``PCJACOBI`` 100% GPU-resident.
+    """
+    PETSc = _import_petsc()
+    prefix = pc.getOptionsPrefix() or ""
+    key = f"{prefix}pc_jacobi_fixdiagonal"
+    opts = PETSc.Options()
+    had_prev = key in opts
+    prev_val = opts[key] if had_prev else None
+    opts[key] = "true" if fix else "false"
+    try:
+        pc.setFromOptions()
+    finally:
+        if had_prev:
+            opts[key] = prev_val
+        elif key in opts:
+            del opts[key]
+
+
 def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
     """Run ``fn`` on rank 0 first under MPI to populate caches without N-rank storms.
 

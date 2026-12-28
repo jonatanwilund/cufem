@@ -230,3 +230,83 @@ def test_conditional_never_cuts_boolean_node() -> None:
     assert split.num_slots == 1
     for r in split.setup_ir.qdata_roots:
         assert split.setup_ir.qpoint_graph.node(r).op not in _BOOL_OPS
+
+
+def test_reciprocal_cse_and_constant_divisor_folding() -> None:
+    from cufem.cufc.ir.graph import DependencyKind, ScalarGraph
+
+    # 1. Constant divisor folding: a / 2.0 -> a * 0.5 (0 DIV nodes)
+    g = ScalarGraph()
+    a = g.terminal(OpKind.COEFF_VAL, (0, 0), DependencyKind.VARYING)
+    b = g.terminal(OpKind.COEFF_VAL, (0, 1), DependencyKind.VARYING)
+    c = g.terminal(OpKind.COEFF_VAL, (0, 2), DependencyKind.VARYING)
+    two = g.literal(2.0)
+    r_const = g.op(OpKind.DIV, a, two)
+    assert not any(n.op == OpKind.DIV for n in g.nodes)
+    assert g.node(r_const).op == OpKind.MUL
+
+    # 2. Reciprocal CSE: a / b and c / b share a single (1.0 / b) DIV node
+    r1 = g.op(OpKind.DIV, a, b)
+    r2 = g.op(OpKind.DIV, c, b)
+    divs = [n for n in g.nodes if n.op == OpKind.DIV]
+    assert len(divs) == 1
+    assert g.node(divs[0].args[0]).op == OpKind.LITERAL
+    assert g.node(divs[0].args[0]).value == 1.0
+    assert divs[0].args[1] == b
+    assert g.node(r1).op == OpKind.MUL and divs[0].id in g.node(r1).args
+    assert g.node(r2).op == OpKind.MUL and divs[0].id in g.node(r2).args
+
+    # 3. 3D Neo-Hookean tangent action drops from 19 DIVs -> 1 DIV
+    dom_tet = _domain("tetrahedron")
+    V_nh = ufl.FunctionSpace(dom_tet, basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    u_nh, v_nh = ufl.Coefficient(V_nh), ufl.TestFunction(V_nh)
+    F_def = ufl.Identity(3) + ufl.grad(u_nh)
+    J = ufl.det(F_def)
+    psi = 0.5 * (ufl.tr(F_def.T * F_def) - 3.0) - ufl.ln(J) + ufl.ln(J) ** 2
+    R_nh = ufl.derivative(psi * ufl.dx(metadata={"quadrature_degree": 2}), u_nh, v_nh)
+    ja_nh, dx_nh = prepare_jacobian_action_form(R_nh, u_nh)
+    ir_nh = lower_integral_to_ir(analyze_form(ja_nh, mode="action", action_coefficient=dx_nh))
+    assert sum(n.op == OpKind.DIV for n in ir_nh.qpoint_graph.nodes) == 1
+
+    # 4. 2D Euler Sod P3 IJacobian drops to 1 DIV
+    dom_tri = _domain("triangle")
+    VU = ufl.FunctionSpace(dom_tri, basix.ufl.element("Lagrange", "triangle", 3, shape=(4,)))
+    Ve = ufl.FunctionSpace(dom_tri, basix.ufl.element("DG", "triangle", 0))
+    U = ufl.Coefficient(VU)
+    Ud = ufl.Coefficient(VU)
+    eps = ufl.Coefficient(Ve)
+    W = ufl.TestFunction(VU)
+    sh = ufl.Constant(dom_tri)
+    ifunc = (
+        ufl.inner(Ud + _euler_flux_div(U), W) + eps * ufl.inner(ufl.grad(U), ufl.grad(W))
+    ) * ufl.dx(metadata={"quadrature_degree": 6})
+    du = ufl.TrialFunction(VU)
+    dx_e = ufl.Coefficient(VU)
+    act_e = ufl.action(ufl.derivative(ifunc, U, du) + sh * ufl.derivative(ifunc, Ud, du), dx_e)
+    ir_e = lower_integral_to_ir(analyze_form(act_e, mode="action", action_coefficient=dx_e))
+    assert sum(n.op == OpKind.DIV for n in ir_e.qpoint_graph.nodes) == 1
+
+    # 5. Numerical parity for a / b, -1 / b, and constant divisor
+    vals = {a: 7.5, b: 3.25, c: -4.2}
+    def _eval(nid: int) -> float:
+        nd = g.node(nid)
+        if nd.op == OpKind.LITERAL:
+            assert nd.value is not None
+            return nd.value
+        if nd.is_terminal:
+            return vals[nid]
+        xs = [_eval(arg) for arg in nd.args]
+        if nd.op == OpKind.MUL:
+            return xs[0] * xs[1]
+        if nd.op == OpKind.DIV:
+            return xs[0] / xs[1]
+        if nd.op == OpKind.NEG:
+            return -xs[0]
+        raise AssertionError(nd.op)
+
+    assert abs(_eval(r_const) - (7.5 / 2.0)) < 1e-15
+    assert abs(_eval(r1) - (7.5 / 3.25)) < 1e-15
+    assert abs(_eval(r2) - (-4.2 / 3.25)) < 1e-15
+    r_neg = g.op(OpKind.DIV, g.literal(-1.0), b)
+    assert abs(_eval(r_neg) - (-1.0 / 3.25)) < 1e-15
+    assert sum(n.op == OpKind.DIV for n in g.nodes) == 1

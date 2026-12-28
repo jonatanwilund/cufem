@@ -83,7 +83,7 @@ cufem/
 │   │   │   └── basix_tables.py     # 1D & ND Basix tabulation, facet tables, GLL detection
 │   │   ├── ir/
 │   │   │   ├── gpu_ir.py           # Fused G → B → D → B^T → G^T KernelIR dataclasses (+ QDataLayout)
-│   │   │   ├── graph.py            # Scalar DAG builder, geometric quantity lowering, COND folding
+│   │   │   ├── graph.py            # Scalar DAG builder, geometric lowering, COND folding, reciprocal CSE
 │   │   │   ├── qdata_split.py      # Exact min-vertex-cut frozen-coefficient Jacobian qdata splitter
 │   │   │   ├── sum_factorization.py# 2D/3D tensor-product contraction planner
 │   │   │   └── diagonal.py         # Exact scalar diagonal & b×b nodal block-diagonal IR

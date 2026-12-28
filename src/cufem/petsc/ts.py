@@ -528,6 +528,8 @@ class TSProblem:
             self._set_option_keys.append(f"{self._options_prefix}ts_bdf_order")
         opts["ts_adapt_type"] = str(adapt_type)
         self._set_option_keys.append(f"{self._options_prefix}ts_adapt_type")
+        opts["pc_jacobi_fixdiagonal"] = "false"
+        self._set_option_keys.append(f"{self._options_prefix}pc_jacobi_fixdiagonal")
         self._ts.setFromOptions()
 
         # Lazy zero-allocation BoundOperators & analytical FLOP counts
