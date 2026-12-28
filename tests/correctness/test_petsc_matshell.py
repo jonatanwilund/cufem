@@ -327,3 +327,81 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
     g2c_count = int(tokens[-3])
     assert c2g_count == 0, f"Unexpected CpuToGpu copies in MatMult: {matmult_lines[0]}"
     assert g2c_count == 0, f"Unexpected GpuToCpu copies in MatMult: {matmult_lines[0]}"
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_zero_host_device_transfers_pc_jacobi_setup(tmp_path: Path) -> None:
+    """Verify PCJACOBI setup/apply has 0 host-device copies with fixdiagonal=False."""
+    import os
+
+    script = f"""
+import basix, basix.ufl, numpy as np, ufl
+from pathlib import Path
+import petsc4py
+petsc4py.init(["test", "-log_view"])
+from petsc4py import PETSc
+from cufem import CompileOptions, MeshGPU
+from cufem.petsc import MatShell, set_pc_jacobi_fix_diagonal
+from tests.correctness.test_simplex_mvp import _build_lagrange_dofmap, _unit_square_triangles
+
+coords, coord_dm = _unit_square_triangles(6, 6)
+dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 2)
+n_dofs = dof_coords.shape[0]
+mins, maxs = dof_coords.min(axis=0), dof_coords.max(axis=0)
+bc = np.where(
+    (dof_coords[:, 0] <= mins[0] + 1e-6) | (dof_coords[:, 0] >= maxs[0] - 1e-6) |
+    (dof_coords[:, 1] <= mins[1] + 1e-6) | (dof_coords[:, 1] >= maxs[1] - 1e-6)
+)[0].astype(np.int32)
+
+dom = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 2))
+u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
+     MatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
+    x, b = shell.create_vecs()
+    b.set(1.0)
+    x.set(0.0)
+    ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+    ksp.setOperators(shell.mat)
+    ksp.setType(PETSc.KSP.Type.CG)
+    pc = ksp.getPC()
+    pc.setType(PETSc.PC.Type.JACOBI)
+    set_pc_jacobi_fix_diagonal(pc, False)
+    ksp.setTolerances(rtol=1e-10, max_it=200)
+    ksp.setUp()
+    ksp.solve(b, x)
+    stage = PETSc.Log.Stage("GPU_SOLVE_ONLY")
+    stage.push()
+    shell.mat.stateIncrease()
+    x.set(0.0)
+    ksp.solve(b, x)
+    stage.pop()
+    assert ksp.getConvergedReason() > 0
+    ksp.destroy(); x.destroy(); b.destroy()
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    out = res.stdout
+    marker = "Event Stage 1: GPU_SOLVE_ONLY"
+    assert marker in out, out
+    stage_text = out.split(marker, 1)[1]
+    for ev_name, check_c2g, check_g2c in (("PCSetUp", False, True), ("PCApply", True, False)):
+        lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith(f"{ev_name} ")]
+        assert lines, f"Missing {ev_name} in stage:\n{stage_text}"
+        tokens = lines[0].split()
+        c2g_count = int(tokens[-5])
+        g2c_count = int(tokens[-3])
+        if check_c2g:
+            assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
+        if check_g2c:
+            assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"

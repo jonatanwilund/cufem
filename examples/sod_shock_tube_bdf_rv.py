@@ -293,6 +293,9 @@ def run_sod_simulation(
         ksp.setType("bcgs")
         ksp.setTolerances(rtol=1e-3, atol=1e-12, max_it=120)
         ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+        from cufem.petsc import set_pc_jacobi_fix_diagonal
+
+        set_pc_jacobi_fix_diagonal(ksp.getPC(), False)
 
         def _op_stat(op: Any) -> str:
             s = f"{op.compiled.stats.num_regs}r/{op.compiled.stats.local_size_bytes}B"

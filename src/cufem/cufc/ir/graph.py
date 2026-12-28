@@ -273,7 +273,15 @@ class ScalarGraph:
             if na.op == OpKind.LITERAL and nb.op == OpKind.LITERAL:
                 assert na.value is not None and nb.value is not None
                 return self.literal(na.value / nb.value)
-            return self._intern(OpKind.DIV, (a, b), None, (), max(na.dep, nb.dep))
+            if nb.op == OpKind.LITERAL and nb.value is not None and nb.value != 0.0:
+                return self.op(OpKind.MUL, a, self.literal(1.0 / nb.value))
+            if na.op == OpKind.LITERAL and na.value == 1.0:
+                return self._intern(OpKind.DIV, (a, b), None, (), max(na.dep, nb.dep))
+            if na.op == OpKind.LITERAL and na.value == -1.0:
+                inv_b = self._intern(OpKind.DIV, (self.literal(1.0), b), None, (), nb.dep)
+                return self.op(OpKind.NEG, inv_b)
+            inv_b = self._intern(OpKind.DIV, (self.literal(1.0), b), None, (), nb.dep)
+            return self.op(OpKind.MUL, a, inv_b)
 
         if kind == OpKind.POW:
             a, b = arg_ids

@@ -22,6 +22,7 @@ from cufem.petsc.vec_interop import (
     mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
+    set_pc_jacobi_fix_diagonal,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
 
@@ -378,11 +379,13 @@ class PMultigrid:
             smoother.setType(PETSc.KSP.Type.CHEBYSHEV)
             smoother.setTolerances(max_it=self.smoother_its)
             smoother.getPC().setType(PETSc.PC.Type.JACOBI)
+            set_pc_jacobi_fix_diagonal(smoother.getPC(), False)
 
         coarse_ksp = pc.getMGCoarseSolve()
         coarse_ksp.setOperators(self.level_shells[0].mat)
         coarse_ksp.setType(PETSc.KSP.Type.CG)
         coarse_ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+        set_pc_jacobi_fix_diagonal(coarse_ksp.getPC(), False)
         coarse_ksp.setTolerances(rtol=1e-6, max_it=self.coarse_max_it)
 
     def create_ksp(self, *, rtol: float = 1e-10, max_it: int = 200) -> Any:
