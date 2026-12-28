@@ -290,3 +290,98 @@ def test_blocked_vector_element_tabulation() -> None:
     assert tab.num_dofs == 81
     assert tab.tensor_product is not None
     assert tab.tensor_product.num_dofs_1d == (3, 3, 3)
+
+
+def test_ufl_variable_and_diff_stripping_and_lowering() -> None:
+    """ufl.variable / ufl.diff forms strip Variable nodes cleanly and lower across all modes."""
+    from ufl.classes import Variable
+    from ufl.corealg.traversal import unique_pre_traversal
+
+    from cufem.cufc.ir.gpu_ir import lower_integral_to_ir
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "quadrilateral", 1))
+    Vv = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    c, v = ufl.Coefficient(V), ufl.TestFunction(V)
+    u, vv = ufl.Coefficient(Vv), ufl.TestFunction(Vv)
+
+    # 1. Scalar variable + ufl.diff (e.g., Cahn-Hilliard double-well potential)
+    c_var = ufl.variable(c)
+    f_ch = ufl.diff(100.0 * c_var**2 * (1.0 - c_var) ** 2, c_var) * v * ufl.dx
+
+    # 2. Vector variable + ufl.diff (p-Laplacian)
+    g = ufl.variable(ufl.grad(c))
+    f_plap = ufl.dot(ufl.diff((1.0 + ufl.dot(g, g)) ** 1.5, g), ufl.grad(v)) * ufl.dx
+
+    # 3. Nested 2nd-order tensor variables (Neo-Hookean F -> C -> Ic, J -> psi -> P)
+    F_mat = ufl.variable(ufl.Identity(2) + ufl.grad(u))
+    C = ufl.variable(F_mat.T * F_mat)
+    Ic = ufl.variable(ufl.tr(C))
+    Jdet = ufl.variable(ufl.det(F_mat))
+    psi = 0.5 * (Ic - 2.0) - ufl.ln(Jdet) + 0.5 * ufl.ln(Jdet) ** 2
+    f_nh = ufl.inner(ufl.diff(psi, F_mat), ufl.grad(vv)) * ufl.dx
+
+    # 4. Plain variable (no diff) and grad(variable(c))
+    w = ufl.variable(c * c)
+    f_plain = (w * v + ufl.dot(ufl.grad(ufl.variable(c)), ufl.grad(v))) * ufl.dx
+
+    # 5. Restricted variable on dS and ds
+    f_facet = (
+        ufl.avg(ufl.diff(c_var**3, c_var)) * ufl.jump(v) * ufl.dS
+        + ufl.diff(c_var**2, c_var) * v * ufl.ds
+    )
+
+    cases = [
+        (f_ch, "residual"),
+        (ufl.derivative(f_ch, c), "action"),
+        (ufl.derivative(f_ch, c), "diagonal"),
+        (f_plap, "residual"),
+        (ufl.derivative(f_plap, c), "action"),
+        (f_nh, "residual"),
+        (ufl.derivative(f_nh, u), "action"),
+        (ufl.derivative(f_nh, u), "block_diagonal"),
+        (psi * ufl.dx, "scalar"),
+        (f_plain, "residual"),
+        (f_facet, "residual"),
+    ]
+    for form, mode in cases:
+        spec = analyze_form(form, mode=mode)
+        for idx, itg in enumerate(spec.integrals):
+            assert not any(isinstance(n, Variable) for n in unique_pre_traversal(itg.integrand))
+            ir = lower_integral_to_ir(spec, integral_index=idx)
+            assert len(ir.qpoint_graph.nodes) > 0
+
+    # Strip-variable numerical equivalence vs analytic derivative for scalar double-well
+    from cufem.cufc.ir.graph import OpKind, ScalarGraph
+
+    def _eval_graph(graph: ScalarGraph, root: int, c_val: float) -> float:
+        vals: dict[int, float] = {}
+        for node in graph.nodes:
+            if node.op == OpKind.LITERAL:
+                assert node.value is not None
+                vals[node.id] = float(node.value)
+            elif node.op in (OpKind.QUAD_WEIGHT, OpKind.JACOBIAN_DET):
+                vals[node.id] = 1.0
+            elif node.op == OpKind.COEFF_VAL:
+                vals[node.id] = c_val
+            elif node.op == OpKind.ADD:
+                vals[node.id] = vals[node.args[0]] + vals[node.args[1]]
+            elif node.op == OpKind.SUB:
+                vals[node.id] = vals[node.args[0]] - vals[node.args[1]]
+            elif node.op == OpKind.MUL:
+                vals[node.id] = vals[node.args[0]] * vals[node.args[1]]
+            elif node.op == OpKind.NEG:
+                vals[node.id] = -vals[node.args[0]]
+            elif node.op == OpKind.ABS:
+                vals[node.id] = abs(vals[node.args[0]])
+            elif node.op == OpKind.POW:
+                vals[node.id] = vals[node.args[0]] ** vals[node.args[1]]
+            else:
+                raise AssertionError(f"Unexpected op {node.op}")
+        return vals[root]
+
+    ir_var = lower_integral_to_ir(analyze_form(f_ch, mode="residual"))
+    for c_sample in (0.0, 0.25, 0.5, 0.63, 1.0):
+        got = _eval_graph(ir_var.qpoint_graph, ir_var.fluxes[0].node_id, c_sample)
+        expected = 200.0 * c_sample * (1.0 - c_sample) * (1.0 - 2.0 * c_sample)
+        assert got == pytest.approx(expected, abs=1e-12)

@@ -953,3 +953,126 @@ def test_dolfinx_discontinuous_geometry(tmp_path: Path) -> None:
     j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
     j_ref = float(fem.assemble_scalar(fem.form(J)))
     assert abs(j_gpu - j_ref) / abs(j_ref) < 1e-11
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_equivalence_ufl_variable_and_diff(tmp_path: Path) -> None:
+    """Verify scalar and nested tensor ufl.variable/ufl.diff forms match DOLFINx LU."""
+    opts = CompileOptions(cache_dir=tmp_path)
+    msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
+    msh.topology.create_connectivity(1, 2)
+    bdry = mesh.locate_entities_boundary(
+        msh,
+        1,
+        lambda p: np.isclose(p[0], 0.0)
+        | np.isclose(p[0], 1.0)
+        | np.isclose(p[1], 0.0)
+        | np.isclose(p[1], 1.0),
+    )
+
+    # Part A: Scalar double-well potential differentiated via ufl.variable / ufl.diff
+    V = fem.functionspace(msh, ("Lagrange", 1))
+    v = ufl.TestFunction(V)
+    x = ufl.SpatialCoordinate(msh)
+    bc_dofs_s = fem.locate_dofs_topological(V, 1, bdry)
+    bcs_s = [fem.dirichletbc(np.float64(0.0), bc_dofs_s, V)]
+
+    def _scalar_form(w: fem.Function) -> ufl.Form:
+        w_var = ufl.variable(w)
+        pot = 2.0 * w_var**2 * (1.0 - w_var) ** 2
+        return (
+            ufl.inner(ufl.grad(w), ufl.grad(v)) + ufl.diff(pot, w_var) * v - (1.0 + x[0]) * v
+        ) * ufl.dx
+
+    u_gpu = fem.Function(V)
+    u_ref = fem.Function(V)
+    with cdx.NonlinearProblem(
+        _scalar_form(u_gpu),
+        u_gpu,
+        bcs=bcs_s,
+        petsc_options={
+            "snes_rtol": 1e-11,
+            "snes_atol": 1e-13,
+            "ksp_type": "gmres",
+            "ksp_rtol": 1e-11,
+        },
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob:
+        prob.solve()
+        assert prob.snes.getConvergedReason() > 0
+        assert prob.problem.residual_op.compiled.stats.local_size_bytes == 0
+        assert prob.problem.jac_action_op.compiled.stats.local_size_bytes == 0
+
+    ref_s = fem_petsc.NonlinearProblem(
+        _scalar_form(u_ref),
+        u_ref,
+        bcs=bcs_s,
+        petsc_options={
+            "snes_rtol": 1e-11,
+            "snes_atol": 1e-13,
+            "ksp_type": "preonly",
+            "pc_type": "lu",
+        },
+        petsc_options_prefix="ref_var_scalar_",
+    )
+    ref_s.solve()
+    assert ref_s.solver.getConvergedReason() > 0
+    np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-10, atol=1e-10)
+
+    # Part B: Nested tensor Neo-Hookean constitutive law P = ufl.diff(psi, F_var)
+    Vv = fem.functionspace(msh, ("Lagrange", 1, (2,)))
+    vv = ufl.TestFunction(Vv)
+    bc_dofs_v = fem.locate_dofs_topological(Vv, 1, bdry)
+    bcs_v = [fem.dirichletbc(np.zeros(2, dtype=np.float64), bc_dofs_v, Vv)]
+    mu, lam = 1.0, 1.5
+    body = fem.Constant(msh, np.array([0.2, -0.3], dtype=np.float64))
+
+    def _neohookean_form(w: fem.Function) -> ufl.Form:
+        F_var = ufl.variable(ufl.Identity(2) + ufl.grad(w))
+        C_var = ufl.variable(F_var.T * F_var)
+        Ic_var = ufl.variable(ufl.tr(C_var))
+        J_var = ufl.variable(ufl.det(F_var))
+        psi = (mu / 2.0) * (Ic_var - 2.0) - mu * ufl.ln(J_var) + (lam / 2.0) * ufl.ln(J_var) ** 2
+        P_var = ufl.diff(psi, F_var)
+        dx_q = ufl.Measure("dx", domain=msh, metadata={"quadrature_degree": 4})
+        return (ufl.inner(P_var, ufl.grad(vv)) - ufl.dot(body, vv)) * dx_q
+
+    w_gpu = fem.Function(Vv)
+    w_ref = fem.Function(Vv)
+    with cdx.NonlinearProblem(
+        _neohookean_form(w_gpu),
+        w_gpu,
+        bcs=bcs_v,
+        petsc_options={
+            "snes_rtol": 1e-11,
+            "snes_atol": 1e-13,
+            "ksp_type": "cg",
+            "ksp_rtol": 1e-11,
+        },
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as prob_v:
+        prob_v.attach_block_jacobi()
+        prob_v.solve()
+        assert prob_v.snes.getConvergedReason() > 0
+        assert prob_v.problem.residual_op.compiled.stats.local_size_bytes == 0
+        assert prob_v.problem.jac_action_op.compiled.stats.local_size_bytes == 0
+
+    ref_v = fem_petsc.NonlinearProblem(
+        _neohookean_form(w_ref),
+        w_ref,
+        bcs=bcs_v,
+        petsc_options={
+            "snes_rtol": 1e-11,
+            "snes_atol": 1e-13,
+            "ksp_type": "preonly",
+            "pc_type": "lu",
+        },
+        petsc_options_prefix="ref_var_tensor_",
+    )
+    ref_v.solve()
+    assert ref_v.solver.getConvergedReason() > 0
+    np.testing.assert_allclose(w_gpu.x.array, w_ref.x.array, rtol=1e-10, atol=1e-10)
