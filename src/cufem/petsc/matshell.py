@@ -492,15 +492,21 @@ class MatShell:
         return self._bound_action
 
     def _apply_owned_bc_identity(self, x: Any, y: Any, *, add: bool = False) -> None:
-        if self.trial_mesh is not self.mesh or self.mesh.d_bc_mask is None:
+        if (
+            self.trial_mesh is not self.mesh
+            or self.mesh.d_bc_mask is None
+            or self.mesh.d_owned_bc_indices is None
+        ):
             return
-        n = self.mesh.num_owned_total_dofs
+        n = self.mesh.num_owned_bc_dofs
         if n == 0:
             return
         ker = self.action_op._get_bc_helper("add" if add else "set")
         grid = (n + 255) // 256
         with petsc_vec_buffer(x, "r") as d_x, petsc_vec_buffer(y, "rw") as d_y:
-            ker.launch(self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_x, d_y)
+            ker.launch(
+                self._stream, grid, 256, np.int32(n), self.mesh.d_owned_bc_indices, d_x, d_y
+            )
 
     def _mult(self, x: Any, y: Any) -> None:
         PETSc = _import_petsc()
@@ -651,12 +657,23 @@ class MatShell:
             finally:
                 y_loc.restoreCUDAHandle(hd, "w")
             self._row_halo.local_to_global_add(y_loc, d, zero_output=True)
-            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
-                n = self.mesh.num_owned_total_dofs
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
                 ker = self.diagonal_op._get_bc_helper("diagonal")
                 grid = (n + 255) // 256
                 with petsc_vec_buffer(d, "rw") as d_owned:
-                    ker.launch(self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_owned)
+                    ker.launch(
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_owned_bc_indices,
+                        d_owned,
+                    )
         else:
             hd = d.getCUDAHandle("w")
             try:

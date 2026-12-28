@@ -17,6 +17,7 @@ from cufem.petsc.vec_interop import (
     petsc_vec_buffer,
     resolve_device_id,
     set_pc_jacobi_fix_diagonal,
+    vec_stride_minmax,
     verify_cuda_vec_device,
 )
 
@@ -38,5 +39,6 @@ __all__ = [
     "petsc_vec_buffer",
     "resolve_device_id",
     "set_pc_jacobi_fix_diagonal",
+    "vec_stride_minmax",
     "verify_cuda_vec_device",
 ]

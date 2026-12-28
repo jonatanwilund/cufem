@@ -292,14 +292,14 @@ class BlockSNESProblem:
             warn_on_spills=False,
         )
         self._bc_res_cfgs: list[Any | None] = [
-            self._bc_res_kernel.get_launch_config((m.num_owned_total_dofs + 255) // 256, 256)
-            if m.d_bc_mask is not None and m.num_owned_total_dofs > 0
+            self._bc_res_kernel.get_launch_config((m.num_owned_bc_dofs + 255) // 256, 256)
+            if m.d_bc_mask is not None
+            and m.d_owned_bc_indices is not None
+            and m.num_owned_bc_dofs > 0
             else None
             for m in self.meshes
         ]
-        self._bc_res_ns: list[np.int32] = [
-            np.int32(m.num_owned_total_dofs) for m in self.meshes
-        ]
+        self._bc_res_ns: list[np.int32] = [np.int32(m.num_owned_bc_dofs) for m in self.meshes]
 
         # 6. Build PETSc MatNest of MATPYTHON VECCUDA Jacobian blocks
         self._jac_sub_ctxs: list[list[_BlockSNESJacSubContext | None]] = []
@@ -562,11 +562,11 @@ class BlockSNESProblem:
     def refresh_bcs(self) -> None:
         """Rebuild cached BC kernel configs and bindings after ``MeshGPU.set_bcs()``."""
         for i, m in enumerate(self.meshes):
-            n_owned = m.num_owned_total_dofs
-            self._bc_res_ns[i] = np.int32(n_owned)
+            n_bc = m.num_owned_bc_dofs
+            self._bc_res_ns[i] = np.int32(n_bc)
             self._bc_res_cfgs[i] = (
-                self._bc_res_kernel.get_launch_config((n_owned + 255) // 256, 256)
-                if m.d_bc_mask is not None and n_owned > 0
+                self._bc_res_kernel.get_launch_config((n_bc + 255) // 256, 256)
+                if m.d_bc_mask is not None and m.d_owned_bc_indices is not None and n_bc > 0
                 else None
             )
             if self._d_g_bc[i] is None:
@@ -680,7 +680,7 @@ class BlockSNESProblem:
                                 cfg,
                                 self._bc_res_kernel.kernel,
                                 self._bc_res_ns[i],
-                                self.meshes[i].d_bc_mask,
+                                self.meshes[i].d_owned_bc_indices,
                                 np.uint64(int(hu_own)),
                                 self._bc_res_g[i],
                                 np.uint64(int(hf_own)),
@@ -701,7 +701,7 @@ class BlockSNESProblem:
                                 cfg,
                                 self._bc_res_kernel.kernel,
                                 self._bc_res_ns[i],
-                                self.meshes[i].d_bc_mask,
+                                self.meshes[i].d_owned_bc_indices,
                                 np.uint64(state_ptrs[i]),
                                 self._bc_res_g[i],
                                 np.uint64(f_ptr),
@@ -759,8 +759,12 @@ class BlockSNESProblem:
                     y_loc.restoreCUDAHandle(hy, "w")
                     dx_loc.restoreCUDAHandle(hdx, "r")
                 halo_i.local_to_global_add(y_loc, y_vec, zero_output=True)
-                if i == j and self.meshes[i].d_bc_mask is not None:
-                    n = self.meshes[i].num_owned_total_dofs
+                if (
+                    i == j
+                    and self.meshes[i].d_bc_mask is not None
+                    and self.meshes[i].d_owned_bc_indices is not None
+                ):
+                    n = self.meshes[i].num_owned_bc_dofs
                     if n > 0:
                         ker = op._get_bc_helper("set")
                         grid = (n + 255) // 256
@@ -773,7 +777,7 @@ class BlockSNESProblem:
                                 grid,
                                 256,
                                 np.int32(n),
-                                self.meshes[i].d_bc_mask,
+                                self.meshes[i].d_owned_bc_indices,
                                 d_dx,
                                 d_y,
                             )
@@ -817,8 +821,11 @@ class BlockSNESProblem:
                 finally:
                     y_loc.restoreCUDAHandle(hd, "w")
                 halo_i.local_to_global_add(y_loc, d_vec, zero_output=True)
-                if self.meshes[i].d_bc_mask is not None:
-                    n = self.meshes[i].num_owned_total_dofs
+                if (
+                    self.meshes[i].d_bc_mask is not None
+                    and self.meshes[i].d_owned_bc_indices is not None
+                ):
+                    n = self.meshes[i].num_owned_bc_dofs
                     if n > 0:
                         ker = op._get_bc_helper("diagonal")
                         grid = (n + 255) // 256
@@ -828,7 +835,7 @@ class BlockSNESProblem:
                                 grid,
                                 256,
                                 np.int32(n),
-                                self.meshes[i].d_bc_mask,
+                                self.meshes[i].d_owned_bc_indices,
                                 d_owned,
                             )
             else:

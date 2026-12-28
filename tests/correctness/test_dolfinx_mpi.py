@@ -245,6 +245,23 @@ def test_dolfinx_mpi_linear_problem_and_updates(tmp_path: Path) -> None:
             )
             b_raw.destroy()
             b_z.destroy()
+
+        # Verify GPU-native vec_stride_minmax across 2 MPI ranks
+        from cufem.petsc import create_cuda_vec, vec_stride_minmax
+
+        n_mm_nodes = 137 + comm.rank * 53
+        mm_bs = 4
+        mm_vec = create_cuda_vec(n_mm_nodes * mm_bs, comm=comm, block_size=mm_bs)
+        rng = np.random.default_rng(100 + comm.rank)
+        mm_arr = rng.standard_normal((n_mm_nodes, mm_bs)) + (comm.rank * 10.0)
+        mm_vec.setArray(mm_arr.ravel())
+        mm_vec.norm()
+        mm_mins, mm_maxs = vec_stride_minmax(mm_vec, block_size=mm_bs)
+        exp_mins = np.array([mm_vec.strideMin(c)[1] for c in range(mm_bs)], dtype=np.float64)
+        exp_maxs = np.array([mm_vec.strideMax(c)[1] for c in range(mm_bs)], dtype=np.float64)
+        np.testing.assert_array_equal(mm_mins, exp_mins)
+        np.testing.assert_array_equal(mm_maxs, exp_maxs)
+        mm_vec.destroy()
         """,
     )
 

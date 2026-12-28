@@ -368,29 +368,33 @@ class MatrixFreeOperator:
             )
 
         # Enforce Dirichlet BC row identity on square operators (y[bc] = x[bc] or d[bc] = 1)
-        if apply_bc_identity and mesh.d_bc_mask is not None and self.ir.mode != "scalar":
-            n_tot = mesh.total_dofs
-            bc_grid = (n_tot + 255) // 256
+        if (
+            apply_bc_identity
+            and mesh.d_bc_mask is not None
+            and mesh.d_bc_indices is not None
+            and mesh.num_bc_dofs > 0
+            and self.ir.mode != "scalar"
+        ):
+            n_bc = mesh.num_bc_dofs
+            bc_grid = (n_bc + 255) // 256
             if self.ir.mode == "diagonal":
                 helper = self._get_bc_helper("diagonal")
-                helper.launch(active_stream, bc_grid, 256, np.int32(n_tot), mesh.d_bc_mask, d_y)
+                helper.launch(active_stream, bc_grid, 256, np.int32(n_bc), mesh.d_bc_indices, d_y)
             elif self.ir.mode == "block_diagonal":
-                n_sc = mesh.num_scalar_dofs
-                sc_grid = (n_sc + 255) // 256
                 helper = self._get_bc_helper("block_diagonal")
                 helper.launch(
                     active_stream,
-                    sc_grid,
+                    bc_grid,
                     256,
-                    np.int32(n_sc),
+                    np.int32(n_bc),
                     np.int32(mesh.block_size),
-                    mesh.d_bc_mask,
+                    mesh.d_bc_indices,
                     d_y,
                 )
             elif d_x is not None and self.ir.mode in ("action", "adjoint_action"):
                 helper = self._get_bc_helper("set" if zero_output else "add")
                 helper.launch(
-                    active_stream, bc_grid, 256, np.int32(n_tot), mesh.d_bc_mask, d_x, d_y
+                    active_stream, bc_grid, 256, np.int32(n_bc), mesh.d_bc_indices, d_x, d_y
                 )
 
     def apply_numpy(
@@ -692,25 +696,29 @@ class BoundOperator:
         self._bc_add_args: list[Any] | None = None
         self._bc_diag_args: list[Any] | None = None
 
-        if apply_bc_identity and mesh.d_bc_mask is not None and self._mode != "scalar":
-            n_tot = mesh.total_dofs
-            bc_grid = (n_tot + 255) // 256
-            n_arg = np.int32(n_tot)
+        if (
+            apply_bc_identity
+            and mesh.d_bc_mask is not None
+            and mesh.d_bc_indices is not None
+            and mesh.num_bc_dofs > 0
+            and self._mode != "scalar"
+        ):
+            n_bc = mesh.num_bc_dofs
+            bc_grid = (n_bc + 255) // 256
+            n_arg = np.int32(n_bc)
             if self._mode == "diagonal":
                 helper = op._get_bc_helper("diagonal")
                 self._bc_diag_ker = helper.kernel
                 self._bc_cfg = helper.get_launch_config(bc_grid, 256)
-                self._bc_diag_args = [n_arg, mesh.d_bc_mask, placeholder]
+                self._bc_diag_args = [n_arg, mesh.d_bc_indices, placeholder]
             elif self._mode == "block_diagonal":
-                n_sc = mesh.num_scalar_dofs
-                sc_grid = (n_sc + 255) // 256
                 helper = op._get_bc_helper("block_diagonal")
                 self._bc_diag_ker = helper.kernel
-                self._bc_cfg = helper.get_launch_config(sc_grid, 256)
+                self._bc_cfg = helper.get_launch_config(bc_grid, 256)
                 self._bc_diag_args = [
-                    np.int32(n_sc),
+                    n_arg,
                     np.int32(mesh.block_size),
-                    mesh.d_bc_mask,
+                    mesh.d_bc_indices,
                     placeholder,
                 ]
             elif self._mode in ("action", "adjoint_action"):
@@ -719,8 +727,8 @@ class BoundOperator:
                 self._bc_set_ker = h_set.kernel
                 self._bc_add_ker = h_add.kernel
                 self._bc_cfg = h_set.get_launch_config(bc_grid, 256)
-                self._bc_set_args = [n_arg, mesh.d_bc_mask, placeholder, placeholder]
-                self._bc_add_args = [n_arg, mesh.d_bc_mask, placeholder, placeholder]
+                self._bc_set_args = [n_arg, mesh.d_bc_indices, placeholder, placeholder]
+                self._bc_add_args = [n_arg, mesh.d_bc_indices, placeholder, placeholder]
 
     @staticmethod
     def _build_stages(

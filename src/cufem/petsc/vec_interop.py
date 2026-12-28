@@ -7,15 +7,18 @@ from contextlib import contextmanager
 from typing import Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
 from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver
+from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel
 
 AccessMode = Literal["r", "w", "rw"]
 
 _PETSC_MOD: Any | None = None
 _PETSC_SCALAR_TYPE: ScalarTypeName | None = None
 _PETSC_SCALAR_ITEMSIZE: int | None = None
+_STRIDE_MINMAX_KERNELS: dict[tuple[int, ScalarTypeName], Any] = {}
 
 
 def _import_petsc() -> Any:
@@ -275,3 +278,234 @@ def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
     if err_msg is not None:
         raise RuntimeError(f"Rank 0 compilation failed: {err_msg}")
     return fn()
+
+
+def _generate_stride_minmax_source(scalar_type: ScalarTypeName) -> str:
+    """Emit a single-pass GPU strided component min/max block-reduction kernel."""
+    ctype = "float" if scalar_type == "float32" else "double"
+    pos_inf = (
+        "__int_as_float(0x7f800000)"
+        if scalar_type == "float32"
+        else "__longlong_as_double(0x7ff0000000000000LL)"
+    )
+    neg_inf = (
+        "__int_as_float(0xff800000)"
+        if scalar_type == "float32"
+        else "__longlong_as_double(0xfff0000000000000LL)"
+    )
+    return f"""
+template <int BS>
+__device__ __forceinline__ void _cufc_reduce_fixed_bs(
+    int n_nodes,
+    const {ctype}* __restrict__ x,
+    {ctype}* __restrict__ block_mins,
+    {ctype}* __restrict__ block_maxs
+) {{
+    __shared__ {ctype} s_min[256];
+    __shared__ {ctype} s_max[256];
+
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const {ctype} pinf = {pos_inf};
+    const {ctype} ninf = {neg_inf};
+
+    {ctype} tmin[BS];
+    {ctype} tmax[BS];
+    #pragma unroll
+    for (int c = 0; c < BS; ++c) {{
+        tmin[c] = pinf;
+        tmax[c] = ninf;
+    }}
+
+    for (int node = blockIdx.x * blockDim.x + tid; node < n_nodes; node += stride) {{
+        const long long base = static_cast<long long>(node) * BS;
+        #pragma unroll
+        for (int c = 0; c < BS; ++c) {{
+            const {ctype} val = x[base + c];
+            if (val < tmin[c]) tmin[c] = val;
+            if (val > tmax[c]) tmax[c] = val;
+        }}
+    }}
+
+    #pragma unroll
+    for (int c = 0; c < BS; ++c) {{
+        s_min[tid] = tmin[c];
+        s_max[tid] = tmax[c];
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {{
+            if (tid < off) {{
+                const {ctype} vmin = s_min[tid + off];
+                const {ctype} vmax = s_max[tid + off];
+                if (vmin < s_min[tid]) s_min[tid] = vmin;
+                if (vmax > s_max[tid]) s_max[tid] = vmax;
+            }}
+            __syncthreads();
+        }}
+        if (tid == 0) {{
+            block_mins[static_cast<long long>(blockIdx.x) * BS + c] = s_min[0];
+            block_maxs[static_cast<long long>(blockIdx.x) * BS + c] = s_max[0];
+        }}
+        __syncthreads();
+    }}
+}}
+
+extern "C" __global__ void __launch_bounds__(256)
+cufc_vec_stride_minmax(
+    int n_nodes,
+    int bs,
+    const {ctype}* __restrict__ x,
+    {ctype}* __restrict__ block_mins,
+    {ctype}* __restrict__ block_maxs
+) {{
+    switch (bs) {{
+        case 1: _cufc_reduce_fixed_bs<1>(n_nodes, x, block_mins, block_maxs); return;
+        case 2: _cufc_reduce_fixed_bs<2>(n_nodes, x, block_mins, block_maxs); return;
+        case 3: _cufc_reduce_fixed_bs<3>(n_nodes, x, block_mins, block_maxs); return;
+        case 4: _cufc_reduce_fixed_bs<4>(n_nodes, x, block_mins, block_maxs); return;
+        case 5: _cufc_reduce_fixed_bs<5>(n_nodes, x, block_mins, block_maxs); return;
+        case 6: _cufc_reduce_fixed_bs<6>(n_nodes, x, block_mins, block_maxs); return;
+        case 7: _cufc_reduce_fixed_bs<7>(n_nodes, x, block_mins, block_maxs); return;
+        case 8: _cufc_reduce_fixed_bs<8>(n_nodes, x, block_mins, block_maxs); return;
+        default: break;
+    }}
+
+    __shared__ {ctype} s_min[256];
+    __shared__ {ctype} s_max[256];
+
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const {ctype} pinf = {pos_inf};
+    const {ctype} ninf = {neg_inf};
+
+    for (int c = 0; c < bs; ++c) {{
+        {ctype} tmin = pinf;
+        {ctype} tmax = ninf;
+        for (int node = blockIdx.x * blockDim.x + tid; node < n_nodes; node += stride) {{
+            const {ctype} val = x[static_cast<long long>(node) * bs + c];
+            if (val < tmin) tmin = val;
+            if (val > tmax) tmax = val;
+        }}
+        s_min[tid] = tmin;
+        s_max[tid] = tmax;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {{
+            if (tid < off) {{
+                const {ctype} vmin = s_min[tid + off];
+                const {ctype} vmax = s_max[tid + off];
+                if (vmin < s_min[tid]) s_min[tid] = vmin;
+                if (vmax > s_max[tid]) s_max[tid] = vmax;
+            }}
+            __syncthreads();
+        }}
+        if (tid == 0) {{
+            block_mins[static_cast<long long>(blockIdx.x) * bs + c] = s_min[0];
+            block_maxs[static_cast<long long>(blockIdx.x) * bs + c] = s_max[0];
+        }}
+        __syncthreads();
+    }}
+}}
+""".lstrip()
+
+
+def _get_stride_minmax_kernel(
+    device_id: int,
+    scalar_type: ScalarTypeName,
+    comm: Any | None,
+) -> Any:
+    key = (device_id, scalar_type)
+    ker = _STRIDE_MINMAX_KERNELS.get(key)
+    if ker is not None:
+        return ker
+    src = _generate_stride_minmax_source(scalar_type)
+    ker = mpi_compile_guard(
+        comm,
+        lambda: compile_cuda_kernel(
+            src,
+            "cufc_vec_stride_minmax",
+            device_id=device_id,
+            block_size=256,
+            warn_on_spills=False,
+        ),
+    )
+    _STRIDE_MINMAX_KERNELS[key] = ker
+    return ker
+
+
+def vec_stride_minmax(
+    vec: Any,
+    *,
+    block_size: int | None = None,
+    stream: Any | None = None,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Compute per-component ``(mins, maxs)`` of a ``VECCUDA`` vector directly on GPU.
+
+    Unlike PETSc's ``VecStrideMin``/``VecStrideMax`` (which copy the entire vector from GPU
+    to CPU on every call), this runs a single CUDA block-reduction kernel over a read-only
+    ``"r"`` ``getCUDAHandle`` (never perturbing ``TSBDF`` vector state), transfers only the
+    partial block extrema (``<= 2 * 256 * block_size`` scalars) to the host, and performs
+    MPI ``Allreduce`` when ``comm.size > 1``.
+    """
+    validate_cuda_vec(vec)
+    bs = int(vec.getBlockSize()) if block_size is None else int(block_size)
+    if bs < 1:
+        raise ValueError(f"block_size must be >= 1, got {bs}.")
+    n_local = int(vec.getLocalSize())
+    if n_local % bs != 0:
+        raise ValueError(f"Vector local size {n_local} is not divisible by block_size={bs}.")
+
+    comm = vec.getComm()
+    scalar_type = petsc_scalar_type()
+    itemsize = petsc_scalar_itemsize()
+    dtype = np.float32 if scalar_type == "float32" else np.float64
+
+    handle = vec.getCUDAHandle("r")
+    try:
+        ptr_dev = cuda_pointer_device_id(int(handle)) if n_local > 0 else None
+        device_id = ptr_dev if ptr_dev is not None else resolve_device_id(comm)
+        # Compile collectively before branching on n_local == 0 to avoid MPI deadlocks.
+        ker = _get_stride_minmax_kernel(device_id, scalar_type, comm)
+        if n_local == 0:
+            local_mins = np.full(bs, np.inf, dtype=np.float64)
+            local_maxs = np.full(bs, -np.inf, dtype=np.float64)
+        else:
+            n_nodes = n_local // bs
+            grid = min(256, (n_nodes + 255) // 256)
+            active_stream = stream if stream is not None else get_petsc_stream()
+            cc = _import_cuda_core()
+            dev = cc.Device(device_id)
+            dev.set_current()
+            half_bytes = grid * bs * itemsize
+            d_scratch = dev.allocate(2 * half_bytes, stream=active_stream)
+            try:
+                scratch_ptr = int(d_scratch.handle)
+                ker.launch(
+                    active_stream,
+                    grid,
+                    256,
+                    np.int32(n_nodes),
+                    np.int32(bs),
+                    np.uint64(int(handle)),
+                    np.uint64(scratch_ptr),
+                    np.uint64(scratch_ptr + half_bytes),
+                )
+                host = np.empty((2, grid, bs), dtype=dtype)
+                host_buf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+                d_scratch.copy_to(host_buf, stream=active_stream)
+                active_stream.sync()
+                local_mins = np.min(host[0], axis=0).astype(np.float64, copy=False)
+                local_maxs = np.max(host[1], axis=0).astype(np.float64, copy=False)
+            finally:
+                d_scratch.close()
+    finally:
+        vec.restoreCUDAHandle(handle, "r")
+
+    if comm_size(comm) > 1:
+        from mpi4py import MPI
+
+        mpi_comm = comm.tompi4py() if hasattr(comm, "tompi4py") else comm
+        global_mins = np.empty(bs, dtype=np.float64)
+        global_maxs = np.empty(bs, dtype=np.float64)
+        mpi_comm.Allreduce(local_mins, global_mins, op=MPI.MIN)
+        mpi_comm.Allreduce(local_maxs, global_maxs, op=MPI.MAX)
+        return global_mins, global_maxs
+    return local_mins, local_maxs

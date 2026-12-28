@@ -293,7 +293,7 @@ def run_sod_simulation(
         ksp.setType("bcgs")
         ksp.setTolerances(rtol=1e-3, atol=1e-12, max_it=120)
         ksp.getPC().setType(PETSc.PC.Type.JACOBI)
-        from cufem.petsc import set_pc_jacobi_fix_diagonal
+        from cufem.petsc import set_pc_jacobi_fix_diagonal, vec_stride_minmax
 
         set_pc_jacobi_fix_diagonal(ksp.getPC(), False)
 
@@ -351,14 +351,9 @@ def run_sod_simulation(
             )
 
         def _update_viscosity(vec: Any, use_rv: bool) -> tuple[float, float, float]:
-            _, min_rho = vec.strideMin(0)
-            _, max_rho = vec.strideMax(0)
-            _, min_mx = vec.strideMin(1)
-            _, max_mx = vec.strideMax(1)
-            _, min_my = vec.strideMin(2)
-            _, max_my = vec.strideMax(2)
-            _, min_E = vec.strideMin(3)
-            _, max_E = vec.strideMax(3)
+            mins, maxs = vec_stride_minmax(vec, block_size=4)
+            min_rho, min_mx, min_my, min_E = (float(v) for v in mins)
+            max_rho, max_mx, max_my, max_E = (float(v) for v in maxs)
 
             norm_rho = max(0.5 * (max_rho - min_rho), 1e-8 * max(abs(max_rho), 1.0))
             norm_mom = max(
