@@ -22,6 +22,7 @@ class CoeffSumFactPlan:
     needs_grad: bool
     tp: TensorProductTable
     is_collocated_identity: bool
+    is_cell_constant: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,12 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
         ctp = ce.table.tensor_product
         assert ctp is not None
         max_p1d = max(max_p1d, ctp.num_dofs_1d[0])
+        is_cell_const = (
+            all(p == 1 for p in ctp.num_dofs_1d)
+            and ce.needs_value
+            and not ce.needs_grad
+            and bool(np.allclose(ctp.basis_1d[0], 1.0, atol=1e-14))
+        )
         coeff_plans.append(
             CoeffSumFactPlan(
                 coeff_index=ce.coeff_index,
@@ -127,6 +134,7 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
                 needs_grad=ce.needs_grad,
                 tp=ctp,
                 is_collocated_identity=ctp.is_collocated_identity,
+                is_cell_constant=is_cell_const,
             )
         )
 

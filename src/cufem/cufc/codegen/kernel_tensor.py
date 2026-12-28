@@ -126,6 +126,9 @@ def _emit_1d_tables(
 
     coeff_map: dict[int, tuple[str, str, str | None]] = {}
     for cp in sf.coeff_plans:
+        if cp.is_cell_constant:
+            coeff_map[cp.coeff_index] = ("", "", None)
+            continue
         b1 = cp.tp.basis_1d[0]
         d1 = cp.tp.deriv_1d[0]
         b_name = ""
@@ -325,6 +328,26 @@ def _choose_cells_per_block(tpc: int, cell_smem_bytes: int, max_smem: int = 2457
     return max(1, cpb)
 
 
+def _choose_component_batch_size(
+    cpb: int,
+    base_fixed_scalars: int,
+    scratch_per_batch_scalars: int,
+    max_bs: int,
+    scalar_bytes: int,
+    max_smem: int = 24576,
+) -> int:
+    """Choose component batch width fitting in ``max_smem`` without shrinking ``cpb``."""
+    if max_bs <= 1 or scratch_per_batch_scalars <= 0:
+        return 1
+    budget_scalars = max_smem // max(1, max(1, cpb) * scalar_bytes)
+    avail_scalars = max(0, budget_scalars - base_fixed_scalars)
+    return max(1, min(max_bs, avail_scalars // scratch_per_batch_scalars))
+
+
+def _batch_offset_prefix(b: int, slice_scalars: int) -> str:
+    return f"{b * slice_scalars} + " if b > 0 else ""
+
+
 def _emit_2d_quad_kernel(
     ir: KernelIR,
     sf: SumFactPlan,
@@ -354,13 +377,28 @@ def _emit_2d_quad_kernel(
     needs_geom = _needs_geometry(ir)
     coord_scalars = (Pc * Pc * gdim) if needs_geom else 0
     slice_scalars = M * pad_M
-    # Three reusable 2D scratch slabs s_w0, s_w1, s_w2 per cell
-    cell_scalars = coord_scalars + 3 * slice_scalars
+    # Choose cpb first from unbatched (B=1) footprint so component batching never shrinks cpb.
+    base_cell_scalars = coord_scalars + 3 * slice_scalars
     cpb = (
         cells_per_block_override
         if cells_per_block_override is not None
-        else _choose_cells_per_block(M * M, cell_scalars * scalar_bytes)
+        else _choose_cells_per_block(M * M, base_cell_scalars * scalar_bytes)
     )
+    max_fwd_bs = max(
+        (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
+        default=1,
+    )
+    max_adj_bs = bs_test if (not is_scalar and not sf.is_diagonal) else 1
+    batch_size = _choose_component_batch_size(
+        cpb,
+        coord_scalars,
+        3 * slice_scalars,
+        max(1, max_fwd_bs, max_adj_bs),
+        scalar_bytes,
+    )
+    batch_slice = batch_size * slice_scalars
+    # Three reusable batched 2D scratch slabs s_w0, s_w1, s_w2 per cell
+    cell_scalars = coord_scalars + 3 * batch_slice
     min_blocks = (
         min_blocks_per_sm_override
         if min_blocks_per_sm_override is not None
@@ -402,8 +440,8 @@ def _emit_2d_quad_kernel(
             "    const bool has_x_bc = (x_bc_mask != nullptr);",
             f"    {ctype}* s_cell = smem + local_cell * {cell_scalars};",
             f"    {ctype}* s_w0 = s_cell + {coord_scalars};",
-            f"    {ctype}* s_w1 = s_w0 + {slice_scalars};",
-            f"    {ctype}* s_w2 = s_w1 + {slice_scalars};",
+            f"    {ctype}* s_w1 = s_w0 + {batch_slice};",
+            f"    {ctype}* s_w2 = s_w1 + {batch_slice};",
         ]
     )
 
@@ -420,13 +458,35 @@ def _emit_2d_quad_kernel(
             lines.append(f"        s_coords[a * {gdim} + {r}] = coords[v * {gdim} + {r}];")
         lines.append("    }")
 
-    # Stage 1 (G) + Stage 2 (B): Forward two-way sum-factorization for every coefficient
-    for cp in sf.coeff_plans:
+    # Stage 1 (G) + Stage 2 (B): DG0 direct register loads & batched 2D sum-factorization
+    had_pre_stage3_sync = False
+    non_dg0_indices = [
+        idx for idx, cp in enumerate(sf.coeff_plans) if not cp.is_cell_constant
+    ]
+    last_non_dg0_idx = non_dg0_indices[-1] if non_dg0_indices else -1
+    for cp_idx, cp in enumerate(sf.coeff_plans):
         ci = cp.coeff_index
-        P = cp.tp.num_dofs_1d[0]
         bs_c = cp.num_components
-        b_tab, d_tab, perm_tab = coeff_map[ci]
 
+        if cp.is_cell_constant:
+            lines.append(f"    const int c_dof_{ci} = active ? coeff_dofmap_{ci}[cell] : 0;")
+            for comp in range(bs_c):
+                gdof_expr = f"c_dof_{ci} * {bs_c} + {comp}" if bs_c > 1 else f"c_dof_{ci}"
+                if cp.is_action_coeff:
+                    lines.append(
+                        f"    const {ctype} w{ci}_val_{comp} = active ? "
+                        f"((has_x_bc && x_bc_mask[{gdof_expr}]) ? {zero} : "
+                        f"coeff_vec_{ci}[{gdof_expr}]) : {zero};"
+                    )
+                else:
+                    lines.append(
+                        f"    const {ctype} w{ci}_val_{comp} = "
+                        f"active ? coeff_vec_{ci}[{gdof_expr}] : {zero};"
+                    )
+            continue
+
+        P = cp.tp.num_dofs_1d[0]
+        b_tab, d_tab, perm_tab = coeff_map[ci]
         for comp in range(bs_c):
             if cp.needs_value:
                 lines.append(f"    {ctype} w{ci}_val_{comp} = {zero};")
@@ -434,96 +494,126 @@ def _emit_2d_quad_kernel(
                 lines.append(f"    {ctype} w{ci}_grad_{comp}_0 = {zero};")
                 lines.append(f"    {ctype} w{ci}_grad_{comp}_1 = {zero};")
 
-            # Gather u_tp[tx, ty] into s_w0
+        tp_idx = f"tx * {P} + ty"
+        src_idx = f"{perm_tab}[{tp_idx}]" if perm_tab else tp_idx
+        for c0 in range(0, bs_c, batch_size):
+            b_comps = list(range(c0, min(bs_c, c0 + batch_size)))
+            is_last_fwd_batch = (
+                cp_idx == last_non_dg0_idx and (c0 + batch_size >= bs_c)
+            )
+
+            # Gather batch into s_w0 with a single fused coeff_dofmap load per node
             lines.append(f"    if (active && tx < {P} && ty < {P}) {{")
-            tp_idx = f"tx * {P} + ty"
-            src_idx = f"{perm_tab}[{tp_idx}]" if perm_tab else tp_idx
-            if bs_c > 1:
-                lines.append(
-                    f"        const int gdof = coeff_dofmap_{ci}[cell * {P * P} + {src_idx}] "
-                    f"* {bs_c} + {comp};"
-                )
-            else:
-                lines.append(
-                    f"        const int gdof = coeff_dofmap_{ci}[cell * {P * P} + {src_idx}];"
-                )
-            if cp.is_action_coeff:
-                lines.append(
-                    f"        s_w0[tx * {pad_M} + ty] = "
-                    f"(has_x_bc && x_bc_mask[gdof]) ? {zero} : coeff_vec_{ci}[gdof];"
-                )
-            else:
-                lines.append(f"        s_w0[tx * {pad_M} + ty] = coeff_vec_{ci}[gdof];")
+            lines.append(
+                f"        const int base_dof = coeff_dofmap_{ci}[cell * {P * P} + {src_idx}];"
+            )
+            for b, comp in enumerate(b_comps):
+                bp = _batch_offset_prefix(b, slice_scalars)
+                gdof_expr = f"base_dof * {bs_c} + {comp}" if bs_c > 1 else "base_dof"
+                if bs_c > 1:
+                    lines.append(f"        const int gdof_{b} = {gdof_expr};")
+                    gdof_ref = f"gdof_{b}"
+                else:
+                    gdof_ref = gdof_expr
+                if cp.is_action_coeff:
+                    lines.append(
+                        f"        s_w0[{bp}tx * {pad_M} + ty] = "
+                        f"(has_x_bc && x_bc_mask[{gdof_ref}]) ? {zero} : "
+                        f"coeff_vec_{ci}[{gdof_ref}];"
+                    )
+                else:
+                    lines.append(
+                        f"        s_w0[{bp}tx * {pad_M} + ty] = coeff_vec_{ci}[{gdof_ref}];"
+                    )
             lines.append("    }")
             lines.append("    __syncthreads();")
+            had_pre_stage3_sync = True
 
             if cp.is_collocated_identity:
                 lines.append(f"    if (active && tx < {Q} && ty < {Q}) {{")
-                if cp.needs_value:
-                    lines.append(f"        w{ci}_val_{comp} = s_w0[tx * {pad_M} + ty];")
-                if cp.needs_grad:
-                    lines.append("        #pragma unroll")
-                    lines.append(f"        for (int ix = 0; ix < {P}; ++ix) {{")
-                    lines.append(
-                        f"            w{ci}_grad_{comp}_0 = fma({d_tab}[tx * {P} + ix], "
-                        f"s_w0[ix * {pad_M} + ty], w{ci}_grad_{comp}_0);"
-                    )
-                    lines.append("        }")
+                for b, comp in enumerate(b_comps):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    if cp.needs_value:
+                        lines.append(
+                            f"        w{ci}_val_{comp} = s_w0[{bp}tx * {pad_M} + ty];"
+                        )
+                    if cp.needs_grad:
+                        lines.append("        #pragma unroll")
+                        lines.append(f"        for (int ix = 0; ix < {P}; ++ix) {{")
+                        lines.append(
+                            f"            w{ci}_grad_{comp}_0 = fma({d_tab}[tx * {P} + ix], "
+                            f"s_w0[{bp}ix * {pad_M} + ty], w{ci}_grad_{comp}_0);"
+                        )
+                        lines.append("        }")
+                        lines.append("        #pragma unroll")
+                        lines.append(f"        for (int iy = 0; iy < {P}; ++iy) {{")
+                        lines.append(
+                            f"            w{ci}_grad_{comp}_1 = fma({d_tab}[ty * {P} + iy], "
+                            f"s_w0[{bp}tx * {pad_M} + iy], w{ci}_grad_{comp}_1);"
+                        )
+                        lines.append("        }")
+                lines.append("    }")
+                if not (is_scalar and is_last_fwd_batch):
+                    lines.append("    __syncthreads();")
+            else:
+                # Pass 1 (contract y) for entire batch: tx < P, ty (qy) < Q
+                lines.append(f"    if (active && tx < {P} && ty < {Q}) {{")
+                for b, _comp in enumerate(b_comps):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    lines.append(f"        {ctype} sb_{b} = {zero};")
+                    if cp.needs_grad:
+                        lines.append(f"        {ctype} sd_{b} = {zero};")
                     lines.append("        #pragma unroll")
                     lines.append(f"        for (int iy = 0; iy < {P}; ++iy) {{")
                     lines.append(
-                        f"            w{ci}_grad_{comp}_1 = fma({d_tab}[ty * {P} + iy], "
-                        f"s_w0[tx * {pad_M} + iy], w{ci}_grad_{comp}_1);"
+                        f"            const {ctype} uval = s_w0[{bp}tx * {pad_M} + iy];"
                     )
+                    lines.append(f"            sb_{b} = fma({b_tab}[ty * {P} + iy], uval, sb_{b});")
+                    if cp.needs_grad:
+                        lines.append(
+                            f"            sd_{b} = fma({d_tab}[ty * {P} + iy], uval, sd_{b});"
+                        )
                     lines.append("        }")
-                lines.append("    }")
-                lines.append("    __syncthreads();")
-            else:
-                # Pass 1 (contract y): tx < P, ty (qy) < Q
-                lines.append(f"    if (active && tx < {P} && ty < {Q}) {{")
-                lines.append(f"        {ctype} sb = {zero};")
-                if cp.needs_grad:
-                    lines.append(f"        {ctype} sd = {zero};")
-                lines.append("        #pragma unroll")
-                lines.append(f"        for (int iy = 0; iy < {P}; ++iy) {{")
-                lines.append(f"            const {ctype} uval = s_w0[tx * {pad_M} + iy];")
-                lines.append(f"            sb = fma({b_tab}[ty * {P} + iy], uval, sb);")
-                if cp.needs_grad:
-                    lines.append(f"            sd = fma({d_tab}[ty * {P} + iy], uval, sd);")
-                lines.append("        }")
-                lines.append(f"        s_w1[tx * {pad_M} + ty] = sb;")
-                if cp.needs_grad:
-                    lines.append(f"        s_w2[tx * {pad_M} + ty] = sd;")
+                    lines.append(f"        s_w1[{bp}tx * {pad_M} + ty] = sb_{b};")
+                    if cp.needs_grad:
+                        lines.append(f"        s_w2[{bp}tx * {pad_M} + ty] = sd_{b};")
                 lines.append("    }")
                 lines.append("    __syncthreads();")
 
-                # Pass 2 (contract x into registers): tx (qx) < Q, ty (qy) < Q
+                # Pass 2 (contract x into registers) for entire batch: tx (qx) < Q, ty (qy) < Q
                 lines.append(f"    if (active && tx < {Q} && ty < {Q}) {{")
                 lines.append("        #pragma unroll")
                 lines.append(f"        for (int ix = 0; ix < {P}; ++ix) {{")
-                lines.append(f"            const {ctype} tb = s_w1[ix * {pad_M} + ty];")
                 if cp.needs_value or cp.needs_grad:
                     lines.append(f"            const {ctype} bx = {b_tab}[tx * {P} + ix];")
-                if cp.needs_value:
-                    lines.append(
-                        f"            w{ci}_val_{comp} = fma(bx, tb, w{ci}_val_{comp});"
-                    )
                 if cp.needs_grad:
+                    lines.append(f"            const {ctype} dx = {d_tab}[tx * {P} + ix];")
+                for b, comp in enumerate(b_comps):
+                    bp = _batch_offset_prefix(b, slice_scalars)
                     lines.append(
-                        f"            w{ci}_grad_{comp}_0 = fma({d_tab}[tx * {P} + ix], tb, "
-                        f"w{ci}_grad_{comp}_0);"
+                        f"            const {ctype} tb_{b} = s_w1[{bp}ix * {pad_M} + ty];"
                     )
-                    lines.append(
-                        f"            w{ci}_grad_{comp}_1 = fma(bx, s_w2[ix * {pad_M} + ty], "
-                        f"w{ci}_grad_{comp}_1);"
-                    )
+                    if cp.needs_value:
+                        lines.append(
+                            f"            w{ci}_val_{comp} = fma(bx, tb_{b}, w{ci}_val_{comp});"
+                        )
+                    if cp.needs_grad:
+                        lines.append(
+                            f"            w{ci}_grad_{comp}_0 = fma(dx, tb_{b}, "
+                            f"w{ci}_grad_{comp}_0);"
+                        )
+                        lines.append(
+                            f"            w{ci}_grad_{comp}_1 = fma(bx, "
+                            f"s_w2[{bp}ix * {pad_M} + ty], w{ci}_grad_{comp}_1);"
+                        )
                 lines.append("        }")
                 lines.append("    }")
-                lines.append("    __syncthreads();")
+                if not (is_scalar and is_last_fwd_batch):
+                    lines.append("    __syncthreads();")
 
     # Stage 3 (D): Quadrature-point physics in registers for (qx = tx, qy = ty)
-    if needs_geom and not sf.coeff_plans:
-        # Ensure s_coords load is visible when there were 0 coefficients (diagonal mode!)
+    if needs_geom and not had_pre_stage3_sync:
+        # Ensure s_coords load is visible when there were 0 non-DG0 coefficients
         lines.append("    __syncthreads();")
 
     # Declare output registers across all fluxes / diagonal terms
@@ -603,6 +693,7 @@ def _emit_2d_quad_kernel(
                 lines.append("    }")
                 lines.append("    __syncthreads();")
     else:
+        active_comps: list[tuple[int, int | None, int | None, int | None]] = []
         for comp in range(bs_test):
             f_val_k = next(
                 (
@@ -622,92 +713,121 @@ def _emit_2d_quad_kernel(
             )
             if f_val_k is None and f_g0_k is None and f_g1_k is None:
                 continue
+            active_comps.append((comp, f_val_k, f_g0_k, f_g1_k))
 
-            lines.append(f"    {ctype} y_loc_{comp} = {zero};")
+        for c0 in range(0, len(active_comps), batch_size):
+            batch = active_comps[c0 : c0 + batch_size]
+            is_last_batch = c0 + batch_size >= len(active_comps)
+
+            for comp, _fv, _fg0, _fg1 in batch:
+                lines.append(f"    {ctype} y_loc_{comp} = {zero};")
             lines.append(f"    if (active && tx < {Q} && ty < {Q}) {{")
-            if f_val_k is not None:
-                lines.append(f"        s_w0[tx * {pad_M} + ty] = out_q_{f_val_k};")
-            if f_g0_k is not None:
-                lines.append(f"        s_w1[tx * {pad_M} + ty] = out_q_{f_g0_k};")
-            if f_g1_k is not None:
-                lines.append(f"        s_w2[tx * {pad_M} + ty] = out_q_{f_g1_k};")
+            for b, (_comp, f_val_k, f_g0_k, f_g1_k) in enumerate(batch):
+                bp = _batch_offset_prefix(b, slice_scalars)
+                if f_val_k is not None:
+                    lines.append(f"        s_w0[{bp}tx * {pad_M} + ty] = out_q_{f_val_k};")
+                if f_g0_k is not None:
+                    lines.append(f"        s_w1[{bp}tx * {pad_M} + ty] = out_q_{f_g0_k};")
+                if f_g1_k is not None:
+                    lines.append(f"        s_w2[{bp}tx * {pad_M} + ty] = out_q_{f_g1_k};")
             lines.append("    }")
             lines.append("    __syncthreads();")
 
             if sf.test_is_collocated_identity:
                 lines.append(f"    if (active && tx < {Pt} && ty < {Pt}) {{")
-                if f_val_k is not None:
-                    lines.append(f"        y_loc_{comp} = s_w0[tx * {pad_M} + ty];")
-                if f_g0_k is not None:
-                    lines.append("        #pragma unroll")
-                    lines.append(f"        for (int qx = 0; qx < {Q}; ++qx) {{")
-                    lines.append(
-                        f"            y_loc_{comp} = fma(c_test_D[qx * {Pt} + tx], "
-                        f"s_w1[qx * {pad_M} + ty], y_loc_{comp});"
-                    )
-                    lines.append("        }")
-                if f_g1_k is not None:
-                    lines.append("        #pragma unroll")
-                    lines.append(f"        for (int qy = 0; qy < {Q}; ++qy) {{")
-                    lines.append(
-                        f"            y_loc_{comp} = fma(c_test_D[qy * {Pt} + ty], "
-                        f"s_w2[tx * {pad_M} + qy], y_loc_{comp});"
-                    )
-                    lines.append("        }")
+                for b, (comp, f_val_k, f_g0_k, f_g1_k) in enumerate(batch):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    if f_val_k is not None:
+                        lines.append(f"        y_loc_{comp} = s_w0[{bp}tx * {pad_M} + ty];")
+                    if f_g0_k is not None:
+                        lines.append("        #pragma unroll")
+                        lines.append(f"        for (int qx = 0; qx < {Q}; ++qx) {{")
+                        lines.append(
+                            f"            y_loc_{comp} = fma(c_test_D[qx * {Pt} + tx], "
+                            f"s_w1[{bp}qx * {pad_M} + ty], y_loc_{comp});"
+                        )
+                        lines.append("        }")
+                    if f_g1_k is not None:
+                        lines.append("        #pragma unroll")
+                        lines.append(f"        for (int qy = 0; qy < {Q}; ++qy) {{")
+                        lines.append(
+                            f"            y_loc_{comp} = fma(c_test_D[qy * {Pt} + ty], "
+                            f"s_w2[{bp}tx * {pad_M} + qy], y_loc_{comp});"
+                        )
+                        lines.append("        }")
                 lines.append("    }")
-                lines.append("    __syncthreads();")
+                if not is_last_batch:
+                    lines.append("    __syncthreads();")
             else:
-                # Pass 1 (x-adjoint): ix = tx < Pt, qy = ty < Q
-                lines.append(f"    {ctype} tx_by_{comp} = {zero};")
-                lines.append(f"    {ctype} tx_dy_{comp} = {zero};")
+                # Pass 1 (x-adjoint) for entire batch: ix = tx < Pt, qy = ty < Q
+                for comp, _fv, _fg0, _fg1 in batch:
+                    lines.append(f"    {ctype} tx_by_{comp} = {zero};")
+                    lines.append(f"    {ctype} tx_dy_{comp} = {zero};")
+                need_bx = any(fv is not None or fg1 is not None for _c, fv, _fg0, fg1 in batch)
+                need_dx = any(fg0 is not None for _c, _fv, fg0, _fg1 in batch)
                 lines.append(f"    if (active && tx < {Pt} && ty < {Q}) {{")
                 lines.append("        #pragma unroll")
                 lines.append(f"        for (int qx = 0; qx < {Q}; ++qx) {{")
-                if f_val_k is not None or f_g1_k is not None:
+                if need_bx:
                     lines.append(f"            const {ctype} bx = c_test_B[qx * {Pt} + tx];")
-                if f_val_k is not None:
-                    lines.append(
-                        f"            tx_by_{comp} = fma(bx, s_w0[qx * {pad_M} + ty], "
-                        f"tx_by_{comp});"
-                    )
-                if f_g0_k is not None:
-                    lines.append(
-                        f"            tx_by_{comp} = fma(c_test_D[qx * {Pt} + tx], "
-                        f"s_w1[qx * {pad_M} + ty], tx_by_{comp});"
-                    )
-                if f_g1_k is not None:
-                    lines.append(
-                        f"            tx_dy_{comp} = fma(bx, s_w2[qx * {pad_M} + ty], "
-                        f"tx_dy_{comp});"
-                    )
+                if need_dx:
+                    lines.append(f"            const {ctype} dx = c_test_D[qx * {Pt} + tx];")
+                for b, (comp, f_val_k, f_g0_k, f_g1_k) in enumerate(batch):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    if f_val_k is not None:
+                        lines.append(
+                            f"            tx_by_{comp} = fma(bx, s_w0[{bp}qx * {pad_M} + ty], "
+                            f"tx_by_{comp});"
+                        )
+                    if f_g0_k is not None:
+                        lines.append(
+                            f"            tx_by_{comp} = fma(dx, s_w1[{bp}qx * {pad_M} + ty], "
+                            f"tx_by_{comp});"
+                        )
+                    if f_g1_k is not None:
+                        lines.append(
+                            f"            tx_dy_{comp} = fma(bx, s_w2[{bp}qx * {pad_M} + ty], "
+                            f"tx_dy_{comp});"
+                        )
                 lines.append("        }")
                 lines.append("    }")
                 lines.append("    __syncthreads();")
                 lines.append(f"    if (active && tx < {Pt} && ty < {Q}) {{")
-                if f_val_k is not None or f_g0_k is not None:
-                    lines.append(f"        s_w0[tx * {pad_M} + ty] = tx_by_{comp};")
-                if f_g1_k is not None:
-                    lines.append(f"        s_w1[tx * {pad_M} + ty] = tx_dy_{comp};")
+                for b, (comp, f_val_k, f_g0_k, f_g1_k) in enumerate(batch):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    if f_val_k is not None or f_g0_k is not None:
+                        lines.append(f"        s_w0[{bp}tx * {pad_M} + ty] = tx_by_{comp};")
+                    if f_g1_k is not None:
+                        lines.append(f"        s_w1[{bp}tx * {pad_M} + ty] = tx_dy_{comp};")
                 lines.append("    }")
                 lines.append("    __syncthreads();")
 
-                # Pass 2 (y-adjoint): ix = tx < Pt, iy = ty < Pt
+                # Pass 2 (y-adjoint) for entire batch: ix = tx < Pt, iy = ty < Pt
+                need_by = any(fv is not None or fg0 is not None for _c, fv, fg0, _fg1 in batch)
+                need_dy = any(fg1 is not None for _c, _fv, _fg0, fg1 in batch)
                 lines.append(f"    if (active && tx < {Pt} && ty < {Pt}) {{")
                 lines.append("        #pragma unroll")
                 lines.append(f"        for (int qy = 0; qy < {Q}; ++qy) {{")
-                if f_val_k is not None or f_g0_k is not None:
-                    lines.append(
-                        f"            y_loc_{comp} = fma(c_test_B[qy * {Pt} + ty], "
-                        f"s_w0[tx * {pad_M} + qy], y_loc_{comp});"
-                    )
-                if f_g1_k is not None:
-                    lines.append(
-                        f"            y_loc_{comp} = fma(c_test_D[qy * {Pt} + ty], "
-                        f"s_w1[tx * {pad_M} + qy], y_loc_{comp});"
-                    )
+                if need_by:
+                    lines.append(f"            const {ctype} by = c_test_B[qy * {Pt} + ty];")
+                if need_dy:
+                    lines.append(f"            const {ctype} dy = c_test_D[qy * {Pt} + ty];")
+                for b, (comp, f_val_k, f_g0_k, f_g1_k) in enumerate(batch):
+                    bp = _batch_offset_prefix(b, slice_scalars)
+                    if f_val_k is not None or f_g0_k is not None:
+                        lines.append(
+                            f"            y_loc_{comp} = fma(by, "
+                            f"s_w0[{bp}tx * {pad_M} + qy], y_loc_{comp});"
+                        )
+                    if f_g1_k is not None:
+                        lines.append(
+                            f"            y_loc_{comp} = fma(dy, "
+                            f"s_w1[{bp}tx * {pad_M} + qy], y_loc_{comp});"
+                        )
                 lines.append("        }")
                 lines.append("    }")
-                lines.append("    __syncthreads();")
+                if not is_last_batch:
+                    lines.append("    __syncthreads();")
 
     # Stage 5 (G^T): Scatter back to global y (with optional std<-tp permutation + BC mask)
     lines.append(f"    if (active && tx < {Pt} && ty < {Pt}) {{")
@@ -794,6 +914,8 @@ def _emit_3d_hex_kernel(
     coeff_dz_off: dict[tuple[int, int], int] = {}
     needs_u_tmp = False
     for cp in sf.coeff_plans:
+        if cp.is_cell_constant:
+            continue
         for comp in range(cp.num_components):
             coeff_bz_off[(cp.coeff_index, comp)] = off
             off += slab_3d
@@ -845,14 +967,44 @@ def _emit_3d_hex_kernel(
     else:
         u_tmp_off = s2d_0_off
 
-    cell_scalars = max(1, off)
-    cell_smem_bytes = cell_scalars * scalar_bytes
-    # Allow up to 48 KB static shared memory (using 24 KB target for >=2 blocks/SM when small)
+    base_cell_scalars = max(1, off)
+    base_cell_smem_bytes = base_cell_scalars * scalar_bytes
+    # Choose cpb first from unbatched (B=1) footprint so 2D scratch batching never shrinks cpb.
     cpb = (
         cells_per_block_override
         if cells_per_block_override is not None
-        else _choose_cells_per_block(M * M, cell_smem_bytes, max_smem=24576)
+        else _choose_cells_per_block(M * M, base_cell_smem_bytes, max_smem=24576)
     )
+    fixed_3d_scalars = off - 3 * slice_2d
+    max_fwd_bs_3d = max(
+        (
+            cp.num_components
+            for cp in sf.coeff_plans
+            if not cp.is_cell_constant and not cp.is_collocated_identity
+        ),
+        default=1,
+    )
+    max_adj_bs_3d = bs_test if (not is_scalar and not sf.is_diagonal) else 1
+    batch_size_3d = _choose_component_batch_size(
+        cpb,
+        fixed_3d_scalars,
+        3 * slice_2d,
+        max(1, max_fwd_bs_3d, max_adj_bs_3d),
+        scalar_bytes,
+        max_smem=24576,
+    )
+    batch_2d = batch_size_3d * slice_2d
+    delta_2d = 3 * (batch_size_3d - 1) * slice_2d
+    s2d_1_off = s2d_0_off + batch_2d
+    s2d_2_off = s2d_1_off + batch_2d
+    if delta_2d > 0:
+        coeff_bz_off = {k: v + delta_2d for k, v in coeff_bz_off.items()}
+        coeff_dz_off = {k: v + delta_2d for k, v in coeff_dz_off.items()}
+        out_z_off = {k: v + delta_2d for k, v in out_z_off.items()}
+        if u_tmp_off >= 3 * slice_2d + coord_scalars:
+            u_tmp_off += delta_2d
+
+    cell_scalars = max(1, off + delta_2d)
     min_blocks = (
         min_blocks_per_sm_override
         if min_blocks_per_sm_override is not None
@@ -915,12 +1067,60 @@ def _emit_3d_hex_kernel(
     if needs_u_tmp:
         lines.append(f"    {ctype}* s_u_tmp = s_cell + {u_tmp_off};")
 
+    had_stage1_sync = False
     for cp in sf.coeff_plans:
         ci = cp.coeff_index
+        bs_c = cp.num_components
+        if cp.is_cell_constant:
+            lines.append(f"    const int c_dof_{ci} = active ? coeff_dofmap_{ci}[cell] : 0;")
+            for comp in range(bs_c):
+                gdof_expr = f"c_dof_{ci} * {bs_c} + {comp}" if bs_c > 1 else f"c_dof_{ci}"
+                if cp.is_action_coeff:
+                    lines.append(
+                        f"    const {ctype} w{ci}_val_{comp} = active ? "
+                        f"((has_x_bc && x_bc_mask[{gdof_expr}]) ? {zero} : "
+                        f"coeff_vec_{ci}[{gdof_expr}]) : {zero};"
+                    )
+                else:
+                    lines.append(
+                        f"    const {ctype} w{ci}_val_{comp} = "
+                        f"active ? coeff_vec_{ci}[{gdof_expr}] : {zero};"
+                    )
+            continue
+
         P = cp.tp.num_dofs_1d[0]
         n_p3 = P * P * P
-        bs_c = cp.num_components
         b_tab, d_tab, perm_tab = coeff_map[ci]
+        had_stage1_sync = True
+
+        if cp.is_collocated_identity and bs_c > 1:
+            for comp in range(bs_c):
+                bz_ptr = f"s_c{ci}_{comp}_bz"
+                lines.append(f"    {ctype}* {bz_ptr} = s_cell + {coeff_bz_off[(ci, comp)]};")
+            lines.append(f"    if (active && tx < {P} && ty < {P}) {{")
+            lines.append(f"        for (int iz = 0; iz < {P}; ++iz) {{")
+            tp_idx = f"(tx * {P} + ty) * {P} + iz"
+            src_idx = f"{perm_tab}[{tp_idx}]" if perm_tab else tp_idx
+            lines.append(
+                f"            const int base_dof = coeff_dofmap_{ci}[cell * {n_p3} + {src_idx}];"
+            )
+            s_idx = f"(tx * {M} + ty) * {pad_M} + iz"
+            for comp in range(bs_c):
+                gdof_ref = f"gdof_{comp}"
+                lines.append(f"            const int {gdof_ref} = base_dof * {bs_c} + {comp};")
+                if cp.is_action_coeff:
+                    lines.append(
+                        f"            s_c{ci}_{comp}_bz[{s_idx}] = "
+                        f"(has_x_bc && x_bc_mask[{gdof_ref}]) ? {zero} : "
+                        f"coeff_vec_{ci}[{gdof_ref}];"
+                    )
+                else:
+                    lines.append(
+                        f"            s_c{ci}_{comp}_bz[{s_idx}] = coeff_vec_{ci}[{gdof_ref}];"
+                    )
+            lines.append("        }")
+            lines.append("    }")
+            continue
 
         for comp in range(bs_c):
             bz_ptr = f"s_c{ci}_{comp}_bz"
@@ -976,7 +1176,8 @@ def _emit_3d_hex_kernel(
                 lines.append("        }")
             lines.append("    }")
 
-    lines.append("    __syncthreads();")
+    if needs_geom or had_stage1_sync:
+        lines.append("    __syncthreads();")
 
     # Declare output slab pointers
     for (comp, tag), off_val in out_z_off.items():
@@ -989,13 +1190,13 @@ def _emit_3d_hex_kernel(
 
     # Stage 2 (B) y- and x-passes for this qz slice
     for cp in sf.coeff_plans:
+        if cp.is_cell_constant:
+            continue
         ci = cp.coeff_index
         P = cp.tp.num_dofs_1d[0]
         bs_c = cp.num_components
         b_tab, d_tab, _ = coeff_map[ci]
         for comp in range(bs_c):
-            bz_ptr = f"s_c{ci}_{comp}_bz"
-            dz_ptr = f"s_c{ci}_{comp}_dz"
             if cp.needs_value:
                 lines.append(f"        {ctype} w{ci}_val_{comp} = {zero};")
             if cp.needs_grad:
@@ -1003,7 +1204,9 @@ def _emit_3d_hex_kernel(
                 lines.append(f"        {ctype} w{ci}_grad_{comp}_1 = {zero};")
                 lines.append(f"        {ctype} w{ci}_grad_{comp}_2 = {zero};")
 
-            if cp.is_collocated_identity:
+        if cp.is_collocated_identity:
+            for comp in range(bs_c):
+                bz_ptr = f"s_c{ci}_{comp}_bz"
                 lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
                 if cp.needs_value:
                     lines.append(
@@ -1032,13 +1235,20 @@ def _emit_3d_hex_kernel(
                     )
                     lines.append("            }")
                 lines.append("        }")
-            else:
-                # Pass 2 (contract y): tx < P, ty (qy) < Q
-                lines.append(f"        if (active && tx < {P} && ty < {Q}) {{")
-                lines.append(f"            {ctype} sy_bb = {zero};")
+            continue
+
+        for c0 in range(0, bs_c, batch_size_3d):
+            b_comps = list(range(c0, min(bs_c, c0 + batch_size_3d)))
+            # Pass 2 (contract y) for batch: tx < P, ty (qy) < Q
+            lines.append(f"        if (active && tx < {P} && ty < {Q}) {{")
+            for b, comp in enumerate(b_comps):
+                bp = _batch_offset_prefix(b, slice_2d)
+                bz_ptr = f"s_c{ci}_{comp}_bz"
+                dz_ptr = f"s_c{ci}_{comp}_dz"
+                lines.append(f"            {ctype} sy_bb_{b} = {zero};")
                 if cp.needs_grad:
-                    lines.append(f"            {ctype} sy_db = {zero};")
-                    lines.append(f"            {ctype} sy_bd = {zero};")
+                    lines.append(f"            {ctype} sy_db_{b} = {zero};")
+                    lines.append(f"            {ctype} sy_bd_{b} = {zero};")
                 lines.append("            #pragma unroll")
                 lines.append(f"            for (int iy = 0; iy < {P}; ++iy) {{")
                 lines.append(
@@ -1046,49 +1256,55 @@ def _emit_3d_hex_kernel(
                     f"{bz_ptr}[(tx * {M} + iy) * {pad_M} + qz];"
                 )
                 lines.append(f"                const {ctype} by = {b_tab}[ty * {P} + iy];")
-                lines.append("                sy_bb = fma(by, vbz, sy_bb);")
+                lines.append(f"                sy_bb_{b} = fma(by, vbz, sy_bb_{b});")
                 if cp.needs_grad:
                     lines.append(
-                        f"                sy_db = fma({d_tab}[ty * {P} + iy], vbz, sy_db);"
+                        f"                sy_db_{b} = fma({d_tab}[ty * {P} + iy], vbz, sy_db_{b});"
                     )
                     lines.append(
-                        f"                sy_bd = fma(by, "
-                        f"{dz_ptr}[(tx * {M} + iy) * {pad_M} + qz], sy_bd);"
+                        f"                sy_bd_{b} = fma(by, "
+                        f"{dz_ptr}[(tx * {M} + iy) * {pad_M} + qz], sy_bd_{b});"
                     )
                 lines.append("            }")
-                lines.append(f"            s_2d_0[tx * {pad_M} + ty] = sy_bb;")
+                lines.append(f"            s_2d_0[{bp}tx * {pad_M} + ty] = sy_bb_{b};")
                 if cp.needs_grad:
-                    lines.append(f"            s_2d_1[tx * {pad_M} + ty] = sy_db;")
-                    lines.append(f"            s_2d_2[tx * {pad_M} + ty] = sy_bd;")
-                lines.append("        }")
-                lines.append("        __syncthreads();")
+                    lines.append(f"            s_2d_1[{bp}tx * {pad_M} + ty] = sy_db_{b};")
+                    lines.append(f"            s_2d_2[{bp}tx * {pad_M} + ty] = sy_bd_{b};")
+            lines.append("        }")
+            lines.append("        __syncthreads();")
 
-                # Pass 3 (contract x into registers): tx (qx) < Q, ty (qy) < Q
-                lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
-                lines.append("            #pragma unroll")
-                lines.append(f"            for (int ix = 0; ix < {P}; ++ix) {{")
-                lines.append(f"                const {ctype} tbb = s_2d_0[ix * {pad_M} + ty];")
-                lines.append(f"                const {ctype} bx = {b_tab}[tx * {P} + ix];")
+            # Pass 3 (contract x into registers) for batch: tx (qx) < Q, ty (qy) < Q
+            lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
+            lines.append("            #pragma unroll")
+            lines.append(f"            for (int ix = 0; ix < {P}; ++ix) {{")
+            lines.append(f"                const {ctype} bx = {b_tab}[tx * {P} + ix];")
+            if cp.needs_grad:
+                lines.append(f"                const {ctype} dx = {d_tab}[tx * {P} + ix];")
+            for b, comp in enumerate(b_comps):
+                bp = _batch_offset_prefix(b, slice_2d)
+                lines.append(
+                    f"                const {ctype} tbb_{b} = s_2d_0[{bp}ix * {pad_M} + ty];"
+                )
                 if cp.needs_value:
                     lines.append(
-                        f"                w{ci}_val_{comp} = fma(bx, tbb, w{ci}_val_{comp});"
+                        f"                w{ci}_val_{comp} = fma(bx, tbb_{b}, w{ci}_val_{comp});"
                     )
                 if cp.needs_grad:
                     lines.append(
-                        f"                w{ci}_grad_{comp}_0 = fma({d_tab}[tx * {P} + ix], "
-                        f"tbb, w{ci}_grad_{comp}_0);"
+                        f"                w{ci}_grad_{comp}_0 = fma(dx, tbb_{b}, "
+                        f"w{ci}_grad_{comp}_0);"
                     )
                     lines.append(
                         f"                w{ci}_grad_{comp}_1 = fma(bx, "
-                        f"s_2d_1[ix * {pad_M} + ty], w{ci}_grad_{comp}_1);"
+                        f"s_2d_1[{bp}ix * {pad_M} + ty], w{ci}_grad_{comp}_1);"
                     )
                     lines.append(
                         f"                w{ci}_grad_{comp}_2 = fma(bx, "
-                        f"s_2d_2[ix * {pad_M} + ty], w{ci}_grad_{comp}_2);"
+                        f"s_2d_2[{bp}ix * {pad_M} + ty], w{ci}_grad_{comp}_2);"
                     )
-                lines.append("            }")
-                lines.append("        }")
-                lines.append("        __syncthreads();")
+            lines.append("            }")
+            lines.append("        }")
+            lines.append("        __syncthreads();")
 
     # Stage 3 (D): Quadrature-point physics in registers at (qx = tx, qy = ty, qz)
     roots = ir.output_roots
@@ -1175,6 +1391,7 @@ def _emit_3d_hex_kernel(
             lines.append("        }")
             lines.append("        __syncthreads();")
     else:
+        active_comps_3d: list[tuple[int, int | None, int | None, int | None, int | None]] = []
         for comp in range(bs_test):
             f_val_k = next(
                 (
@@ -1198,147 +1415,237 @@ def _emit_3d_hex_kernel(
             )
             if f_val_k is None and f_g0_k is None and f_g1_k is None and f_g2_k is None:
                 continue
+            active_comps_3d.append((comp, f_val_k, f_g0_k, f_g1_k, f_g2_k))
 
+        for c0 in range(0, len(active_comps_3d), batch_size_3d):
+            batch_3d = active_comps_3d[c0 : c0 + batch_size_3d]
             if sf.test_is_collocated_identity:
-                if f_g2_k is not None:
-                    lines.append(
-                        f"        if (active && tx < {Pt} && ty < {Pt}) "
-                        f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz] = out_q_{f_g2_k};"
-                    )
-                if f_val_k is not None or f_g0_k is not None or f_g1_k is not None:
+                for comp, _fv, _fg0, _fg1, f_g2_k in batch_3d:
+                    if f_g2_k is not None:
+                        lines.append(
+                            f"        if (active && tx < {Pt} && ty < {Pt}) "
+                            f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz] = out_q_{f_g2_k};"
+                        )
+                xy_batch = [
+                    (b, item)
+                    for b, item in enumerate(batch_3d)
+                    if item[1] is not None or item[2] is not None or item[3] is not None
+                ]
+                if xy_batch:
                     lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
-                    if f_val_k is not None:
-                        lines.append(f"            s_2d_0[tx * {pad_M} + ty] = out_q_{f_val_k};")
-                    if f_g0_k is not None:
-                        lines.append(f"            s_2d_1[tx * {pad_M} + ty] = out_q_{f_g0_k};")
-                    if f_g1_k is not None:
-                        lines.append(f"            s_2d_2[tx * {pad_M} + ty] = out_q_{f_g1_k};")
+                    for b, (_comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        if f_val_k is not None:
+                            lines.append(
+                                f"            s_2d_0[{bp}tx * {pad_M} + ty] = out_q_{f_val_k};"
+                            )
+                        if f_g0_k is not None:
+                            lines.append(
+                                f"            s_2d_1[{bp}tx * {pad_M} + ty] = out_q_{f_g0_k};"
+                            )
+                        if f_g1_k is not None:
+                            lines.append(
+                                f"            s_2d_2[{bp}tx * {pad_M} + ty] = out_q_{f_g1_k};"
+                            )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
-                    lines.append(
-                        f"            {ctype} acc = "
-                        + (f"s_2d_0[tx * {pad_M} + ty];" if f_val_k is not None else f"{zero};")
-                    )
-                    if f_g0_k is not None:
-                        lines.append("            #pragma unroll")
-                        lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
+                    for b, (comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
                         lines.append(
-                            f"                acc = fma(c_test_D[qx * {Pt} + tx], "
-                            f"s_2d_1[qx * {pad_M} + ty], acc);"
+                            f"            {ctype} acc_{b} = "
+                            + (
+                                f"s_2d_0[{bp}tx * {pad_M} + ty];"
+                                if f_val_k is not None
+                                else f"{zero};"
+                            )
                         )
-                        lines.append("            }")
-                    if f_g1_k is not None:
-                        lines.append("            #pragma unroll")
-                        lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
+                        if f_g0_k is not None:
+                            lines.append("            #pragma unroll")
+                            lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
+                            lines.append(
+                                f"                acc_{b} = fma(c_test_D[qx * {Pt} + tx], "
+                                f"s_2d_1[{bp}qx * {pad_M} + ty], acc_{b});"
+                            )
+                            lines.append("            }")
+                        if f_g1_k is not None:
+                            lines.append("            #pragma unroll")
+                            lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
+                            lines.append(
+                                f"                acc_{b} = fma(c_test_D[qy * {Pt} + ty], "
+                                f"s_2d_2[{bp}tx * {pad_M} + qy], acc_{b});"
+                            )
+                            lines.append("            }")
                         lines.append(
-                            f"                acc = fma(c_test_D[qy * {Pt} + ty], "
-                            f"s_2d_2[tx * {pad_M} + qy], acc);"
+                            f"            s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz] = acc_{b};"
                         )
-                        lines.append("            }")
-                    lines.append(
-                        f"            s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz] = acc;"
-                    )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
             else:
-                # General 2-pass x, y adjoint for (F_val, F_grad_0, F_grad_1) -> s_out_{comp}_B
-                if f_val_k is not None or f_g0_k is not None or f_g1_k is not None:
+                xy_batch = [
+                    (b, item)
+                    for b, item in enumerate(batch_3d)
+                    if item[1] is not None or item[2] is not None or item[3] is not None
+                ]
+                if xy_batch:
                     lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
-                    if f_val_k is not None:
-                        lines.append(f"            s_2d_0[tx * {pad_M} + ty] = out_q_{f_val_k};")
-                    if f_g0_k is not None:
-                        lines.append(f"            s_2d_1[tx * {pad_M} + ty] = out_q_{f_g0_k};")
-                    if f_g1_k is not None:
-                        lines.append(f"            s_2d_2[tx * {pad_M} + ty] = out_q_{f_g1_k};")
+                    for b, (_comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        if f_val_k is not None:
+                            lines.append(
+                                f"            s_2d_0[{bp}tx * {pad_M} + ty] = out_q_{f_val_k};"
+                            )
+                        if f_g0_k is not None:
+                            lines.append(
+                                f"            s_2d_1[{bp}tx * {pad_M} + ty] = out_q_{f_g0_k};"
+                            )
+                        if f_g1_k is not None:
+                            lines.append(
+                                f"            s_2d_2[{bp}tx * {pad_M} + ty] = out_q_{f_g1_k};"
+                            )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
-                    lines.append(f"        {ctype} tx_by_{comp} = {zero};")
-                    lines.append(f"        {ctype} tx_dy_{comp} = {zero};")
+                    for _b, (comp, _fv, _fg0, _fg1, _fg2) in xy_batch:
+                        lines.append(f"        {ctype} tx_by_{comp} = {zero};")
+                        lines.append(f"        {ctype} tx_dy_{comp} = {zero};")
+                    need_bx = any(
+                        it[1] is not None or it[3] is not None for _b, it in xy_batch
+                    )
+                    need_dx = any(it[2] is not None for _b, it in xy_batch)
                     lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
-                    if f_val_k is not None or f_g1_k is not None:
+                    if need_bx:
                         lines.append(
                             f"                const {ctype} bx = c_test_B[qx * {Pt} + tx];"
                         )
-                    if f_val_k is not None:
+                    if need_dx:
                         lines.append(
-                            f"                tx_by_{comp} = fma(bx, s_2d_0[qx * {pad_M} + ty], "
-                            f"tx_by_{comp});"
+                            f"                const {ctype} dx = c_test_D[qx * {Pt} + tx];"
                         )
-                    if f_g0_k is not None:
-                        lines.append(
-                            f"                tx_by_{comp} = fma(c_test_D[qx * {Pt} + tx], "
-                            f"s_2d_1[qx * {pad_M} + ty], tx_by_{comp});"
-                        )
-                    if f_g1_k is not None:
-                        lines.append(
-                            f"                tx_dy_{comp} = fma(bx, s_2d_2[qx * {pad_M} + ty], "
-                            f"tx_dy_{comp});"
-                        )
+                    for b, (comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        if f_val_k is not None:
+                            lines.append(
+                                f"                tx_by_{comp} = fma(bx, "
+                                f"s_2d_0[{bp}qx * {pad_M} + ty], tx_by_{comp});"
+                            )
+                        if f_g0_k is not None:
+                            lines.append(
+                                f"                tx_by_{comp} = fma(dx, "
+                                f"s_2d_1[{bp}qx * {pad_M} + ty], tx_by_{comp});"
+                            )
+                        if f_g1_k is not None:
+                            lines.append(
+                                f"                tx_dy_{comp} = fma(bx, "
+                                f"s_2d_2[{bp}qx * {pad_M} + ty], tx_dy_{comp});"
+                            )
                     lines.append("            }")
                     lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
-                    if f_val_k is not None or f_g0_k is not None:
-                        lines.append(f"            s_2d_0[tx * {pad_M} + ty] = tx_by_{comp};")
-                    if f_g1_k is not None:
-                        lines.append(f"            s_2d_1[tx * {pad_M} + ty] = tx_dy_{comp};")
+                    for b, (comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        if f_val_k is not None or f_g0_k is not None:
+                            lines.append(
+                                f"            s_2d_0[{bp}tx * {pad_M} + ty] = tx_by_{comp};"
+                            )
+                        if f_g1_k is not None:
+                            lines.append(
+                                f"            s_2d_1[{bp}tx * {pad_M} + ty] = tx_dy_{comp};"
+                            )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
+                    need_by = any(
+                        it[1] is not None or it[2] is not None for _b, it in xy_batch
+                    )
+                    need_dy = any(it[3] is not None for _b, it in xy_batch)
                     lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
-                    lines.append(f"            {ctype} acc = {zero};")
+                    for b, _it in xy_batch:
+                        lines.append(f"            {ctype} acc_{b} = {zero};")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
-                    if f_val_k is not None or f_g0_k is not None:
+                    if need_by:
                         lines.append(
-                            f"                acc = fma(c_test_B[qy * {Pt} + ty], "
-                            f"s_2d_0[tx * {pad_M} + qy], acc);"
+                            f"                const {ctype} by = c_test_B[qy * {Pt} + ty];"
                         )
-                    if f_g1_k is not None:
+                    if need_dy:
                         lines.append(
-                            f"                acc = fma(c_test_D[qy * {Pt} + ty], "
-                            f"s_2d_1[tx * {pad_M} + qy], acc);"
+                            f"                const {ctype} dy = c_test_D[qy * {Pt} + ty];"
                         )
+                    for b, (_comp, f_val_k, f_g0_k, f_g1_k, _fg2) in xy_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        if f_val_k is not None or f_g0_k is not None:
+                            lines.append(
+                                f"                acc_{b} = fma(by, "
+                                f"s_2d_0[{bp}tx * {pad_M} + qy], acc_{b});"
+                            )
+                        if f_g1_k is not None:
+                            lines.append(
+                                f"                acc_{b} = fma(dy, "
+                                f"s_2d_1[{bp}tx * {pad_M} + qy], acc_{b});"
+                            )
                     lines.append("            }")
-                    lines.append(
-                        f"            s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz] = acc;"
-                    )
+                    for b, (comp, _fv, _fg0, _fg1, _fg2) in xy_batch:
+                        lines.append(
+                            f"            s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz] = acc_{b};"
+                        )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
 
-                # General 2-pass x, y adjoint for F_grad_2 -> s_out_{comp}_D
-                if f_g2_k is not None:
-                    lines.append(
-                        f"        if (active && tx < {Q} && ty < {Q}) "
-                        f"s_2d_0[tx * {pad_M} + ty] = out_q_{f_g2_k};"
-                    )
+                z_batch = [
+                    (b, item) for b, item in enumerate(batch_3d) if item[4] is not None
+                ]
+                if z_batch:
+                    lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
+                    for b, (_comp, _fv, _fg0, _fg1, f_g2_k) in z_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        lines.append(
+                            f"            s_2d_0[{bp}tx * {pad_M} + ty] = out_q_{f_g2_k};"
+                        )
+                    lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
-                    lines.append(f"            {ctype} tx_z = {zero};")
+                    for b, _it in z_batch:
+                        lines.append(f"            {ctype} tx_z_{b} = {zero};")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
                     lines.append(
-                        f"                tx_z = fma(c_test_B[qx * {Pt} + tx], "
-                        f"s_2d_0[qx * {pad_M} + ty], tx_z);"
+                        f"                const {ctype} bx = c_test_B[qx * {Pt} + tx];"
                     )
+                    for b, _it in z_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        lines.append(
+                            f"                tx_z_{b} = fma(bx, "
+                            f"s_2d_0[{bp}qx * {pad_M} + ty], tx_z_{b});"
+                        )
                     lines.append("            }")
-                    lines.append(f"            s_2d_1[tx * {pad_M} + ty] = tx_z;")
+                    for b, _it in z_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        lines.append(
+                            f"            s_2d_1[{bp}tx * {pad_M} + ty] = tx_z_{b};"
+                        )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
-                    lines.append(f"            {ctype} acc = {zero};")
+                    for b, _it in z_batch:
+                        lines.append(f"            {ctype} acc_{b} = {zero};")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
                     lines.append(
-                        f"                acc = fma(c_test_B[qy * {Pt} + ty], "
-                        f"s_2d_1[tx * {pad_M} + qy], acc);"
+                        f"                const {ctype} by = c_test_B[qy * {Pt} + ty];"
                     )
+                    for b, _it in z_batch:
+                        bp = _batch_offset_prefix(b, slice_2d)
+                        lines.append(
+                            f"                acc_{b} = fma(by, "
+                            f"s_2d_1[{bp}tx * {pad_M} + qy], acc_{b});"
+                        )
                     lines.append("            }")
-                    lines.append(
-                        f"            s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz] = acc;"
-                    )
+                    for b, (comp, _fv, _fg0, _fg1, _fg2) in z_batch:
+                        lines.append(
+                            f"            s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz] = acc_{b};"
+                        )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
 

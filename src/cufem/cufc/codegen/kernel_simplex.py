@@ -14,8 +14,17 @@ from cufem.cufc.codegen.cuda_emitter import (
     format_literal,
 )
 from cufem.cufc.frontend.basix_tables import ElementTable
-from cufem.cufc.ir.gpu_ir import KernelIR
+from cufem.cufc.ir.gpu_ir import CoeffEvalSpec, KernelIR
 from cufem.cufc.optimize.strategy import DofmapLayout, ExecutionStrategy, LaunchPlan
+
+
+def _is_cell_constant_coeff(ce: CoeffEvalSpec) -> bool:
+    return (
+        ce.table.scalar_num_dofs == 1
+        and ce.needs_value
+        and not ce.needs_grad
+        and bool(np.allclose(ce.table.values, 1.0, atol=1e-14))
+    )
 
 
 def _tables_equal(a: ElementTable, b: ElementTable) -> bool:
@@ -457,7 +466,11 @@ def _emit_cooperative_cell_kernel(
         offset += n_coord * gdim
 
     coeff_offs: dict[int, int] = {}
+    cell_const_coeffs: list[CoeffEvalSpec] = []
     for ce in ir.coeff_evals:
+        if _is_cell_constant_coeff(ce):
+            cell_const_coeffs.append(ce)
+            continue
         coeff_offs[ce.coeff_index] = offset
         offset += ce.table.scalar_num_dofs * ce.num_components
 
@@ -545,6 +558,8 @@ def _emit_cooperative_cell_kernel(
 
     # Cooperative load of coefficient DOFs into __shared__ (with BC masking on action coeff)
     for ce in ir.coeff_evals:
+        if ce.coeff_index not in coeff_offs:
+            continue
         ci = ce.coeff_index
         n_c = ce.table.scalar_num_dofs
         bs_c = ce.num_components
@@ -568,12 +583,28 @@ def _emit_cooperative_cell_kernel(
             lines.append(f"        s_u{ci}[idx] = coeff_vec_{ci}[gdof];")
         lines.append("    }")
 
-    lines.append(f"    {sync_stmt}")
+    if needs_coords or coeff_offs:
+        lines.append(f"    {sync_stmt}")
 
     # Affine Jacobian is constant across q: compute once per thread (x_phys still varies with q!)
     if not is_scalar:
         lines.append(f"    {ctype}* s_out = s_cell + {out_off};")
     lines.append("    if (active) {")
+    for ce in cell_const_coeffs:
+        ci = ce.coeff_index
+        bs_c = ce.num_components
+        lines.append(f"        const int c_dof_{ci} = coeff_dofmap_{ci}[cell];")
+        for comp in range(bs_c):
+            gdof_expr = f"c_dof_{ci} * {bs_c} + {comp}" if bs_c > 1 else f"c_dof_{ci}"
+            if ce.is_action_coeff:
+                lines.append(
+                    f"        const {ctype} w{ci}_val_{comp} = "
+                    f"(has_x_bc && x_bc_mask[{gdof_expr}]) ? {zero} : coeff_vec_{ci}[{gdof_expr}];"
+                )
+            else:
+                lines.append(
+                    f"        const {ctype} w{ci}_val_{comp} = coeff_vec_{ci}[{gdof_expr}];"
+                )
     if ir.geometry.is_affine:
         lines.extend(
             emit_geometry_computation(
@@ -604,6 +635,8 @@ def _emit_cooperative_cell_kernel(
         )
 
     for ce in ir.coeff_evals:
+        if ce.coeff_index not in coeff_offs:
+            continue
         ci = ce.coeff_index
         n_c = ce.table.scalar_num_dofs
         bs_c = ce.num_components

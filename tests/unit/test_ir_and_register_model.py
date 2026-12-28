@@ -500,3 +500,118 @@ def test_eager_root_sinks_and_neohookean_tet_block_diagonal_strategy() -> None:
         plan = select_launch_plan(ir, scalar_bits=64, device_info=dev)
         assert plan.strategy == ExecutionStrategy.WARP_PER_CELL
         assert plan.dofmap_layout == DofmapLayout.AOS
+
+
+def test_tensor_and_simplex_dg0_fast_path_and_batched_barriers() -> None:
+    """PR 1a: DG0 direct register load, fused dofmaps, and batched barriers preserve cpb."""
+    from cufem.cufc.codegen.kernel_simplex import generate_simplex_cuda_source
+    from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+    from cufem.cufc.ir.sum_factorization import plan_sum_factorization
+
+    # 1. 2D quad Q3 Euler IJacobian: 4-comp dU, 4-comp U, DG0 eps
+    dom2 = _domain("quadrilateral")
+    V2 = ufl.FunctionSpace(dom2, basix.ufl.element("Lagrange", "quadrilateral", 3, shape=(4,)))
+    V_eps2 = ufl.FunctionSpace(dom2, basix.ufl.element("DG", "quadrilateral", 0))
+    U, U_dot = ufl.Coefficient(V2), ufl.Coefficient(V2)
+    eps = ufl.Coefficient(V_eps2)
+    W, dU, dx_c = ufl.TestFunction(V2), ufl.TrialFunction(V2), ufl.Coefficient(V2)
+    shift = ufl.Constant(dom2)
+
+    rho, mx, my, E = U[0], U[1], U[2], U[3]
+    inv_rho = 1.0 / rho
+    ux, uy = mx * inv_rho, my * inv_rho
+    ke = 0.5 * (ux * ux + uy * uy)
+    p = 0.4 * (E - rho * ke)
+    Ep = E + p
+    g = ufl.grad(U)
+    dUdx, dUdy = g[:, 0], g[:, 1]
+    div_rel = (dUdx[1] - ux * dUdx[0]) * inv_rho + (dUdy[2] - uy * dUdy[0]) * inv_rho
+    dpdx = 0.4 * (dUdx[3] - ux * dUdx[1] - uy * dUdx[2] + ke * dUdx[0])
+    dpdy = 0.4 * (dUdy[3] - ux * dUdy[1] - uy * dUdy[2] + ke * dUdy[0])
+    divF = ufl.as_vector(
+        [
+            dUdx[1] + dUdy[2],
+            mx * div_rel + ux * dUdx[1] + uy * dUdy[1] + dpdx,
+            my * div_rel + ux * dUdx[2] + uy * dUdy[2] + dpdy,
+            Ep * div_rel + ux * (dUdx[3] + dpdx) + uy * (dUdy[3] + dpdy),
+        ]
+    )
+    dxq = ufl.dx(metadata={"quadrature_degree": 6})
+    F = (ufl.inner(U_dot + divF, W) + eps * ufl.inner(ufl.grad(U), ufl.grad(W))) * dxq
+    J_act = ufl.action(ufl.derivative(F, U, dU) + shift * ufl.derivative(F, U_dot, dU), dx_c)
+    ir_j = lower_integral_to_ir(analyze_form(J_act, mode="action", action_coefficient=dx_c))
+    sf_j = plan_sum_factorization(ir_j)
+    assert sf_j is not None
+    eps_cp = next(
+        cp
+        for cp in sf_j.coeff_plans
+        if all(n == 1 for n in cp.tp.num_dofs_1d)
+    )
+    assert eps_cp.is_cell_constant
+
+    plan_j = select_launch_plan(ir_j, scalar_bits=64)
+    assert plan_j.strategy == ExecutionStrategy.BLOCK_3D_SUMFACT
+    src_j, block_j, cpb_j, _ = generate_tensor_cuda_source(ir_j, sf_j, plan_j)
+    assert cpb_j == 8
+    assert block_j == (4, 4, 8)
+    assert src_j.count("__syncthreads();") <= 10
+    assert f"c_dof_{eps_cp.coeff_index} = active ? coeff_dofmap_{eps_cp.coeff_index}[cell]" in src_j
+    assert f"c_u{eps_cp.coeff_index}_B" not in src_j
+    # Fused dofmap loads: 1 load per 4-component batch for both U and dU
+    for cp in sf_j.coeff_plans:
+        if not cp.is_cell_constant:
+            assert src_j.count(f"coeff_dofmap_{cp.coeff_index}[") == 1
+
+    # 2. 2D quad with ONLY a DG0 coefficient still syncs s_coords before Stage 3
+    u2, v2 = ufl.TrialFunction(V2), ufl.TestFunction(V2)
+    ir_dg0_only = lower_integral_to_ir(
+        analyze_form(eps * ufl.inner(ufl.grad(u2), ufl.grad(v2)) * dxq, mode="diagonal")
+    )
+    sf_dg0 = plan_sum_factorization(ir_dg0_only)
+    assert sf_dg0 is not None
+    plan_dg0 = select_launch_plan(
+        ir_dg0_only, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+    )
+    src_dg0, _, _, _ = generate_tensor_cuda_source(ir_dg0_only, sf_dg0, plan_dg0)
+    # Must contain a barrier between s_coords load and Stage 3 geometry evaluation
+    s_coords_pos = src_dg0.find("s_coords[")
+    detj_pos = src_dg0.find("const double detJ")
+    sync_pos = src_dg0.find("__syncthreads();", s_coords_pos)
+    assert 0 <= s_coords_pos < sync_pos < detj_pos
+
+    # 3. 3D hex with DG0 coefficient allocates no 3D slab for DG0 and loads before qz loop
+    dom3 = _domain("hexahedron")
+    V3 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,)))
+    V_eps3 = ufl.FunctionSpace(dom3, basix.ufl.element("DG", "hexahedron", 0))
+    u3, v3, eps3 = ufl.TrialFunction(V3), ufl.TestFunction(V3), ufl.Coefficient(V_eps3)
+    ir_h = lower_integral_to_ir(
+        analyze_form(
+            eps3
+            * ufl.inner(ufl.grad(u3), ufl.grad(v3))
+            * ufl.dx(metadata={"quadrature_degree": 4}),
+            mode="action",
+        )
+    )
+    sf_h = plan_sum_factorization(ir_h)
+    assert sf_h is not None
+    eps_h = next(cp for cp in sf_h.coeff_plans if cp.is_cell_constant)
+    plan_h = select_launch_plan(ir_h, scalar_bits=64)
+    src_h, _, _, _ = generate_tensor_cuda_source(ir_h, sf_h, plan_h)
+    assert f"s_c{eps_h.coeff_index}_0_bz" not in src_h
+    assert src_h.find(f"c_dof_{eps_h.coeff_index}") < src_h.find("for (int qz = 0;")
+
+    # 4. Simplex WARP_PER_CELL with DG0 coefficient skips s_u shared-memory staging
+    dom_tri = _domain("triangle")
+    Vt = ufl.FunctionSpace(dom_tri, basix.ufl.element("Lagrange", "triangle", 2))
+    V_epst = ufl.FunctionSpace(dom_tri, basix.ufl.element("DG", "triangle", 0))
+    ut, vt, epst = ufl.TrialFunction(Vt), ufl.TestFunction(Vt), ufl.Coefficient(V_epst)
+    ir_t = lower_integral_to_ir(
+        analyze_form(epst * ufl.inner(ufl.grad(ut), ufl.grad(vt)) * ufl.dx, mode="action")
+    )
+    eps_t_idx = next(ce.coeff_index for ce in ir_t.coeff_evals if ce.table.scalar_num_dofs == 1)
+    plan_t = select_launch_plan(
+        ir_t, scalar_bits=64, strategy_override=ExecutionStrategy.WARP_PER_CELL
+    )
+    src_t, _, _, _ = generate_simplex_cuda_source(ir_t, plan_t)
+    assert f"s_u{eps_t_idx}" not in src_t
+    assert f"c_dof_{eps_t_idx} = coeff_dofmap_{eps_t_idx}[cell];" in src_t

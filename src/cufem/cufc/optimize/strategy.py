@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
+
+import numpy as np
 
 from cufem.cufc.ir.gpu_ir import KernelIR
 from cufem.cufc.jit.introspection import DeviceInfo
@@ -331,15 +334,37 @@ def _build_and_score_sumfact_candidate(
     gdim = kernel_ir.gdim
     coord_smem = (n_coord * gdim * scalar_bytes) if needs_coords else 0
 
+    non_dg0_coeffs = [
+        ce
+        for ce in kernel_ir.coeff_evals
+        if not (
+            ce.table.tensor_product is not None
+            and all(p == 1 for p in ce.table.tensor_product.num_dofs_1d)
+            and ce.needs_value
+            and not ce.needs_grad
+            and bool(np.allclose(ce.table.tensor_product.basis_1d[0], 1.0, atol=1e-14))
+        )
+    ]
+
     if dim == 2:
         threads_per_cell = m1 * m1
-        smem_per_cell = coord_smem + 3 * m1 * pad_m1 * scalar_bytes
+        slice_bytes = m1 * pad_m1 * scalar_bytes
+        base_smem_per_cell = coord_smem + 3 * slice_bytes
         target_cells = max(1, min(32, 128 // max(1, threads_per_cell)))
         while target_cells > 1 and (
             target_cells * threads_per_cell > 256
-            or target_cells * smem_per_cell > max_smem_blk // 2
+            or target_cells * base_smem_per_cell > max_smem_blk // 2
         ):
             target_cells //= 2
+        max_fwd_bs = max((ce.num_components for ce in non_dg0_coeffs), default=1)
+        is_diag = kernel_ir.mode in ("diagonal", "block_diagonal")
+        max_adj_bs = bs_test if (not is_scalar and not is_diag) else 1
+        budget_per_cell = (max_smem_blk // 2) // max(1, target_cells)
+        avail_for_scratch = max(0, budget_per_cell - coord_smem)
+        batch_size = max(
+            1, min(max(1, max_fwd_bs, max_adj_bs), avail_for_scratch // (3 * slice_bytes))
+        )
+        smem_per_cell = coord_smem + 3 * batch_size * slice_bytes
         strategy = (
             strategy_override
             if strategy_override in _SUMFACT_STRATEGIES
@@ -357,14 +382,53 @@ def _build_and_score_sumfact_candidate(
             or (strategy_override is None and m1 > 3)
         )
         threads_per_cell = m1 * m1
-        smem_per_cell = coord_smem + 2 * m1 * m1 * pad_m1 * scalar_bytes
+        slice_2d_bytes = m1 * pad_m1 * scalar_bytes
+        # 2D scratch + 3D slabs for non-DG0 coeffs/outputs (dg0 omitted)
+        slab_3d_bytes = m1 * m1 * pad_m1 * scalar_bytes
+        n_coeff_slabs = sum(
+            ce.num_components
+            * (
+                2
+                if (
+                    ce.needs_grad
+                    and not (
+                        ce.table.tensor_product
+                        and ce.table.tensor_product.is_collocated_identity
+                    )
+                )
+                else 1
+            )
+            for ce in non_dg0_coeffs
+        )
+        is_diag = kernel_ir.mode in ("diagonal", "block_diagonal")
+        n_out_slabs = 0 if is_scalar else max(1, out_bs)
+        fixed_3d_bytes = coord_smem + max(2, n_coeff_slabs + n_out_slabs) * slab_3d_bytes
+        base_smem_per_cell = fixed_3d_bytes + 3 * slice_2d_bytes
         max_k = 4 if use_zsweep else 32
         target_cells = max(1, min(max_k, 128 // max(1, threads_per_cell)))
         while target_cells > 1 and (
             target_cells * threads_per_cell > 256
-            or target_cells * smem_per_cell > max_smem_blk // 2
+            or target_cells * base_smem_per_cell > max_smem_blk // 2
         ):
             target_cells //= 2
+        max_fwd_bs = max(
+            (
+                ce.num_components
+                for ce in non_dg0_coeffs
+                if not (
+                    ce.table.tensor_product is not None
+                    and ce.table.tensor_product.is_collocated_identity
+                )
+            ),
+            default=1,
+        )
+        max_adj_bs = bs_test if (not is_scalar and not is_diag) else 1
+        budget_per_cell = (max_smem_blk // 2) // max(1, target_cells)
+        avail_for_scratch = max(0, budget_per_cell - fixed_3d_bytes)
+        batch_size = max(
+            1, min(max(1, max_fwd_bs, max_adj_bs), avail_for_scratch // (3 * slice_2d_bytes))
+        )
+        smem_per_cell = fixed_3d_bytes + 3 * batch_size * slice_2d_bytes
         if use_zsweep:
             strategy = ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
             block_dim = (m1, m1, target_cells)
@@ -403,10 +467,24 @@ def _build_and_score_sumfact_candidate(
         sumfact_work *= 0.7
     work_speedup = direct_work / max(1.0, sumfact_work)
 
-    # Account for per-component __syncthreads() barriers in shared-memory sum-factorization
-    n_coeff_comps = sum(ce.num_components for ce in kernel_ir.coeff_evals)
-    n_barriers = (1 if needs_coords else 0) + 2 * n_coeff_comps + 2 * out_bs
-    barrier_eff = 1.0 / (1.0 + 0.02 * n_barriers)
+    # Account for batched __syncthreads() barriers in shared-memory sum-factorization
+    # (DG0 cell-constant coefficients are loaded directly into registers with 0 barriers).
+    n_fwd_batches = sum(math.ceil(ce.num_components / batch_size) for ce in non_dg0_coeffs)
+    n_adj_batches = (
+        0
+        if is_scalar
+        else (
+            len(kernel_ir.diagonal_terms)
+            if is_diag
+            else math.ceil(out_bs / batch_size)
+        )
+    )
+    n_barriers = (
+        (1 if (needs_coords and n_fwd_batches == 0) else 0)
+        + 3 * n_fwd_batches
+        + 3 * n_adj_batches
+    )
+    barrier_eff = 1.0 / (1.0 + 0.06 * n_barriers)
     score_sf = (
         _saturating_occupancy(occ_sf)
         * eta_lanes_sf
