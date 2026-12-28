@@ -405,3 +405,227 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
             assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
         if check_g2c:
             assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_vec_stride_minmax_parity() -> None:
+    """Verify GPU vec_stride_minmax matches PETSc strideMin/strideMax with 0 spills & read-only."""
+    from cufem.petsc import create_cuda_vec, petsc_scalar_type, vec_stride_minmax
+    from cufem.petsc.vec_interop import _STRIDE_MINMAX_KERNELS
+
+    rng = np.random.default_rng(12345)
+    scalar_type = petsc_scalar_type()
+    dtype = np.float32 if scalar_type == "float32" else np.float64
+
+    for bs in (1, 2, 4, 9):
+        for n_nodes in (1, 17, 1000, 100_000):
+            data = rng.standard_normal((n_nodes, bs)).astype(dtype)
+            # Inject sharp negative/positive extremes at non-aligned indices
+            data[0, 0] = dtype(-1234.5)
+            data[-1, -1] = dtype(9876.25)
+            vec = create_cuda_vec(n_nodes * bs, block_size=bs)
+            try:
+                vec.setArray(data.ravel())
+                # Trigger GPU upload cleanly before testing read-only state preservation
+                vec.norm()
+                state_before = int(vec.stateGet())
+
+                mins_inferred, maxs_inferred = vec_stride_minmax(vec)
+                mins_explicit, maxs_explicit = vec_stride_minmax(vec, block_size=bs)
+                assert int(vec.stateGet()) == state_before
+
+                np.testing.assert_array_equal(mins_inferred, mins_explicit)
+                np.testing.assert_array_equal(maxs_inferred, maxs_explicit)
+
+                exp_mins = np.array([vec.strideMin(c)[1] for c in range(bs)], dtype=np.float64)
+                exp_maxs = np.array([vec.strideMax(c)[1] for c in range(bs)], dtype=np.float64)
+                np.testing.assert_array_equal(mins_inferred, exp_mins)
+                np.testing.assert_array_equal(maxs_inferred, exp_maxs)
+            finally:
+                vec.destroy()
+
+    # Zero-local-size edge case
+    vec_empty = create_cuda_vec(0, block_size=4)
+    try:
+        mins_e, maxs_e = vec_stride_minmax(vec_empty, block_size=4)
+        assert mins_e.shape == (4,) and maxs_e.shape == (4,)
+        assert np.all(np.isposinf(mins_e))
+        assert np.all(np.isneginf(maxs_e))
+    finally:
+        vec_empty.destroy()
+
+    # Check compiled kernel has 0 B local-memory register spills
+    matched = [k for (_, st), k in _STRIDE_MINMAX_KERNELS.items() if st == scalar_type]
+    assert matched, "Expected cached cufc_vec_stride_minmax kernel"
+    for ker in matched:
+        assert int(ker.stats.local_size_bytes) == 0, (
+            f"Unexpected local-memory spill in cufc_vec_stride_minmax: "
+            f"{ker.stats.local_size_bytes} B"
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_vec_stride_minmax_zero_petsc_d2h_transfers() -> None:
+    """Verify vec_stride_minmax performs zero PETSc VecCUDACopyFrom transfers."""
+    import os
+
+    script = """
+import numpy as np
+import petsc4py
+petsc4py.init(["test", "-log_view"])
+from petsc4py import PETSc
+from cufem.petsc import create_cuda_vec, vec_stride_minmax
+
+n_nodes, bs = 10000, 4
+vec = create_cuda_vec(n_nodes * bs, block_size=bs)
+data = np.linspace(-5.0, 7.5, n_nodes * bs, dtype=PETSc.ScalarType)
+vec.setArray(data)
+# Warmup compile + push vector to GPU
+vec.scale(1.0)
+vec_stride_minmax(vec, block_size=bs)
+
+stage = PETSc.Log.Stage("STRIDE_MINMAX_ONLY")
+stage.push()
+mins, maxs = vec_stride_minmax(vec, block_size=bs)
+stage.pop()
+
+np.testing.assert_allclose(mins[0], data[0::bs].min(), rtol=1e-6, atol=1e-6)
+np.testing.assert_allclose(maxs[-1], data[bs-1::bs].max(), rtol=1e-6, atol=1e-6)
+vec.destroy()
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    out = res.stdout
+    marker = "Event Stage 1: STRIDE_MINMAX_ONLY"
+    assert marker in out, out
+    stage_text = out.split(marker, 1)[1]
+    assert "VecCUDACopyFrom" not in stage_text, (
+        f"Unexpected VecCUDACopyFrom in STRIDE_MINMAX_ONLY:\n{stage_text}"
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_compact_bc_helpers_and_refresh(tmp_path: Path) -> None:
+    """Verify compact O(num_bc_dofs) BC helpers (mult, multAdd, diag, BlockJacobi, refresh_bcs)."""
+    from cufem.petsc import BlockJacobiPC, SNESProblem
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    coords, coord_dm = _unit_square_triangles(4, 4)
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
+    n_sc = dof_coords.shape[0]
+    bs = 2
+    n_tot = n_sc * bs
+
+    left_nodes = np.where(dof_coords[:, 0] <= 1e-6)[0].astype(np.int32)
+    right_nodes = np.where(dof_coords[:, 0] >= 1.0 - 1e-6)[0].astype(np.int32)
+    bc_left = np.sort(np.concatenate([left_nodes * bs, left_nodes * bs + 1])).astype(np.int32)
+    bc_both_scalar = np.sort(np.concatenate([left_nodes, right_nodes])).astype(np.int32)
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+    V_s = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 1))
+    V_v = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 1, shape=(bs,)))
+
+    # 1. Scalar MatShell mult + multAdd (cufc_add_bc_identity) + getDiagonal
+    u_s, v_s = ufl.TrialFunction(V_s), ufl.TestFunction(V_s)
+    a_s = (ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) + u_s * v_s) * ufl.dx
+    with (
+        MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=left_nodes) as mesh_s,
+        MatShell(a_s, mesh_s, compile_options=opts, warn_on_spills=False) as shell,
+    ):
+        x, y = shell.create_vecs()
+        y2 = shell.create_vecs()[0]
+        rng = np.random.default_rng(7)
+        x_np = rng.standard_normal(n_sc)
+        y0_np = rng.standard_normal(n_sc)
+        x.setArray(x_np)
+        shell.mat.mult(x, y)
+        y2.setArray(y0_np)
+        shell.mat.multAdd(x, y2, y2)
+        d = shell.mat.getDiagonal()
+
+        y_np = y.getArray(readonly=True)
+        y2_np = y2.getArray(readonly=True)
+        d_np = d.getArray(readonly=True)
+        np.testing.assert_allclose(y_np[left_nodes], x_np[left_nodes], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            y2_np[left_nodes], y0_np[left_nodes] + x_np[left_nodes], rtol=1e-13, atol=1e-13
+        )
+        np.testing.assert_allclose(d_np[left_nodes], 1.0, rtol=1e-13, atol=1e-13)
+        x.destroy()
+        y.destroy()
+        y2.destroy()
+        d.destroy()
+
+    # 2. Vector BlockJacobiPC (cufc_apply_bc_block_diagonal_eye) with bs=2
+    u_v, v_v = ufl.TrialFunction(V_v), ufl.TestFunction(V_v)
+    a_v = (ufl.inner(ufl.grad(u_v), ufl.grad(v_v)) + u_v[0] * v_v[1] + ufl.inner(u_v, v_v)) * ufl.dx
+    with (
+        MeshGPU(
+            coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=bc_left
+        ) as mesh_v,
+        MatShell(a_v, mesh_v, compile_options=opts, warn_on_spills=False) as shell_v,
+    ):
+        bj = BlockJacobiPC(a_v, mesh_v, compile_options=opts, warn_on_spills=False)
+        pc_v = PETSc.PC().create(comm=PETSc.COMM_SELF)
+        x_v, y_v = shell_v.create_vecs()
+        try:
+            pc_v.setOperators(shell_v.mat)
+            bj.attach(pc_v)
+            pc_v.setUp()
+            x_v_np = np.arange(1, n_tot + 1, dtype=np.float64)
+            x_v.setArray(x_v_np)
+            pc_v.apply(x_v, y_v)
+            np.testing.assert_allclose(
+                y_v.getArray(readonly=True)[bc_left], x_v_np[bc_left], rtol=1e-12, atol=1e-12
+            )
+        finally:
+            x_v.destroy()
+            y_v.destroy()
+            pc_v.destroy()
+            bj.destroy()
+
+    # 3. SNESProblem.refresh_bcs() changing BC count (left -> both -> empty)
+    w = ufl.Coefficient(V_s)
+    F = (ufl.inner(ufl.grad(w), ufl.grad(v_s)) + (w + 0.1 * w**3) * v_s - 1.0 * v_s) * ufl.dx
+    g_left = np.full(n_sc, 0.5, dtype=np.float64)
+    with (
+        MeshGPU(
+            coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=left_nodes, bc_values=g_left
+        ) as mesh_r,
+        SNESProblem(F, w, mesh_r, compile_options=opts, warn_on_spills=False) as prob,
+    ):
+        prob.snes.setTolerances(rtol=1e-11, atol=1e-12, max_it=20)
+        u_sol = prob.create_vec()
+        prob.snes.solve(None, u_sol)
+        assert prob.snes.getConvergedReason() > 0
+        np.testing.assert_allclose(
+            u_sol.getArray(readonly=True)[left_nodes], 0.5, rtol=1e-10, atol=1e-10
+        )
+
+        g_both = np.full(n_sc, 1.25, dtype=np.float64)
+        mesh_r.set_bcs(bc_both_scalar, bc_values=g_both)
+        prob.refresh_bcs()
+        u_sol.set(0.0)
+        prob.snes.solve(None, u_sol)
+        assert prob.snes.getConvergedReason() > 0
+        np.testing.assert_allclose(
+            u_sol.getArray(readonly=True)[right_nodes], 1.25, rtol=1e-10, atol=1e-10
+        )
+
+        # Transition to empty BCs (0 BC DOFs)
+        mesh_r.set_bcs(None)
+        prob.refresh_bcs()
+        u_sol.set(0.0)
+        prob.snes.solve(None, u_sol)
+        assert prob.snes.getConvergedReason() > 0
+        u_sol.destroy()

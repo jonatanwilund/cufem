@@ -335,16 +335,21 @@ class BlockJacobiPC:
             if self._n_scalar > 0:
                 ho = self._blocks_owned_vec.getCUDAHandle("rw")
                 try:
-                    if self.mesh.d_bc_mask is not None:
+                    if (
+                        self.mesh.d_bc_mask is not None
+                        and self.mesh.d_owned_bc_indices is not None
+                        and self.mesh.num_owned_bc_dofs > 0
+                    ):
+                        n_bc = self.mesh.num_owned_bc_dofs
                         bc_ker = self.block_diag_op._get_bc_helper("block_diagonal")
-                        bc_grid = (self._n_scalar + 255) // 256
+                        bc_grid = (n_bc + 255) // 256
                         bc_ker.launch(
                             self._stream,
                             bc_grid,
                             256,
-                            self._n_sc_arg,
+                            np.int32(n_bc),
                             np.int32(self.block_size),
-                            self.mesh.d_bc_mask,
+                            self.mesh.d_owned_bc_indices,
                             np.uint64(int(ho)),
                         )
                     self._cc.launch(

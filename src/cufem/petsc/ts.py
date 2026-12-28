@@ -457,12 +457,13 @@ class TSProblem:
             block_size=256,
             warn_on_spills=False,
         )
+        n_bc = mesh.num_owned_bc_dofs
         self._bc_res_cfg = (
-            self._bc_res_kernel.get_launch_config((n_owned + 255) // 256, 256)
-            if mesh.d_bc_mask is not None and n_owned > 0
+            self._bc_res_kernel.get_launch_config((n_bc + 255) // 256, 256)
+            if mesh.d_bc_mask is not None and mesh.d_owned_bc_indices is not None and n_bc > 0
             else None
         )
-        self._bc_res_n = np.int32(n_owned)
+        self._bc_res_n = np.int32(n_bc)
 
         # Build PETSc shifted IJacobian MATPYTHON (VECCUDA)
         self._jac_ctx = _TSJacContext(self)
@@ -937,7 +938,7 @@ class TSProblem:
         validate_cuda_vec(f_vec)
         if self.time_constant is not None:
             self._const_table.set_value(self.time_constant, float(t))
-        if self._bc_res_cfg is not None:
+        if self.mesh.d_bc_mask is not None:
             self._refresh_time_bc(float(t))
 
         bound = self._get_bound_ifunc()
@@ -975,7 +976,7 @@ class TSProblem:
                         self._bc_res_cfg,
                         self._bc_res_kernel.kernel,
                         self._bc_res_n,
-                        self.mesh.d_bc_mask,
+                        self.mesh.d_owned_bc_indices,
                         np.uint64(int(hu_own)),
                         self._bc_res_g,
                         np.uint64(int(hf_own)),
@@ -1008,7 +1009,7 @@ class TSProblem:
                         self._bc_res_cfg,
                         self._bc_res_kernel.kernel,
                         self._bc_res_n,
-                        self.mesh.d_bc_mask,
+                        self.mesh.d_owned_bc_indices,
                         np.uint64(u_ptr),
                         self._bc_res_g,
                         np.uint64(f_ptr),
@@ -1164,13 +1165,23 @@ class TSProblem:
                 if hu is not None:
                     self._u_jac_vec.restoreCUDAHandle(hu, "r")
             self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
-            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
-                n = self.mesh.num_owned_total_dofs
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
                 ker = self.ijac_action_op._get_bc_helper("set")
                 grid = (n + 255) // 256
                 with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "rw") as d_y:
                     ker.launch(
-                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_dx, d_y
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_owned_bc_indices,
+                        d_dx,
+                        d_y,
                     )
         else:
             hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
@@ -1233,13 +1244,22 @@ class TSProblem:
                 if hu is not None:
                     self._u_jac_vec.restoreCUDAHandle(hu, "r")
             self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
-            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
-                n = self.mesh.num_owned_total_dofs
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
                 ker = self.ijac_diag_op._get_bc_helper("diagonal")
                 grid = (n + 255) // 256
                 with petsc_vec_buffer(d_vec, "rw") as d_owned:
                     ker.launch(
-                        self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_owned
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_owned_bc_indices,
+                        d_owned,
                     )
         else:
             hu = self._u_jac_vec.getCUDAHandle("r") if self._idiag_u_idx is not None else None
@@ -1302,8 +1322,12 @@ class TSProblem:
                 if hu is not None:
                     self._u_jac_vec.restoreCUDAHandle(hu, "r")
             self._halo.local_to_global_add(y_loc, y_vec, zero_output=True)
-            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
-                n = self.mesh.num_owned_total_dofs
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
                 ker = self.ijac_p_action_op._get_bc_helper("set")
                 with petsc_vec_buffer(dx_vec, "r") as d_dx_o, petsc_vec_buffer(y_vec, "rw") as d_yo:
                     ker.launch(
@@ -1311,7 +1335,7 @@ class TSProblem:
                         (n + 255) // 256,
                         256,
                         np.int32(n),
-                        self.mesh.d_bc_mask,
+                        self.mesh.d_owned_bc_indices,
                         d_dx_o,
                         d_yo,
                     )
@@ -1377,8 +1401,12 @@ class TSProblem:
                 if hu is not None:
                     self._u_jac_vec.restoreCUDAHandle(hu, "r")
             self._halo.local_to_global_add(y_loc, d_vec, zero_output=True)
-            if self.mesh.d_bc_mask is not None and self.mesh.num_owned_total_dofs > 0:
-                n = self.mesh.num_owned_total_dofs
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
                 ker = self.ijac_p_diag_op._get_bc_helper("diagonal")
                 with petsc_vec_buffer(d_vec, "rw") as d_owned:
                     ker.launch(
@@ -1386,7 +1414,7 @@ class TSProblem:
                         (n + 255) // 256,
                         256,
                         np.int32(n),
-                        self.mesh.d_bc_mask,
+                        self.mesh.d_owned_bc_indices,
                         d_owned,
                     )
         else:

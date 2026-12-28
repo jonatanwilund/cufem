@@ -916,55 +916,55 @@ def generate_bc_identity_source(scalar_type: ScalarTypeName = "float64") -> str:
     return f"""
 extern "C" __global__ void __launch_bounds__(256)
 cufc_apply_bc_identity(
-    int n,
-    const unsigned char* __restrict__ bc_mask,
+    int n_bc,
+    const int* __restrict__ bc_indices,
     const {ctype}* __restrict__ x,
     {ctype}* __restrict__ y
 ) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && bc_mask[i]) {{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        const int i = bc_indices[k];
         y[i] = x[i];
     }}
 }}
 
 extern "C" __global__ void __launch_bounds__(256)
 cufc_add_bc_identity(
-    int n,
-    const unsigned char* __restrict__ bc_mask,
+    int n_bc,
+    const int* __restrict__ bc_indices,
     const {ctype}* __restrict__ x,
     {ctype}* __restrict__ y
 ) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && bc_mask[i]) {{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        const int i = bc_indices[k];
         y[i] += x[i];
     }}
 }}
 
 extern "C" __global__ void __launch_bounds__(256)
 cufc_apply_bc_diagonal_ones(
-    int n,
-    const unsigned char* __restrict__ bc_mask,
+    int n_bc,
+    const int* __restrict__ bc_indices,
     {ctype}* __restrict__ d
 ) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && bc_mask[i]) {{
-        d[i] = {one};
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        d[bc_indices[k]] = {one};
     }}
 }}
 
 extern "C" __global__ void __launch_bounds__(256)
 cufc_apply_bc_block_diagonal_eye(
-    int n_scalar,
+    int n_bc,
     int b,
-    const unsigned char* __restrict__ bc_mask,
+    const int* __restrict__ bc_indices,
     {ctype}* __restrict__ d_blocks
 ) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_scalar) return;
-    for (int c = 0; c < b; ++c) {{
-        if (bc_mask[i * b + c]) {{
-            d_blocks[(i * b + c) * b + c] = {one};
-        }}
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        const int dof = bc_indices[k];
+        d_blocks[dof * b + (dof % b)] = {one};
     }}
 }}
 
