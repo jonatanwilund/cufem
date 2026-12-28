@@ -16,7 +16,14 @@ _COMPUTE_FORM_DATA_PARAMS: frozenset[str] = frozenset(
 )
 
 FormMode = Literal[
-    "action", "residual", "diagonal", "block_diagonal", "adjoint_action", "scalar", "raw"
+    "action",
+    "residual",
+    "diagonal",
+    "block_diagonal",
+    "adjoint_action",
+    "scalar",
+    "qdata_setup",
+    "raw",
 ]
 SubdomainId = Literal["everywhere"] | tuple[int, ...]
 

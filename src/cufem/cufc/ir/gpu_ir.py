@@ -48,6 +48,13 @@ class ParallelAxis(Enum):
     COMPONENT = "component"
 
 
+class QDataLayout(Enum):
+    """Global memory layout for cached quadrature-point linearization buffers."""
+
+    CELL_SOA = "cell_soa"  # (slot, q, cell): coalesced for ONE_THREAD_PER_CELL
+    QPOINT_SOA = "qpoint_soa"  # (slot, cell, q): coalesced for cooperative / sum-fact
+
+
 @dataclass(frozen=True, slots=True)
 class CoeffEvalSpec:
     """Describes how a UFL Coefficient is gathered (G) and evaluated (B) on each cell."""
@@ -110,12 +117,17 @@ class KernelIR:
     facet_test_table: FacetElementTable | None = None
     facet_coord_table: FacetElementTable | None = None
     facet_coeff_tables: tuple[tuple[int, FacetElementTable], ...] = ()
+    num_qdata_slots: int = 0
+    qdata_roots: tuple[int, ...] = ()
+    qdata_layout: QDataLayout = QDataLayout.QPOINT_SOA
 
     @property
     def output_roots(self) -> tuple[int, ...]:
         """Root node IDs inside ``qpoint_graph`` that must be computed per quadrature point."""
         if self.mode == "scalar":
             return (self.scalar_root,) if self.scalar_root is not None else ()
+        if self.mode == "qdata_setup":
+            return self.qdata_roots
         if self.mode in ("diagonal", "block_diagonal"):
             return tuple(t.node_id for t in self.diagonal_terms)
         return tuple(f.node_id for f in self.fluxes)

@@ -82,6 +82,7 @@ class OpKind(IntEnum):
     REF_NORMAL = 11
     CELL_FACET_JAC = 12
     CELL_VERTEX = 13
+    QDATA_LOAD = 14
 
     # Arithmetic
     ADD = 20
@@ -147,6 +148,7 @@ _TERMINAL_OPS: frozenset[OpKind] = frozenset(
         OpKind.REF_NORMAL,
         OpKind.CELL_FACET_JAC,
         OpKind.CELL_VERTEX,
+        OpKind.QDATA_LOAD,
     }
 )
 

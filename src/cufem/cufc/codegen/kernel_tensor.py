@@ -14,6 +14,7 @@ from cufem.cufc.codegen.cuda_emitter import (
     emit_constant_array,
     emit_scheduled_dag,
     format_literal,
+    format_qdata_index,
 )
 from cufem.cufc.ir.gpu_ir import KernelIR
 from cufem.cufc.ir.sum_factorization import SumFactPlan, build_diagonal_1d_tables
@@ -58,6 +59,8 @@ def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[
         params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
     if ir.num_constants > 0:
         params.append(f"const {ctype}* __restrict__ constants")
+    if ir.num_qdata_slots > 0 and ir.mode != "qdata_setup":
+        params.append(f"const {ctype}* __restrict__ qdata")
     return params
 
 
@@ -371,6 +374,8 @@ def _emit_2d_quad_kernel(
     Pc = sf.coord_tp.num_dofs_1d[0]
     gdim = ir.gdim
     is_scalar = ir.mode == "scalar"
+    is_qdata_setup = ir.mode == "qdata_setup"
+    is_no_test = is_scalar or is_qdata_setup
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
@@ -388,7 +393,7 @@ def _emit_2d_quad_kernel(
         (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
         default=1,
     )
-    max_adj_bs = bs_test if (not is_scalar and not sf.is_diagonal) else 1
+    max_adj_bs = bs_test if (not is_no_test and not sf.is_diagonal) else 1
     batch_size = _choose_component_batch_size(
         cpb,
         coord_scalars,
@@ -553,7 +558,7 @@ def _emit_2d_quad_kernel(
                         )
                         lines.append("        }")
                 lines.append("    }")
-                if not (is_scalar and is_last_fwd_batch):
+                if not (is_no_test and is_last_fwd_batch):
                     lines.append("    __syncthreads();")
             else:
                 # Pass 1 (contract y) for entire batch: tx < P, ty (qy) < Q
@@ -608,7 +613,7 @@ def _emit_2d_quad_kernel(
                         )
                 lines.append("        }")
                 lines.append("    }")
-                if not (is_scalar and is_last_fwd_batch):
+                if not (is_no_test and is_last_fwd_batch):
                     lines.append("    __syncthreads();")
 
     # Stage 3 (D): Quadrature-point physics in registers for (qx = tx, qy = ty)
@@ -617,6 +622,35 @@ def _emit_2d_quad_kernel(
         lines.append("    __syncthreads();")
 
     # Declare output registers across all fluxes / diagonal terms
+    ent_expr_2d = "cidx" if is_tagged else "cell"
+    n_ent_expr_2d = "num_active_cells" if is_tagged else "num_cells"
+    if is_qdata_setup:
+        lines.append(f"    if (active && tx < {Q} && ty < {Q}) {{")
+        lines.append("        const int qx = tx;")
+        lines.append("        const int qy = ty;")
+        lines.append(f"        const {ctype} q_weight = c_quad_w1d[qx] * c_quad_w1d[qy];")
+        lines.extend(_emit_tp_geometry_at_qpoint(ir, sf, scalar_type, indent="        "))
+        sinks_2d: dict[int, list[str]] = {}
+        for slot, root_id in enumerate(ir.qdata_roots):
+            qidx = format_qdata_index(
+                ir.qdata_layout, slot, f"(qx * {Q} + qy)", ent_expr_2d, n_ent_expr_2d, Q * Q
+            )
+            sinks_2d.setdefault(root_id, []).append(f"y[{qidx}] = {{expr}};")
+        dag_lines, _ = emit_scheduled_dag(
+            ir.qpoint_graph,
+            plan.scheduled_graph,
+            scalar_type,
+            q_expr=f"(qx * {Q} + qy)",
+            quad_weight_expr="q_weight",
+            vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
+            indent="        ",
+            root_sinks=sinks_2d,
+        )
+        lines.extend(dag_lines)
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines), (M, M, cpb), cpb
+
     roots = ir.output_roots
     for k in range(len(roots)):
         lines.append(f"    {ctype} out_q_{k} = {zero};")
@@ -627,6 +661,17 @@ def _emit_2d_quad_kernel(
     lines.append(f"        const {ctype} q_weight = c_quad_w1d[qx] * c_quad_w1d[qy];")
     lines.extend(_emit_tp_geometry_at_qpoint(ir, sf, scalar_type, indent="        "))
 
+    qd_load_2d = (
+        (
+            lambda slot: "qdata["
+            + format_qdata_index(
+                ir.qdata_layout, slot, f"(qx * {Q} + qy)", ent_expr_2d, n_ent_expr_2d, Q * Q
+            )
+            + "]"
+        )
+        if ir.num_qdata_slots > 0
+        else None
+    )
     dag_lines, expr_map = emit_scheduled_dag(
         ir.qpoint_graph,
         plan.scheduled_graph,
@@ -634,6 +679,7 @@ def _emit_2d_quad_kernel(
         q_expr=f"(qx * {Q} + qy)",
         quad_weight_expr="q_weight",
         vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
+        qdata_load_expr=qd_load_2d,
         indent="        ",
     )
     lines.extend(dag_lines)
@@ -887,6 +933,7 @@ def _emit_3d_hex_kernel(
     Pc = sf.coord_tp.num_dofs_1d[0]
     gdim = ir.gdim
     is_scalar = ir.mode == "scalar"
+    is_qdata_setup = ir.mode == "qdata_setup"
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
@@ -928,7 +975,7 @@ def _emit_3d_hex_kernel(
     is_block_diag = ir.mode == "block_diagonal"
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
     out_z_off: dict[tuple[int, str], int] = {}
-    if is_scalar:
+    if is_scalar or is_qdata_setup:
         pass
     elif sf.is_diagonal:
         for comp in range(out_bs):
@@ -1307,6 +1354,40 @@ def _emit_3d_hex_kernel(
             lines.append("        __syncthreads();")
 
     # Stage 3 (D): Quadrature-point physics in registers at (qx = tx, qy = ty, qz)
+    ent_expr_3d = "cidx" if is_tagged else "cell"
+    n_ent_expr_3d = "num_active_cells" if is_tagged else "num_cells"
+    q_expr_3d = f"((qx * {Q} + qy) * {Q} + qz)"
+    if is_qdata_setup:
+        lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
+        lines.append("            const int qx = tx;")
+        lines.append("            const int qy = ty;")
+        lines.append(
+            f"            const {ctype} q_weight = "
+            "c_quad_w1d[qx] * c_quad_w1d[qy] * c_quad_w1d[qz];"
+        )
+        lines.extend(_emit_tp_geometry_at_qpoint(ir, sf, scalar_type, indent="            "))
+        sinks_3d: dict[int, list[str]] = {}
+        for slot, root_id in enumerate(ir.qdata_roots):
+            qidx = format_qdata_index(
+                ir.qdata_layout, slot, q_expr_3d, ent_expr_3d, n_ent_expr_3d, Q * Q * Q
+            )
+            sinks_3d.setdefault(root_id, []).append(f"y[{qidx}] = {{expr}};")
+        dag_lines, _ = emit_scheduled_dag(
+            ir.qpoint_graph,
+            plan.scheduled_graph,
+            scalar_type,
+            q_expr=q_expr_3d,
+            quad_weight_expr="q_weight",
+            vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
+            indent="            ",
+            root_sinks=sinks_3d,
+        )
+        lines.extend(dag_lines)
+        lines.append("        }")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines), (M, M, cpb), cpb
+
     roots = ir.output_roots
     for k in range(len(roots)):
         lines.append(f"        {ctype} out_q_{k} = {zero};")
@@ -1319,13 +1400,25 @@ def _emit_3d_hex_kernel(
     )
     lines.extend(_emit_tp_geometry_at_qpoint(ir, sf, scalar_type, indent="            "))
 
+    qd_load_3d = (
+        (
+            lambda slot: "qdata["
+            + format_qdata_index(
+                ir.qdata_layout, slot, q_expr_3d, ent_expr_3d, n_ent_expr_3d, Q * Q * Q
+            )
+            + "]"
+        )
+        if ir.num_qdata_slots > 0
+        else None
+    )
     dag_lines, expr_map = emit_scheduled_dag(
         ir.qpoint_graph,
         plan.scheduled_graph,
         scalar_type,
-        q_expr=f"((qx * {Q} + qy) * {Q} + qz)",
+        q_expr=q_expr_3d,
         quad_weight_expr="q_weight",
         vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
+        qdata_load_expr=qd_load_3d,
         indent="            ",
     )
     lines.extend(dag_lines)

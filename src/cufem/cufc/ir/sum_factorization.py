@@ -67,8 +67,8 @@ def can_use_sum_factorization(ir: KernelIR) -> bool:
     if len(set(coord_tp.num_dofs_1d)) != 1 or len(set(coord_tp.num_q1d)) != 1:
         return False
 
-    if ir.mode == "scalar":
-        # Zero-coefficient scalar forms have no B*u contraction: direct 1TPC is strictly faster.
+    if ir.mode in ("scalar", "qdata_setup"):
+        # Zero-coefficient scalar/setup forms have no B*u contraction: direct 1TPC is faster.
         if not ir.coeff_evals:
             return False
     else:
@@ -103,7 +103,7 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     assert coord_tp is not None
     test_tp = ir.test_table.tensor_product if ir.test_table is not None else None
 
-    if ir.mode == "scalar":
+    if ir.mode in ("scalar", "qdata_setup"):
         dim = coord_tp.dim
         q1d = coord_tp.num_q1d[0]
         p1d_test = 1
@@ -142,7 +142,7 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     pad_m1d = _pad_odd(m1d)
 
     is_diag = ir.mode in ("diagonal", "block_diagonal")
-    if ir.mode == "scalar":
+    if ir.mode in ("scalar", "qdata_setup"):
         test_needs_val = False
         test_needs_grad = False
         test_collocated = False

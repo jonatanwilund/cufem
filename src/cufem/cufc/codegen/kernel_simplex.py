@@ -12,6 +12,7 @@ from cufem.cufc.codegen.cuda_emitter import (
     emit_geometry_computation,
     emit_scheduled_dag,
     format_literal,
+    format_qdata_index,
 )
 from cufem.cufc.frontend.basix_tables import ElementTable
 from cufem.cufc.ir.gpu_ir import CoeffEvalSpec, KernelIR
@@ -141,6 +142,8 @@ def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[
         params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
     if ir.num_constants > 0:
         params.append(f"const {ctype}* __restrict__ constants")
+    if ir.num_qdata_slots > 0 and ir.mode != "qdata_setup":
+        params.append(f"const {ctype}* __restrict__ qdata")
     return params
 
 
@@ -160,6 +163,8 @@ def _emit_one_thread_per_cell(
     gdim = ir.gdim
     n_q = ir.quadrature.num_points
     is_scalar = ir.mode == "scalar"
+    is_qdata_setup = ir.mode == "qdata_setup"
+    is_no_test = is_scalar or is_qdata_setup
     n_test = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
@@ -267,7 +272,7 @@ def _emit_one_thread_per_cell(
     # Local test accumulators in registers
     is_block_diag = ir.mode == "block_diagonal"
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
-    if not is_scalar:
+    if not is_no_test:
         for comp in range(out_bs):
             for i in range(n_test):
                 lines.append(f"{b}{ctype} y_loc_{comp}_{i} = {zero};")
@@ -316,12 +321,42 @@ def _emit_one_thread_per_cell(
                         )
 
     # Stage 3 (D): Scheduled quadrature-point physics DAG
+    ent_expr = "idx" if is_tagged else "cell"
+    n_ent_expr = "num_active_cells" if is_tagged else "num_cells"
+    qd_load_fn = (
+        (
+            lambda slot: f"qdata["
+            f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr, n_ent_expr, n_q)}]"
+        )
+        if (ir.num_qdata_slots > 0 and not is_qdata_setup)
+        else None
+    )
+    if is_qdata_setup:
+        sinks: dict[int, list[str]] = {}
+        for slot, root_id in enumerate(ir.qdata_roots):
+            qidx = format_qdata_index(ir.qdata_layout, slot, "q", ent_expr, n_ent_expr, n_q)
+            sinks.setdefault(root_id, []).append(f"y[{qidx}] = {{expr}};")
+        dag_lines, _ = emit_scheduled_dag(
+            ir.qpoint_graph,
+            plan.scheduled_graph,
+            scalar_type,
+            q_expr="q",
+            vertex_expr_fn=lambda v, r, _side: f"X_{v}_{r}",
+            indent=f"{b}    ",
+            root_sinks=sinks,
+        )
+        lines.extend(dag_lines)
+        lines.append(f"{b}}}")
+        lines.append("}")
+        return "\n".join(lines)
+
     dag_lines, expr_map = emit_scheduled_dag(
         ir.qpoint_graph,
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
         vertex_expr_fn=lambda v, r, _side: f"X_{v}_{r}",
+        qdata_load_expr=qd_load_fn,
         indent=f"{b}    ",
     )
     lines.extend(dag_lines)
@@ -421,6 +456,8 @@ def _emit_cooperative_cell_kernel(
     gdim = ir.gdim
     n_q = ir.quadrature.num_points
     is_scalar = ir.mode == "scalar"
+    is_qdata_setup = ir.mode == "qdata_setup"
+    is_no_test = is_scalar or is_qdata_setup
     n_test = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
@@ -451,7 +488,7 @@ def _emit_cooperative_cell_kernel(
     )
     n_outputs = (
         0
-        if is_scalar
+        if is_no_test
         else (
             len(ir.diagonal_terms)
             if ir.mode in ("diagonal", "block_diagonal")
@@ -475,7 +512,7 @@ def _emit_cooperative_cell_kernel(
         offset += ce.table.scalar_num_dofs * ce.num_components
 
     out_off = offset
-    if not is_scalar:
+    if not is_no_test:
         offset += n_q * max(1, n_outputs)
     # Pad per-cell shared stride to odd number of elements if needed for clean alignment
     cell_smem_scalars = offset + (1 if offset % 2 == 1 and scalar_type == "float32" else 0)
@@ -587,7 +624,7 @@ def _emit_cooperative_cell_kernel(
         lines.append(f"    {sync_stmt}")
 
     # Affine Jacobian is constant across q: compute once per thread (x_phys still varies with q!)
-    if not is_scalar:
+    if not is_no_test:
         lines.append(f"    {ctype}* s_out = s_cell + {out_off};")
     lines.append("    if (active) {")
     for ce in cell_const_coeffs:
@@ -688,6 +725,37 @@ def _emit_cooperative_cell_kernel(
         lines.append("}")
         return "\n".join(lines)
 
+    ent_expr_c = "cidx" if is_tagged else "cell"
+    n_ent_expr_c = "num_active_cells" if is_tagged else "num_cells"
+    if is_qdata_setup:
+        sinks_c: dict[int, list[str]] = {}
+        for slot, root_id in enumerate(ir.qdata_roots):
+            qidx = format_qdata_index(ir.qdata_layout, slot, "q", ent_expr_c, n_ent_expr_c, n_q)
+            sinks_c.setdefault(root_id, []).append(f"y[{qidx}] = {{expr}};")
+        dag_lines, _ = emit_scheduled_dag(
+            ir.qpoint_graph,
+            plan.scheduled_graph,
+            scalar_type,
+            q_expr="q",
+            vertex_expr_fn=lambda v, r, _side: f"s_coords[{v} * {gdim} + {r}]",
+            indent="            ",
+            root_sinks=sinks_c,
+        )
+        lines.extend(dag_lines)
+        lines.append("        }")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines)
+
+    qd_load_fn_c = (
+        (
+            lambda slot: f"qdata["
+            f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr_c, n_ent_expr_c, n_q)}]"
+        )
+        if ir.num_qdata_slots > 0
+        else None
+    )
+
     # Sink each Stage D output into __shared__ as soon as its root node is computed
     # so ptxas can immediately free output registers on large multi-component DAGs.
     root_sinks: dict[int, list[str]] = {}
@@ -700,6 +768,7 @@ def _emit_cooperative_cell_kernel(
         scalar_type,
         q_expr="q",
         vertex_expr_fn=lambda v, r, _side: f"s_coords[{v} * {gdim} + {r}]",
+        qdata_load_expr=qd_load_fn_c,
         indent="            ",
         root_sinks=root_sinks,
     )

@@ -118,6 +118,7 @@ class TSProblem:
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
         autotune: bool = False,
+        cache_jacobian_data: bool = False,
     ) -> None:
         PETSc = _import_petsc()
         scalar_type = petsc_scalar_type()
@@ -140,6 +141,8 @@ class TSProblem:
         self._max_regs_32bit = max_regs_32bit
         self._compile_options = compile_options
         self._warn_on_spills = warn_on_spills
+        self._cache_jacobian_data = cache_jacobian_data
+        self._qdata_dirty = True
         self._stream = get_petsc_stream()
 
         # Construct symbolic shifted IJacobian: dF/du + shift * dF/du_dot
@@ -272,7 +275,7 @@ class TSProblem:
             )
 
         # 2. Compile (or auto-tune) exact shifted IJacobian action
-        if autotune:
+        if autotune and not cache_jacobian_data:
             res_ij = autotune_form(
                 ijac_action_form,
                 mesh,
@@ -301,6 +304,7 @@ class TSProblem:
                     max_regs_32bit=max_regs_32bit,
                     compile_options=compile_options,
                     warn_on_spills=warn_on_spills,
+                    cache_jacobian_data=cache_jacobian_data,
                 ),
             )
 
@@ -790,7 +794,10 @@ class TSProblem:
 
     def _invalidate_bindings(self) -> None:
         self._bound_ifunc = None
+        if self._bound_ijac is not None:
+            self._bound_ijac.close()
         self._bound_ijac = None
+        self._qdata_dirty = True
         self._bound_idiag = None
         self._bound_rhs = None
         if self._block_jacobi_pc is not None:
@@ -824,6 +831,7 @@ class TSProblem:
                 constants_buffer=self._ijac_const_buf,
                 apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
+                stream=self._stream,
             )
         return self._bound_ijac
 
@@ -872,6 +880,7 @@ class TSProblem:
         hbuf = self._cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
         buf.copy_from(hbuf, stream=self._stream)
         self._stream.sync()
+        self._qdata_dirty = True
         self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -880,6 +889,7 @@ class TSProblem:
         """Update an auxiliary coefficient buffer GPU-to-GPU (zero host copies)."""
         buf = self.get_coefficient_buffer(key)
         buf.copy_from(src_buf, stream=self._stream)
+        self._qdata_dirty = True
         self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -913,6 +923,7 @@ class TSProblem:
                 updates[c_obj] = seq[off : off + sz]
                 off += sz
         if self._const_table.update_many(updates, sync=True):
+            self._qdata_dirty = True
             self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -1047,6 +1058,27 @@ class TSProblem:
                 u_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._rhs_flops)
 
+    def _refresh_qdata(self) -> None:
+        bound = self._get_bound_ijac()
+        if not bound.has_qdata:
+            self._qdata_dirty = False
+            return
+        hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
+        hud = self._udot_jac_vec.getCUDAHandle("r") if self._ijac_udot_idx is not None else None
+        try:
+            cptrs: dict[int, int] = {}
+            if self._ijac_u_idx is not None and hu is not None:
+                cptrs[self._ijac_u_idx] = int(hu)
+            if self._ijac_udot_idx is not None and hud is not None:
+                cptrs[self._ijac_udot_idx] = int(hud)
+            bound.update_qdata(self._stream, coeff_ptrs=cptrs or None)
+        finally:
+            if hud is not None:
+                self._udot_jac_vec.restoreCUDAHandle(hud, "r")
+            if hu is not None:
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        self._qdata_dirty = False
+
     def _update_ijacobian(
         self, ts: Any, t: float, u_vec: Any, udot_vec: Any, shift: float, J: Any, P: Any
     ) -> None:
@@ -1080,6 +1112,7 @@ class TSProblem:
         self._jac_scale = 1.0
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc._inv_scale = 1.0
+        self._refresh_qdata()
         self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -1097,6 +1130,8 @@ class TSProblem:
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
         bound = self._get_bound_ijac()
+        if self._qdata_dirty:
+            self._refresh_qdata()
         if self._halo is not None:
             dx_loc = self._halo.global_to_local(dx_vec)
             y_loc = self._halo.y_local
@@ -1400,6 +1435,9 @@ class TSProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
+        if self._bound_ijac is not None:
+            self._bound_ijac.close()
+            self._bound_ijac = None
         if self._owns_prefix and self._set_option_keys:
             PETSc = _import_petsc()
             opts = PETSc.Options()

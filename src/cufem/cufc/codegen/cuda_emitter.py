@@ -8,11 +8,25 @@ from typing import Literal
 import numpy as np
 import numpy.typing as npt
 
-from cufem.cufc.ir.gpu_ir import KernelIR
+from cufem.cufc.ir.gpu_ir import KernelIR, QDataLayout
 from cufem.cufc.ir.graph import OpKind, ScalarGraph, ScalarNode
 from cufem.cufc.optimize.register_model import ScheduledGraph
 
 ScalarTypeName = Literal["float32", "float64"]
+
+
+def format_qdata_index(
+    layout: QDataLayout,
+    slot: int,
+    q_expr: str,
+    ent_expr: str,
+    n_ent_expr: str,
+    n_q: int,
+) -> str:
+    """Return a coalesced flat index into a cached quadrature-point buffer."""
+    if layout == QDataLayout.CELL_SOA:
+        return f"(({slot} * {n_q} + ({q_expr})) * {n_ent_expr} + ({ent_expr}))"
+    return f"(({slot} * {n_ent_expr} + ({ent_expr})) * {n_q} + ({q_expr}))"
 
 
 def cpp_scalar_type(scalar_type: ScalarTypeName) -> str:
@@ -268,6 +282,7 @@ def _terminal_expr(
     q_expr: str,
     quad_weight_expr: str | None = None,
     vertex_expr_fn: Callable[[int, int, int], str] | None = None,
+    qdata_load_expr: Callable[[int], str] | None = None,
 ) -> str:
     sfx = "_m" if node.side == 1 else ""
     if node.op == OpKind.LITERAL:
@@ -306,6 +321,11 @@ def _terminal_expr(
     if node.op == OpKind.COEFF_GRAD:
         c_idx, comp, axis = int(node.meta[0]), int(node.meta[1]), int(node.meta[2])
         return f"w{c_idx}{sfx}_grad_{comp}_{axis}"
+    if node.op == OpKind.QDATA_LOAD:
+        slot = int(node.meta[0])
+        if qdata_load_expr is None:
+            raise RuntimeError("QDATA_LOAD terminal emitted without qdata_load_expr.")
+        return qdata_load_expr(slot)
     raise ValueError(f"Unexpected terminal op in qpoint_graph: {node.op}")
 
 
@@ -367,6 +387,7 @@ def emit_scheduled_dag(
     q_expr: str,
     quad_weight_expr: str | None = None,
     vertex_expr_fn: Callable[[int, int, int], str] | None = None,
+    qdata_load_expr: Callable[[int], str] | None = None,
     indent: str = "        ",
     root_sinks: dict[int, list[str]] | None = None,
 ) -> tuple[list[str], dict[int, str]]:
@@ -390,7 +411,7 @@ def emit_scheduled_dag(
         node = graph.node(nid)
         if node.is_terminal:
             expr_map[nid] = _terminal_expr(
-                node, scalar_type, q_expr, quad_weight_expr, vertex_expr_fn
+                node, scalar_type, q_expr, quad_weight_expr, vertex_expr_fn, qdata_load_expr
             )
             if root_sinks and nid in root_sinks:
                 for tmpl in root_sinks[nid]:
