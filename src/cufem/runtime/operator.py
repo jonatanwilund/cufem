@@ -17,7 +17,8 @@ from cufem.cufc.codegen.kernel_simplex import (
 )
 from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
 from cufem.cufc.frontend.ufl_analysis import FormMode, FormSpec, analyze_form
-from cufem.cufc.ir.gpu_ir import KernelIR, lower_integral_to_ir
+from cufem.cufc.ir.gpu_ir import KernelIR, QDataLayout, lower_integral_to_ir
+from cufem.cufc.ir.qdata_split import split_jacobian_qdata, with_qdata_layout
 from cufem.cufc.ir.sum_factorization import SumFactPlan, plan_sum_factorization
 from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver, get_device_info
 from cufem.cufc.jit.nvrtc_backend import (
@@ -52,6 +53,9 @@ class MatrixFreeOperator:
     device_id: int
     sum_factorization: SumFactPlan | None = None
     extra_operators: tuple[MatrixFreeOperator, ...] = ()
+    qdata_setup_op: MatrixFreeOperator | None = None
+    num_qdata_slots: int = 0
+    qdata_layout: QDataLayout | None = None
     _bc_identity_kernel: CompiledKernel | None = None
     _bc_add_identity_kernel: CompiledKernel | None = None
     _bc_diag_kernel: CompiledKernel | None = None
@@ -60,6 +64,18 @@ class MatrixFreeOperator:
     @property
     def dtype(self) -> np.dtype[Any]:
         return np.dtype(np.float32 if self.scalar_type == "float32" else np.float64)
+
+    def qdata_bytes_for(self, mesh: MeshGPU) -> int:
+        """Return total cached Jacobian Q-buffer bytes required on ``mesh``."""
+        total = 0
+        if self.qdata_setup_op is not None and self.num_qdata_slots > 0:
+            n_q = self.ir.quadrature.num_points
+            itemsize = self.dtype.itemsize
+            for n_ent, _ in self._resolve_entity_batches(mesh):
+                total += n_ent * n_q * self.num_qdata_slots * itemsize
+        for extra in self.extra_operators:
+            total += extra.qdata_bytes_for(mesh)
+        return total
 
     def _get_bc_helper(self, kind: str) -> CompiledKernel:
         if kind == "block_diagonal":
@@ -174,6 +190,7 @@ class MatrixFreeOperator:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         use_test_bc_mask: bool = True,
+        d_qdata: Any | None = None,
     ) -> list[Any]:
         layout = self.dofmap_layout
         if self.ir.mode == "scalar":
@@ -239,6 +256,12 @@ class MatrixFreeOperator:
                     "pass `constants_buffer` / `constants`."
                 )
             args.append(constants_buffer)
+        if self.ir.num_qdata_slots > 0 and self.ir.mode != "qdata_setup":
+            if d_qdata is None:
+                raise ValueError(
+                    "Operator with cached Jacobian qdata requires `d_qdata` buffer."
+                )
+            args.append(d_qdata)
         return args
 
     def apply_device(
@@ -255,6 +278,7 @@ class MatrixFreeOperator:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         apply_bc_identity: bool = True,
+        d_qdata: Any | None = None,
     ) -> None:
         """Launch the compiled matrix-free operator entirely on the GPU."""
         if mesh.scalar_type != self.scalar_type:
@@ -269,21 +293,64 @@ class MatrixFreeOperator:
 
         batches = self._resolve_entity_batches(mesh)
         if batches:
-            tail = self._build_kernel_args_tail(
-                mesh,
-                d_y,
-                d_x=d_x,
-                coeff_buffers=coeff_buffers,
-                coeff_dofmaps=coeff_dofmaps,
-                constants_buffer=constants_buffer,
-                trial_mesh=trial_mesh,
-                trial_bc_mask=trial_bc_mask,
-            )
-            for n_entities, prefix in batches:
-                grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
-                self.compiled.launch(
-                    active_stream, (grid_x, 1, 1), self.block_dim, *prefix, *tail
+            if self.qdata_setup_op is not None and d_qdata is None:
+                setup_op = self.qdata_setup_op
+                n_q = self.ir.quadrature.num_points
+                itemsize = self.dtype.itemsize
+                for n_entities, prefix in batches:
+                    nbytes = n_entities * n_q * self.num_qdata_slots * itemsize
+                    tmp_qd = mesh.device.allocate(max(itemsize, nbytes), stream=active_stream)
+                    try:
+                        setup_tail = setup_op._build_kernel_args_tail(
+                            mesh,
+                            tmp_qd,
+                            d_x=d_x,
+                            coeff_buffers=coeff_buffers,
+                            coeff_dofmaps=coeff_dofmaps,
+                            constants_buffer=constants_buffer,
+                            trial_mesh=trial_mesh,
+                            trial_bc_mask=trial_bc_mask,
+                            use_test_bc_mask=False,
+                        )
+                        cpb_s = setup_op.cells_per_block
+                        sgx = (n_entities + cpb_s - 1) // cpb_s
+                        setup_op.compiled.launch(
+                            active_stream, (sgx, 1, 1), setup_op.block_dim, *prefix, *setup_tail
+                        )
+                        act_tail = self._build_kernel_args_tail(
+                            mesh,
+                            d_y,
+                            d_x=d_x,
+                            coeff_buffers=coeff_buffers,
+                            coeff_dofmaps=coeff_dofmaps,
+                            constants_buffer=constants_buffer,
+                            trial_mesh=trial_mesh,
+                            trial_bc_mask=trial_bc_mask,
+                            d_qdata=tmp_qd,
+                        )
+                        grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
+                        self.compiled.launch(
+                            active_stream, (grid_x, 1, 1), self.block_dim, *prefix, *act_tail
+                        )
+                    finally:
+                        tmp_qd.close(active_stream)
+            else:
+                tail = self._build_kernel_args_tail(
+                    mesh,
+                    d_y,
+                    d_x=d_x,
+                    coeff_buffers=coeff_buffers,
+                    coeff_dofmaps=coeff_dofmaps,
+                    constants_buffer=constants_buffer,
+                    trial_mesh=trial_mesh,
+                    trial_bc_mask=trial_bc_mask,
+                    d_qdata=d_qdata,
                 )
+                for n_entities, prefix in batches:
+                    grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
+                    self.compiled.launch(
+                        active_stream, (grid_x, 1, 1), self.block_dim, *prefix, *tail
+                    )
 
         for extra_op in self.extra_operators:
             extra_op.apply_device(
@@ -462,6 +529,7 @@ class MatrixFreeOperator:
         apply_bc_identity: bool = True,
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
+        stream: Any | None = None,
     ) -> BoundOperator:
         """Pre-bind all static kernel arguments & ``LaunchConfig``s for zero-overhead launches."""
         return BoundOperator(
@@ -475,6 +543,7 @@ class MatrixFreeOperator:
             apply_bc_identity=apply_bc_identity,
             dynamic_coeff_indices=dynamic_coeff_indices,
             y_nbytes=y_nbytes,
+            stream=stream,
         )
 
 
@@ -509,6 +578,8 @@ class BoundOperator:
         "_cc",
         "_cudrv",
         "_mode",
+        "_qdata_buffers",
+        "_qdata_setup_stages",
         "_stages",
         "apply_bc_identity",
         "mesh",
@@ -529,6 +600,7 @@ class BoundOperator:
         apply_bc_identity: bool = True,
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
+        stream: Any | None = None,
     ) -> None:
         if mesh.scalar_type != op.scalar_type:
             raise ValueError(
@@ -554,20 +626,62 @@ class BoundOperator:
         cdms = coeff_dofmaps or {}
 
         self._stages: list[_BoundStage] = []
+        self._qdata_buffers: list[Any] = []
+        self._qdata_setup_stages: list[_BoundStage] = []
+        alloc_stream = stream if stream is not None else mesh.stream
         for sub_op in (op, *op.extra_operators):
-            self._stages.extend(
-                self._build_stages(
-                    sub_op,
-                    mesh,
-                    cbufs=cbufs,
-                    cdms=cdms,
-                    constants_buffer=constants_buffer,
-                    trial_mesh=trial_mesh,
-                    trial_bc_mask=trial_bc_mask,
-                    dyn_set=dyn_set,
-                    placeholder=placeholder,
+            if sub_op.qdata_setup_op is not None and sub_op.num_qdata_slots > 0:
+                setup_op = sub_op.qdata_setup_op
+                batches = sub_op._resolve_entity_batches(mesh)
+                n_q = sub_op.ir.quadrature.num_points
+                itemsize = sub_op.dtype.itemsize
+                for n_entities, prefix in batches:
+                    nbytes = n_entities * n_q * sub_op.num_qdata_slots * itemsize
+                    d_qd = mesh.device.allocate(max(itemsize, nbytes), stream=alloc_stream)
+                    self._qdata_buffers.append(d_qd)
+                    setup_stage = self._build_stages_for_batches(
+                        setup_op,
+                        [(n_entities, prefix)],
+                        mesh,
+                        cbufs=cbufs,
+                        cdms=cdms,
+                        constants_buffer=constants_buffer,
+                        trial_mesh=trial_mesh,
+                        trial_bc_mask=trial_bc_mask,
+                        dyn_set=dyn_set,
+                        placeholder=placeholder,
+                        d_qdata=None,
+                    )[0]
+                    setup_stage.args[setup_stage.y_slot] = d_qd
+                    self._qdata_setup_stages.append(setup_stage)
+                    act_stage = self._build_stages_for_batches(
+                        sub_op,
+                        [(n_entities, prefix)],
+                        mesh,
+                        cbufs=cbufs,
+                        cdms=cdms,
+                        constants_buffer=constants_buffer,
+                        trial_mesh=trial_mesh,
+                        trial_bc_mask=trial_bc_mask,
+                        dyn_set=dyn_set,
+                        placeholder=placeholder,
+                        d_qdata=d_qd,
+                    )[0]
+                    self._stages.append(act_stage)
+            else:
+                self._stages.extend(
+                    self._build_stages(
+                        sub_op,
+                        mesh,
+                        cbufs=cbufs,
+                        cdms=cdms,
+                        constants_buffer=constants_buffer,
+                        trial_mesh=trial_mesh,
+                        trial_bc_mask=trial_bc_mask,
+                        dyn_set=dyn_set,
+                        placeholder=placeholder,
+                    )
                 )
-            )
 
         # Pre-bind BC identity helper launches (if mesh has Dirichlet BCs)
         self._bc_cfg: Any = None
@@ -624,9 +738,40 @@ class BoundOperator:
         batches = sub_op._resolve_entity_batches(mesh)
         if not batches:
             return []
+        return BoundOperator._build_stages_for_batches(
+            sub_op,
+            batches,
+            mesh,
+            cbufs=cbufs,
+            cdms=cdms,
+            constants_buffer=constants_buffer,
+            trial_mesh=trial_mesh,
+            trial_bc_mask=trial_bc_mask,
+            dyn_set=dyn_set,
+            placeholder=placeholder,
+            d_qdata=None,
+        )
+
+    @staticmethod
+    def _build_stages_for_batches(
+        sub_op: MatrixFreeOperator,
+        batches: list[tuple[int, list[Any]]],
+        mesh: MeshGPU,
+        *,
+        cbufs: dict[int, Any],
+        cdms: dict[int, Any],
+        constants_buffer: Any | None,
+        trial_mesh: MeshGPU | None,
+        trial_bc_mask: Any | None,
+        dyn_set: set[int],
+        placeholder: Any,
+        d_qdata: Any | None,
+    ) -> list[_BoundStage]:
+        if not batches:
+            return []
 
         layout = sub_op.dofmap_layout
-        if sub_op.ir.mode == "scalar":
+        if sub_op.ir.mode in ("scalar", "qdata_setup"):
             y_bc_arg: Any = placeholder
             x_bc_arg: Any = placeholder
         else:
@@ -691,6 +836,10 @@ class BoundOperator:
                     "pass `constants_buffer`."
                 )
             base_tail.append(constants_buffer)
+        if sub_op.ir.num_qdata_slots > 0 and sub_op.ir.mode != "qdata_setup":
+            if d_qdata is None:
+                raise ValueError("BoundOperator with qdata requires allocated `d_qdata` buffer.")
+            base_tail.append(d_qdata)
 
         stages: list[_BoundStage] = []
         for n_entities, prefix in batches:
@@ -709,6 +858,38 @@ class BoundOperator:
                 )
             )
         return stages
+
+    @property
+    def has_qdata(self) -> bool:
+        """Return True if this bound operator owns cached Jacobian ``qdata`` setup stages."""
+        return bool(self._qdata_setup_stages)
+
+    def update_qdata(
+        self,
+        stream: Any,
+        *,
+        coeff_ptrs: dict[int, Any] | None = None,
+    ) -> None:
+        """Recompute all persistent cached Jacobian ``qdata`` buffers asynchronously."""
+        if not self._qdata_setup_stages:
+            return
+        launch_fn = self._cc.launch
+        for st in self._qdata_setup_stages:
+            args = st.args
+            if coeff_ptrs:
+                cslots = st.coeff_slots
+                for ci, ptr in coeff_ptrs.items():
+                    slot = cslots.get(ci)
+                    if slot is not None:
+                        args[slot] = np.uint64(ptr) if isinstance(ptr, int) else ptr
+            launch_fn(stream, st.config, st.kernel, *args)
+
+    def close(self) -> None:
+        """Release any persistent cached Jacobian ``qdata`` device buffers."""
+        for buf in self._qdata_buffers:
+            buf.close()
+        self._qdata_buffers.clear()
+        self._qdata_setup_stages.clear()
 
     def launch(
         self,
@@ -764,9 +945,9 @@ class BoundOperator:
                     launch_fn(stream, self._bc_cfg, self._bc_add_ker, *self._bc_add_args)
 
 
-def _compile_single_integral(
+def _compile_ir_to_operator(
     spec: FormSpec,
-    integral_index: int,
+    ir: KernelIR,
     *,
     scalar_type: ScalarTypeName,
     device_id: int,
@@ -777,23 +958,21 @@ def _compile_single_integral(
     subwarp_size: int | None,
     compile_options: CompileOptions | None,
     warn_on_spills: bool,
-    kernel_name: str | None,
+    plan_override: LaunchPlan | None = None,
 ) -> MatrixFreeOperator:
     scalar_bits = 32 if scalar_type == "float32" else 64
-    ir = lower_integral_to_ir(
-        spec,
-        integral_index=integral_index,
-        name=kernel_name,
-        scalar_bytes=scalar_bits // 8,
-    )
     dev_info = get_device_info(device_id)
-    plan = select_launch_plan(
-        ir,
-        scalar_bits=scalar_bits,
-        device_info=dev_info,
-        max_regs_32bit=max_regs_32bit,
-        strategy_override=strategy,
-        subwarp_size_override=subwarp_size,
+    plan = (
+        plan_override
+        if plan_override is not None
+        else select_launch_plan(
+            ir,
+            scalar_bits=scalar_bits,
+            device_info=dev_info,
+            max_regs_32bit=max_regs_32bit,
+            strategy_override=strategy,
+            subwarp_size_override=subwarp_size,
+        )
     )
     sf_plan: SumFactPlan | None = None
     if ir.integral_type in ("exterior_facet", "interior_facet"):
@@ -850,6 +1029,94 @@ def _compile_single_integral(
         dofmap_layout=actual_layout,
         device_id=device_id,
         sum_factorization=sf_plan,
+        num_qdata_slots=ir.num_qdata_slots,
+        qdata_layout=ir.qdata_layout if ir.num_qdata_slots > 0 else None,
+    )
+
+
+def _compile_single_integral(
+    spec: FormSpec,
+    integral_index: int,
+    *,
+    scalar_type: ScalarTypeName,
+    device_id: int,
+    max_regs_32bit: int,
+    cells_per_block: int | None,
+    min_blocks_per_sm: int | None,
+    strategy: ExecutionStrategy | None,
+    subwarp_size: int | None,
+    compile_options: CompileOptions | None,
+    warn_on_spills: bool,
+    kernel_name: str | None,
+    cache_jacobian_data: bool = False,
+) -> MatrixFreeOperator:
+    scalar_bits = 32 if scalar_type == "float32" else 64
+    ir = lower_integral_to_ir(
+        spec,
+        integral_index=integral_index,
+        name=kernel_name,
+        scalar_bytes=scalar_bits // 8,
+    )
+    if cache_jacobian_data and ir.mode == "action" and ir.integral_type == "cell":
+        split = split_jacobian_qdata(ir)
+        if split is not None:
+            dev_info = get_device_info(device_id)
+            action_plan = select_launch_plan(
+                split.action_ir,
+                scalar_bits=scalar_bits,
+                device_info=dev_info,
+                max_regs_32bit=max_regs_32bit,
+                strategy_override=strategy,
+                subwarp_size_override=subwarp_size,
+            )
+            qd_layout = (
+                QDataLayout.CELL_SOA
+                if action_plan.strategy == ExecutionStrategy.ONE_THREAD_PER_CELL
+                else QDataLayout.QPOINT_SOA
+            )
+            split = with_qdata_layout(split, qd_layout)
+            setup_op = _compile_ir_to_operator(
+                spec,
+                split.setup_ir,
+                scalar_type=scalar_type,
+                device_id=device_id,
+                max_regs_32bit=max_regs_32bit,
+                cells_per_block=None,
+                min_blocks_per_sm=None,
+                strategy=None,
+                subwarp_size=None,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
+            action_op = _compile_ir_to_operator(
+                spec,
+                split.action_ir,
+                scalar_type=scalar_type,
+                device_id=device_id,
+                max_regs_32bit=max_regs_32bit,
+                cells_per_block=cells_per_block,
+                min_blocks_per_sm=min_blocks_per_sm,
+                strategy=strategy,
+                subwarp_size=subwarp_size,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+                plan_override=action_plan,
+            )
+            action_op.qdata_setup_op = setup_op
+            return action_op
+
+    return _compile_ir_to_operator(
+        spec,
+        ir,
+        scalar_type=scalar_type,
+        device_id=device_id,
+        max_regs_32bit=max_regs_32bit,
+        cells_per_block=cells_per_block,
+        min_blocks_per_sm=min_blocks_per_sm,
+        strategy=strategy,
+        subwarp_size=subwarp_size,
+        compile_options=compile_options,
+        warn_on_spills=warn_on_spills,
     )
 
 
@@ -868,6 +1135,7 @@ def compile_form(
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
     kernel_name: str | None = None,
+    cache_jacobian_data: bool = False,
 ) -> MatrixFreeOperator:
     """Compile a UFL variational form (single or multi-integral) into a ``MatrixFreeOperator``."""
     spec = analyze_form(form, mode=mode, action_coefficient=action_coefficient)
@@ -885,6 +1153,7 @@ def compile_form(
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
             kernel_name=kernel_name if idx == 0 else None,
+            cache_jacobian_data=cache_jacobian_data,
         )
         for idx in range(len(spec.integrals))
     ]

@@ -141,6 +141,8 @@ def _score_direct_strategies(
 
     n_q = kernel_ir.quadrature.num_points
     is_scalar = kernel_ir.mode == "scalar"
+    is_qdata_setup = kernel_ir.mode == "qdata_setup"
+    is_no_test = is_scalar or is_qdata_setup
     n_dofs = 1 if kernel_ir.test_table is None else kernel_ir.test_table.scalar_num_dofs
     bs_test = 1 if kernel_ir.test_table is None else kernel_ir.test_table.block_size
     out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
@@ -155,6 +157,8 @@ def _score_direct_strategies(
     )
     if is_scalar:
         n_outputs = 1
+    elif is_qdata_setup:
+        n_outputs = 0
     elif kernel_ir.mode in ("diagonal", "block_diagonal"):
         n_outputs = len(kernel_ir.diagonal_terms)
     else:
@@ -166,6 +170,7 @@ def _score_direct_strategies(
         scalar_bits=scalar_bits,
         max_regs_32bit=max_regs_32bit,
         baseline_regs_32bit=18,
+        eager_root_sinks=is_qdata_setup,
     )
     dag_sched_coop = schedule_graph(
         kernel_ir.qpoint_graph,
@@ -194,7 +199,7 @@ def _score_direct_strategies(
     )
     coord_sc = (n_coord * gdim) if needs_coords else 0
     coeff_sc = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-    out_sc = 0 if is_scalar else (n_q * max(1, n_outputs))
+    out_sc = 0 if is_no_test else (n_q * max(1, n_outputs))
     cell_sc = coord_sc + coeff_sc + out_sc
     if cell_sc % 2 == 1 and scalar_bits == 32:
         cell_sc += 1
@@ -239,9 +244,9 @@ def _score_direct_strategies(
         else 0
     )
     coeff_regs = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-    y_acc_regs = 1 if is_scalar else (n_dofs * out_bs)
+    y_acc_regs = 0 if is_qdata_setup else (1 if is_scalar else (n_dofs * out_bs))
     bdiag_regs = n_outputs if is_block_diag else 0
-    unroll_regs = (n_dofs * gdim) if (not is_scalar and n_dofs >= 12) else 0
+    unroll_regs = (n_dofs * gdim) if (not is_no_test and n_dofs >= 12) else 0
     est_regs_1tpc = (
         16
         + rps
@@ -294,13 +299,15 @@ def _build_and_score_sumfact_candidate(
 ]:
     """Build and score the tensor-product sum-factorization candidate for ``kernel_ir``."""
     is_scalar = kernel_ir.mode == "scalar"
+    is_qdata_setup = kernel_ir.mode == "qdata_setup"
+    is_no_test = is_scalar or is_qdata_setup
     coord_tp = kernel_ir.coord_table.tensor_product
     test_tp = kernel_ir.test_table.tensor_product if kernel_ir.test_table is not None else None
     scalar_bytes = scalar_bits // 8
     rps = 2 if scalar_bits == 64 else 1
     max_smem_blk = device_info.max_shared_memory_per_block if device_info is not None else 49152
 
-    if is_scalar:
+    if is_no_test:
         assert coord_tp is not None
         dim = coord_tp.dim
         q1 = coord_tp.num_q1d[0]
@@ -358,7 +365,7 @@ def _build_and_score_sumfact_candidate(
             target_cells //= 2
         max_fwd_bs = max((ce.num_components for ce in non_dg0_coeffs), default=1)
         is_diag = kernel_ir.mode in ("diagonal", "block_diagonal")
-        max_adj_bs = bs_test if (not is_scalar and not is_diag) else 1
+        max_adj_bs = bs_test if (not is_no_test and not is_diag) else 1
         budget_per_cell = (max_smem_blk // 2) // max(1, target_cells)
         avail_for_scratch = max(0, budget_per_cell - coord_smem)
         batch_size = max(
@@ -401,7 +408,7 @@ def _build_and_score_sumfact_candidate(
             for ce in non_dg0_coeffs
         )
         is_diag = kernel_ir.mode in ("diagonal", "block_diagonal")
-        n_out_slabs = 0 if is_scalar else max(1, out_bs)
+        n_out_slabs = 0 if is_no_test else max(1, out_bs)
         fixed_3d_bytes = coord_smem + max(2, n_coeff_slabs + n_out_slabs) * slab_3d_bytes
         base_smem_per_cell = fixed_3d_bytes + 3 * slice_2d_bytes
         max_k = 4 if use_zsweep else 32
@@ -422,7 +429,7 @@ def _build_and_score_sumfact_candidate(
             ),
             default=1,
         )
-        max_adj_bs = bs_test if (not is_scalar and not is_diag) else 1
+        max_adj_bs = bs_test if (not is_no_test and not is_diag) else 1
         budget_per_cell = (max_smem_blk // 2) // max(1, target_cells)
         avail_for_scratch = max(0, budget_per_cell - fixed_3d_bytes)
         batch_size = max(
@@ -472,7 +479,7 @@ def _build_and_score_sumfact_candidate(
     n_fwd_batches = sum(math.ceil(ce.num_components / batch_size) for ce in non_dg0_coeffs)
     n_adj_batches = (
         0
-        if is_scalar
+        if is_no_test
         else (
             len(kernel_ir.diagonal_terms)
             if is_diag
@@ -561,10 +568,11 @@ def select_launch_plan(
     )
 
     is_scalar = kernel_ir.mode == "scalar"
+    is_no_test = is_scalar or (kernel_ir.mode == "qdata_setup")
     coord_tp = kernel_ir.coord_table.tensor_product
     test_tp = kernel_ir.test_table.tensor_product if kernel_ir.test_table is not None else None
     all_coeffs_tp = all(ce.table.tensor_product is not None for ce in kernel_ir.coeff_evals)
-    if is_scalar:
+    if is_no_test:
         can_sumfact = (
             bool(kernel_ir.coeff_evals)
             and coord_tp is not None
@@ -576,7 +584,7 @@ def select_launch_plan(
 
     use_collocated = bool(
         can_sumfact
-        and (is_scalar or (test_tp is not None and test_tp.is_collocated_identity))
+        and (is_no_test or (test_tp is not None and test_tp.is_collocated_identity))
         and all(
             ce.table.tensor_product is not None and ce.table.tensor_product.is_collocated_identity
             for ce in kernel_ir.coeff_evals

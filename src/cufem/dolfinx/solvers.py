@@ -664,6 +664,7 @@ class NonlinearProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        cache_jacobian_data: bool = False,
         device_id: int | None = None,
     ) -> None:
         PETSc = _import_petsc()
@@ -837,6 +838,7 @@ class NonlinearProblem:
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
+                cache_jacobian_data=cache_jacobian_data,
             )
             self.snes = self.problem.snes
             self.u_vec = self.problem.create_vec()
@@ -1158,6 +1160,7 @@ def snes_problem(
     max_regs_32bit: int = 64,
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
+    cache_jacobian_data: bool = False,
     device_id: int | None = None,
 ) -> SNESProblem:
     """Build a GPU-resident nonlinear ``SNESProblem`` directly from a DOLFINx residual form."""
@@ -1217,6 +1220,7 @@ def snes_problem(
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
+            cache_jacobian_data=cache_jacobian_data,
         )
     except Exception:
         for m in owned_meshes:
@@ -1250,6 +1254,7 @@ def ts_problem(
     compile_options: CompileOptions | None = None,
     warn_on_spills: bool = True,
     autotune: bool = False,
+    cache_jacobian_data: bool = False,
     device_id: int | None = None,
 ) -> TSProblem:
     """Build a GPU-resident implicit/IMEX ``TSProblem`` directly from DOLFINx forms."""
@@ -1330,6 +1335,7 @@ def ts_problem(
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
             autotune=autotune,
+            cache_jacobian_data=cache_jacobian_data,
         )
     except Exception:
         for m in owned_meshes:

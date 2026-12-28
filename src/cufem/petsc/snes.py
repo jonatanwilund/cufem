@@ -97,6 +97,7 @@ class SNESProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        cache_jacobian_data: bool = False,
     ) -> None:
         PETSc = _import_petsc()
         scalar_type = petsc_scalar_type()
@@ -115,6 +116,8 @@ class SNESProblem:
         self._max_regs_32bit = max_regs_32bit
         self._compile_options = compile_options
         self._warn_on_spills = warn_on_spills
+        self._cache_jacobian_data = cache_jacobian_data
+        self._qdata_dirty = True
         self._stream = get_petsc_stream()
 
         # 1. Compile residual F(u; v)
@@ -146,6 +149,7 @@ class SNESProblem:
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
+                cache_jacobian_data=cache_jacobian_data,
             ),
         )
 
@@ -423,8 +427,11 @@ class SNESProblem:
 
     def _invalidate_bindings(self) -> None:
         self._bound_res = None
+        if self._bound_jac is not None:
+            self._bound_jac.close()
         self._bound_jac = None
         self._bound_diag = None
+        self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
@@ -463,6 +470,7 @@ class SNESProblem:
                 constants_buffer=self._jac_const_buf,
                 apply_bc_identity=(self._halo is None),
                 dynamic_coeff_indices=dyn,
+                stream=self._stream,
             )
         return self._bound_jac
 
@@ -616,6 +624,7 @@ class SNESProblem:
         buf.copy_from(hbuf, stream=self._stream)
         if sync:
             self._stream.sync()
+        self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
@@ -626,6 +635,7 @@ class SNESProblem:
         """Update an auxiliary coefficient buffer GPU-to-GPU (zero host sync / copies)."""
         buf = self.get_coefficient_buffer(key)
         buf.copy_from(src_buf, stream=self._stream)
+        self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
@@ -685,6 +695,7 @@ class SNESProblem:
                 self._stream.sync()
         else:
             raise RuntimeError("No `constants` buffer was allocated at init.")
+        self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
         self._jac_mat.stateIncrease()
@@ -753,6 +764,24 @@ class SNESProblem:
                 u_vec.restoreCUDAHandle(hu, "r")
         PETSc.Log.logFlops(self._res_flops)
 
+    def _refresh_qdata(self) -> None:
+        bound = self._get_bound_jac()
+        if not bound.has_qdata:
+            self._qdata_dirty = False
+            return
+        hu = self._u_jac_vec.getCUDAHandle("r") if self._jac_state_idx is not None else None
+        try:
+            cptrs = (
+                {self._jac_state_idx: int(hu)}
+                if self._jac_state_idx is not None and hu is not None
+                else None
+            )
+            bound.update_qdata(self._stream, coeff_ptrs=cptrs)
+        finally:
+            if hu is not None:
+                self._u_jac_vec.restoreCUDAHandle(hu, "r")
+        self._qdata_dirty = False
+
     def _update_jacobian(self, snes: Any, u_vec: Any, J: Any, P: Any) -> None:
         # Pure GPU-to-GPU copy/scatter of current Newton iterate u -> _u_jac_vec, and bump PETSc
         # Mat object state so PCJACOBI / Chebyshev / BlockJacobiPC refresh their preconditioner!
@@ -760,6 +789,7 @@ class SNESProblem:
             self._halo.global_to_local(u_vec, self._u_jac_vec)
         else:
             u_vec.copy(self._u_jac_vec)
+        self._refresh_qdata()
         self._jac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -769,6 +799,8 @@ class SNESProblem:
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
         bound = self._get_bound_jac()
+        if self._qdata_dirty:
+            self._refresh_qdata()
         if self._halo is not None:
             dx_loc = self._halo.global_to_local(dx_vec)
             y_loc = self._halo.y_local
@@ -1013,6 +1045,7 @@ class SNESProblem:
             self._halo.global_to_local(u_vec, self._u_jac_vec)
         else:
             u_vec.copy(self._u_jac_vec)
+        self._refresh_qdata()
         self._jac_mult(dx_vec, y_vec)
 
     def destroy(self) -> None:
@@ -1021,6 +1054,9 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
+        if self._bound_jac is not None:
+            self._bound_jac.close()
+            self._bound_jac = None
         self._snes.destroy()
         if self._p_mat is not None:
             self._p_mat.destroy()
