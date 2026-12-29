@@ -1,26 +1,79 @@
-"""Unified GPU-resident PETSc VecScatter halo exchange for MPI-parallel solvers."""
+"""Unified GPU-resident PETSc VecScatter halo exchange with double-overlapped compute."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 
+from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver
+from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, to_device
 from cufem.petsc.vec_interop import (
     _import_petsc,
     create_cuda_vec,
     get_petsc_stream,
+    mpi_compile_guard,
+    petsc_scalar_itemsize,
+    petsc_scalar_type,
     verify_cuda_vec_device,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
+
+_OVERLAP_HELPERS_SRC = """
+extern "C" __global__ void __launch_bounds__(256)
+cufc_gather_indexed(
+    int n,
+    const int* __restrict__ idx,
+    const {ctype}* __restrict__ src,
+    {ctype}* __restrict__ dst
+) {{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        const int k = idx[i];
+        dst[k] = src[k];
+    }}
+}}
+
+extern "C" __global__ void __launch_bounds__(256)
+cufc_add_and_zero_indexed(
+    int n,
+    const int* __restrict__ idx,
+    {ctype}* __restrict__ src_to_zero,
+    {ctype}* __restrict__ dst
+) {{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        const int k = idx[i];
+        dst[k] += src_to_zero[k];
+        src_to_zero[k] = {zero};
+    }}
+}}
+""".lstrip()
+
+
+def _check_cu(err: Any, label: str) -> None:
+    if int(err) != 0:
+        raise RuntimeError(f"{label} failed: {err}")
+
+
+def _expand_dofs(scalar_dofs: Any, block_size: int) -> Any:
+    if block_size == 1 or scalar_dofs.size == 0:
+        return np.ascontiguousarray(scalar_dofs, dtype=np.int32)
+    out = np.empty(scalar_dofs.size * block_size, dtype=np.int32)
+    for comp in range(block_size):
+        out[comp::block_size] = scalar_dofs * block_size + comp
+    return out
 
 
 class HaloExchange:
     """Zero-copy GPU global (``VECMPICUDA``) <-> local (``VECSEQCUDA``) PETSc ``Scatter``.
 
     Shared by ``MatShell``, ``SNESProblem``, ``TSProblem``, ``BlockJacobiPC``,
-    ``BlockMatShell``, and ``PTransferMat`` whenever ``comm.size > 1``. All MPI
-    communication is delegated directly to PETSc's GPU-aware ``PetscSF`` / ``VecScatter``.
+    ``BlockMatShell``, and ``PTransferMat`` whenever ``comm.size > 1``. When every rank
+    has both interior and boundary cells plus ghost DOFs, provides ``execute_overlapped``
+    to overlap ghost-only forward/reverse ``PetscSF`` communication on PETSc's stream
+    with the interior-cell GPU kernel on a dedicated ``CU_STREAM_NON_BLOCKING`` stream.
     """
 
     def __init__(
@@ -46,17 +99,21 @@ class HaloExchange:
         self.mesh = mesh
         self.comm = comm
         self.stream = stream if stream is not None else get_petsc_stream()
+        mesh.device.set_current()
+        mesh.bind_stream(self.stream)
         self.block_size = mesh.block_size
         self.num_owned_scalar_dofs = mesh.num_owned_scalar_dofs
         self.num_local_scalar_dofs = mesh.num_scalar_dofs
         self.num_owned_dofs = mesh.num_owned_total_dofs
         self.num_local_dofs = mesh.total_dofs
+        self._itemsize = petsc_scalar_itemsize()
         self._scalar_global_idx = np.ascontiguousarray(
             mesh.global_dof_indices, dtype=PETSc.IntType
         )
+        self._cc = _import_cuda_core()
+        self._cudrv = _import_cuda_driver()
 
         # Build block-expanded global DOF indices for VECCUDA scatter
-        mesh.device.set_current()
         g_idx = self._expand_global_indices(self.block_size)
         self.global_template = create_cuda_vec(
             self.num_owned_dofs, global_size=None, comm=comm, block_size=self.block_size
@@ -78,6 +135,151 @@ class HaloExchange:
         self.scatter = PETSc.Scatter().create(self.global_template, is_from, self.x_local, is_to)
         is_from.destroy()
         is_to.destroy()
+
+        # Setup double-overlapped ghost-only path (MPI-collective decision!)
+        self._n_ghost = self.num_local_dofs - self.num_owned_dofs
+        self._n_owned_bytes = self.num_owned_dofs * self._itemsize
+        self._n_ghost_bytes = self._n_ghost * self._itemsize
+        n_int, d_int, n_bnd, d_bnd, _, bnd_own_sc = mesh.get_interior_boundary_split()
+        local_ok = self._n_ghost > 0 and n_int > 0 and n_bnd > 0
+        self.can_overlap: bool = not self.allreduce_any(not local_ok)
+
+        self.interior_subset: tuple[int, Any] | None = (
+            (n_int, d_int) if (self.can_overlap and d_int is not None) else None
+        )
+        self.boundary_subset: tuple[int, Any] | None = (
+            (n_bnd, d_bnd) if (self.can_overlap and d_bnd is not None) else None
+        )
+        self._raw_compute_stream: Any | None = None
+        self.compute_stream: Any | None = None
+        self._raw_bnd_stream: Any | None = None
+        self._bnd_stream: Any | None = None
+        self._ev_in: Any | None = None
+        self._ev_int: Any | None = None
+        self._ev_fwd: Any | None = None
+        self._ev_bnd: Any | None = None
+        self._x_ghost: Any | None = None
+        self._y_ghost: Any | None = None
+        self._y_bnd_local: Any | None = None
+        self._y_halo_accum: Any | None = None
+        self._extra_x_locals: list[Any] = []
+        self._ghost_scatter: Any | None = None
+        self._d_bnd_owned_dofs: Any | None = None
+        self._d_recv_owned_dofs: Any | None = None
+        self._n_bnd_owned: int = 0
+        self._n_recv_owned: int = 0
+        self._gather_ker: Any | None = None
+        self._add_zero_ker: Any | None = None
+        self._gather_cfg: Any | None = None
+        self._add_bnd_cfg: Any | None = None
+        self._add_recv_cfg: Any | None = None
+
+        if self.can_overlap:
+            err, least_prio, greatest_prio = self._cudrv.cuCtxGetStreamPriorityRange()
+            if int(err) != 0:
+                least_prio, greatest_prio = 0, 0
+            err, raw_s = self._cudrv.cuStreamCreateWithPriority(
+                1, int(least_prio)
+            )  # CU_STREAM_NON_BLOCKING, lowest priority for interior kernel
+            _check_cu(err, "cuStreamCreateWithPriority(compute)")
+            self._raw_compute_stream = raw_s
+            self.compute_stream = self._cc.Stream.from_handle(int(raw_s))
+
+            err, raw_bnd = self._cudrv.cuStreamCreateWithPriority(
+                1, int(greatest_prio)
+            )  # CU_STREAM_NON_BLOCKING, highest priority for boundary pack/kernel
+            _check_cu(err, "cuStreamCreateWithPriority(bnd)")
+            self._raw_bnd_stream = raw_bnd
+            self._bnd_stream = self._cc.Stream.from_handle(int(raw_bnd))
+
+            for ev_attr in ("_ev_in", "_ev_int", "_ev_fwd", "_ev_bnd"):
+                err, raw_ev = self._cudrv.cuEventCreate(2)  # CU_EVENT_DISABLE_TIMING
+                _check_cu(err, f"cuEventCreate({ev_attr})")
+                setattr(self, ev_attr, raw_ev)
+
+            self._x_ghost = create_cuda_vec(
+                self._n_ghost, comm=PETSc.COMM_SELF, block_size=self.block_size
+            )
+            self._y_ghost = create_cuda_vec(
+                self._n_ghost, comm=PETSc.COMM_SELF, block_size=self.block_size
+            )
+            self._y_bnd_local = create_cuda_vec(
+                self.num_local_dofs, comm=PETSc.COMM_SELF, block_size=self.block_size
+            )
+            verify_cuda_vec_device(
+                self._y_bnd_local, mesh.device_id, label="HaloExchange._y_bnd_local"
+            )
+            self._y_bnd_local.zeroEntries()
+            self._y_halo_accum = self.global_template.duplicate()
+            self._y_halo_accum.zeroEntries()
+
+            g_ghost_idx = g_idx[self.num_owned_dofs :]
+            is_gf = PETSc.IS().createGeneral(g_ghost_idx, comm=PETSc.COMM_SELF)
+            is_gt = PETSc.IS().createStride(self._n_ghost, 0, 1, comm=PETSc.COMM_SELF)
+            self._ghost_scatter = PETSc.Scatter().create(
+                self.global_template, is_gf, self._x_ghost, is_gt
+            )
+            is_gf.destroy()
+            is_gt.destroy()
+
+            # Discover exact owned DOFs receiving reverse-scatter contributions from remote ranks
+            self._y_ghost.set(1.0)
+            self._y_halo_accum.zeroEntries()
+            self._ghost_scatter.scatter(
+                self._y_ghost,
+                self._y_halo_accum,
+                PETSc.InsertMode.ADD_VALUES,
+                PETSc.ScatterMode.REVERSE,
+            )
+            recv_arr = self._y_halo_accum.getArray(readonly=True)
+            recv_owned = np.flatnonzero(recv_arr != 0.0).astype(np.int32)
+            self._y_halo_accum.zeroEntries()
+            self._y_ghost.zeroEntries()
+
+            bnd_owned = _expand_dofs(bnd_own_sc, self.block_size)
+            self._n_bnd_owned = int(bnd_owned.size)
+            self._n_recv_owned = int(recv_owned.size)
+            if self._n_bnd_owned > 0:
+                self._d_bnd_owned_dofs = to_device(
+                    bnd_owned, device=mesh.device, stream=self.stream
+                )
+            if self._n_recv_owned > 0:
+                self._d_recv_owned_dofs = to_device(
+                    recv_owned, device=mesh.device, stream=self.stream
+                )
+
+            st = petsc_scalar_type()
+            ctype = "float" if st == "float32" else "double"
+            zero = "0.0f" if st == "float32" else "0.0"
+            src = _OVERLAP_HELPERS_SRC.format(ctype=ctype, zero=zero)
+            self._gather_ker = mpi_compile_guard(
+                comm,
+                lambda: compile_cuda_kernel(
+                    src,
+                    "cufc_gather_indexed",
+                    device_id=mesh.device_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
+            )
+            self._add_zero_ker = mpi_compile_guard(
+                comm,
+                lambda: compile_cuda_kernel(
+                    src,
+                    "cufc_add_and_zero_indexed",
+                    device_id=mesh.device_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
+            )
+            if self._n_bnd_owned > 0:
+                g_cfg = (self._n_bnd_owned + 255) // 256
+                self._gather_cfg = self._gather_ker.get_launch_config(g_cfg, 256)
+                self._add_bnd_cfg = self._add_zero_ker.get_launch_config(g_cfg, 256)
+            if self._n_recv_owned > 0:
+                r_cfg = (self._n_recv_owned + 255) // 256
+                self._add_recv_cfg = self._add_zero_ker.get_launch_config(r_cfg, 256)
+
         self._destroyed = False
 
     def _expand_global_indices(self, entries_per_node: int) -> Any:
@@ -117,6 +319,267 @@ class HaloExchange:
             src_local, y_global, PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE
         )
 
+    def _pack_bnd_local_from_ghost(
+        self, g_vec: Any, loc_vec: Any, bnd_stream: Any, bnd_h: Any
+    ) -> None:
+        """Populate boundary owned + ghost DOFs of ``loc_vec`` from ``g_vec`` and ``_x_ghost``."""
+        assert self._x_ghost is not None
+        hg = g_vec.getCUDAHandle("r")
+        hxg = self._x_ghost.getCUDAHandle("r")
+        hl = loc_vec.getCUDAHandle("w")
+        try:
+            (err,) = self._cudrv.cuMemcpyDtoDAsync(
+                int(hl) + self._n_owned_bytes,
+                int(hxg),
+                self._n_ghost_bytes,
+                bnd_h,
+            )
+            _check_cu(err, "cuMemcpyDtoDAsync(ghost->local)")
+            if self._gather_cfg is not None:
+                assert self._gather_ker is not None
+                self._cc.launch(
+                    bnd_stream,
+                    self._gather_cfg,
+                    self._gather_ker.kernel,
+                    np.int32(self._n_bnd_owned),
+                    self._d_bnd_owned_dofs,
+                    np.uint64(int(hg)),
+                    np.uint64(int(hl)),
+                )
+        finally:
+            loc_vec.restoreCUDAHandle(hl, "w")
+            self._x_ghost.restoreCUDAHandle(hxg, "r")
+            g_vec.restoreCUDAHandle(hg, "r")
+
+    def execute_overlapped(
+        self,
+        bound_int: Any,
+        bound_bnd: Any,
+        y_global: Any,
+        *,
+        zero_output: bool = True,
+        x_global: Any | None = None,
+        dyn_global_vecs: Mapping[int, Any] | None = None,
+        static_local_vecs: Mapping[int, Any] | None = None,
+    ) -> None:
+        """Execute interior cells on ``compute_stream`` overlapped with ghost MPI communication."""
+        assert self.can_overlap
+        assert self.compute_stream is not None
+        assert self._bnd_stream is not None
+        assert self._raw_compute_stream is not None
+        assert self._raw_bnd_stream is not None
+        assert self._ev_in is not None
+        assert self._ev_int is not None
+        assert self._ev_fwd is not None
+        assert self._ev_bnd is not None
+        assert self._ghost_scatter is not None
+        assert self._x_ghost is not None
+        assert self._y_ghost is not None
+        assert self._y_bnd_local is not None
+        assert self._y_halo_accum is not None
+        PETSc = _import_petsc()
+
+        dyn_items: list[tuple[int, Any]] = (
+            list(dyn_global_vecs.items()) if dyn_global_vecs else []
+        )
+        static_items: list[tuple[int, Any]] = (
+            list(static_local_vecs.items()) if static_local_vecs else []
+        )
+        # Assign primary forward-scatter vector (x_global for MatMult, else first dyn coeff)
+        n_scatters = (1 if x_global is not None else 0) + len(dyn_items)
+        while len(self._extra_x_locals) < max(0, n_scatters - 1):
+            self._extra_x_locals.append(self.x_local.duplicate())
+
+        scatter_items: list[tuple[str, int, Any, Any]] = []
+        slot_idx = 0
+        if x_global is not None:
+            scatter_items.append(("x", -1, x_global, self.x_local))
+            slot_idx = 1
+        for cidx, gvec in dyn_items:
+            loc_target = self.x_local if slot_idx == 0 else self._extra_x_locals[slot_idx - 1]
+            scatter_items.append(("c", cidx, gvec, loc_target))
+            slot_idx += 1
+
+        stream_h = int(self.stream.handle)
+        cstream_h = int(self._raw_compute_stream)
+        bnd_h = int(self._raw_bnd_stream)
+        cudrv = self._cudrv
+        y_mode = "w" if zero_output else "rw"
+
+        (err,) = cudrv.cuEventRecord(self._ev_in, stream_h)
+        _check_cu(err, "cuEventRecord(ev_in)")
+        # 1. Start non-blocking forward ghost scatter for the primary vector on PETSc's stream
+        if scatter_items:
+            _, _, v0_g, _ = scatter_items[0]
+            self._ghost_scatter.begin(
+                v0_g, self._x_ghost, PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
+            )
+
+        # 2. Launch interior-cell kernel on the low-priority non-blocking compute stream
+        (err,) = cudrv.cuStreamWaitEvent(cstream_h, self._ev_in, 0)
+        _check_cu(err, "cuStreamWaitEvent(compute, ev_in)")
+        held_reads: list[tuple[Any, Any]] = []
+        hy_g = y_global.getCUDAHandle(y_mode)
+        try:
+            hx_g_ptr: int | None = None
+            if x_global is not None:
+                hx_g = x_global.getCUDAHandle("r")
+                held_reads.append((x_global, hx_g))
+                hx_g_ptr = int(hx_g)
+            int_cptrs: dict[int, int] = {}
+            for cidx, gvec in dyn_items:
+                hc = gvec.getCUDAHandle("r")
+                held_reads.append((gvec, hc))
+                int_cptrs[cidx] = int(hc)
+            for cidx, lvec in static_items:
+                hs = lvec.getCUDAHandle("r")
+                held_reads.append((lvec, hs))
+                int_cptrs[cidx] = int(hs)
+
+            bound_int.launch(
+                self.compute_stream,
+                x_ptr=hx_g_ptr,
+                y_ptr=int(hy_g),
+                coeff_ptrs=int_cptrs or None,
+                zero_output=zero_output,
+            )
+            (err,) = cudrv.cuEventRecord(self._ev_int, cstream_h)
+            _check_cu(err, "cuEventRecord(ev_int)")
+
+            # 3. Complete forward scatter(s) and pack boundary local vec(s) on high-prio bnd stream
+            x_loc_ptr: int | None = None
+            bnd_cptrs: dict[int, int] = {}
+            bnd_held: list[tuple[Any, Any]] = []
+            try:
+                if scatter_items:
+                    _, _, v0_g, v0_loc = scatter_items[0]
+                    self._ghost_scatter.end(
+                        v0_g,
+                        self._x_ghost,
+                        PETSc.InsertMode.INSERT_VALUES,
+                        PETSc.ScatterMode.FORWARD,
+                    )
+                    (err,) = cudrv.cuEventRecord(self._ev_fwd, stream_h)
+                    _check_cu(err, "cuEventRecord(ev_fwd)")
+                    (err,) = cudrv.cuStreamWaitEvent(bnd_h, self._ev_fwd, 0)
+                    _check_cu(err, "cuStreamWaitEvent(bnd, ev_fwd)")
+                    self._pack_bnd_local_from_ghost(v0_g, v0_loc, self._bnd_stream, bnd_h)
+                    for _kind_i, _cidx_i, vi_g, vi_loc in scatter_items[1:]:
+                        # Ensure previous _x_ghost copy completes before overwriting _x_ghost
+                        (err,) = cudrv.cuEventRecord(self._ev_bnd, bnd_h)
+                        _check_cu(err, "cuEventRecord(ev_bnd_pack)")
+                        (err,) = cudrv.cuStreamWaitEvent(stream_h, self._ev_bnd, 0)
+                        _check_cu(err, "cuStreamWaitEvent(stream, ev_bnd_pack)")
+                        self._ghost_scatter.scatter(
+                            vi_g,
+                            self._x_ghost,
+                            PETSc.InsertMode.INSERT_VALUES,
+                            PETSc.ScatterMode.FORWARD,
+                        )
+                        (err,) = cudrv.cuEventRecord(self._ev_fwd, stream_h)
+                        _check_cu(err, "cuEventRecord(ev_fwd_i)")
+                        (err,) = cudrv.cuStreamWaitEvent(bnd_h, self._ev_fwd, 0)
+                        _check_cu(err, "cuStreamWaitEvent(bnd, ev_fwd_i)")
+                        self._pack_bnd_local_from_ghost(vi_g, vi_loc, self._bnd_stream, bnd_h)
+                    for kind_i, cidx_i, _, vi_loc in scatter_items:
+                        hl_i = vi_loc.getCUDAHandle("r")
+                        bnd_held.append((vi_loc, hl_i))
+                        if kind_i == "x":
+                            x_loc_ptr = int(hl_i)
+                        else:
+                            bnd_cptrs[cidx_i] = int(hl_i)
+                else:
+                    (err,) = cudrv.cuStreamWaitEvent(bnd_h, self._ev_in, 0)
+                    _check_cu(err, "cuStreamWaitEvent(bnd, ev_in)")
+                for cidx, lvec in static_items:
+                    bnd_cptrs[cidx] = int(
+                        next(h for v, h in held_reads if v is lvec)
+                    )
+
+                # 4. Launch tiny boundary-cell kernel on high-priority stream (preempts interior!)
+                hy_loc = self._y_bnd_local.getCUDAHandle("rw")
+                try:
+                    bound_bnd.launch(
+                        self._bnd_stream,
+                        x_ptr=x_loc_ptr,
+                        y_ptr=int(hy_loc),
+                        coeff_ptrs=bnd_cptrs or None,
+                        zero_output=False,
+                    )
+                    hy_g_out = self._y_ghost.getCUDAHandle("w")
+                    try:
+                        (err,) = cudrv.cuMemcpyDtoDAsync(
+                            int(hy_g_out),
+                            int(hy_loc) + self._n_owned_bytes,
+                            self._n_ghost_bytes,
+                            bnd_h,
+                        )
+                        _check_cu(err, "cuMemcpyDtoDAsync(local->ghost)")
+                        (err,) = cudrv.cuMemsetD8Async(
+                            int(hy_loc) + self._n_owned_bytes,
+                            0,
+                            self._n_ghost_bytes,
+                            bnd_h,
+                        )
+                        _check_cu(err, "cuMemsetD8Async(_y_bnd_local ghost)")
+                    finally:
+                        self._y_ghost.restoreCUDAHandle(hy_g_out, "w")
+                finally:
+                    self._y_bnd_local.restoreCUDAHandle(hy_loc, "rw")
+            finally:
+                for vec_i, h_i in reversed(bnd_held):
+                    vec_i.restoreCUDAHandle(h_i, "r")
+
+            # 5. Reverse ghost scatter on PETSc stream (STILL overlapped with interior!)
+            (err,) = cudrv.cuEventRecord(self._ev_bnd, bnd_h)
+            _check_cu(err, "cuEventRecord(ev_bnd)")
+            (err,) = cudrv.cuStreamWaitEvent(stream_h, self._ev_bnd, 0)
+            _check_cu(err, "cuStreamWaitEvent(stream, ev_bnd)")
+            self._ghost_scatter.scatter(
+                self._y_ghost,
+                self._y_halo_accum,
+                PETSc.InsertMode.ADD_VALUES,
+                PETSc.ScatterMode.REVERSE,
+            )
+
+            # 6. Wait for interior kernel, then merge boundary-owned + recv-owned into y_global
+            (err,) = cudrv.cuStreamWaitEvent(stream_h, self._ev_int, 0)
+            _check_cu(err, "cuStreamWaitEvent(stream, ev_int)")
+            if self._add_bnd_cfg is not None:
+                assert self._add_zero_ker is not None
+                hy_loc = self._y_bnd_local.getCUDAHandle("rw")
+                try:
+                    self._cc.launch(
+                        self.stream,
+                        self._add_bnd_cfg,
+                        self._add_zero_ker.kernel,
+                        np.int32(self._n_bnd_owned),
+                        self._d_bnd_owned_dofs,
+                        np.uint64(int(hy_loc)),
+                        np.uint64(int(hy_g)),
+                    )
+                finally:
+                    self._y_bnd_local.restoreCUDAHandle(hy_loc, "rw")
+            if self._add_recv_cfg is not None:
+                assert self._add_zero_ker is not None
+                hy_acc = self._y_halo_accum.getCUDAHandle("rw")
+                try:
+                    self._cc.launch(
+                        self.stream,
+                        self._add_recv_cfg,
+                        self._add_zero_ker.kernel,
+                        np.int32(self._n_recv_owned),
+                        self._d_recv_owned_dofs,
+                        np.uint64(int(hy_acc)),
+                        np.uint64(int(hy_g)),
+                    )
+                finally:
+                    self._y_halo_accum.restoreCUDAHandle(hy_acc, "rw")
+        finally:
+            for vec_r, h_r in reversed(held_reads):
+                vec_r.restoreCUDAHandle(h_r, "r")
+            y_global.restoreCUDAHandle(hy_g, y_mode)
+
     def create_block_scatter(self, block_entries: int) -> tuple[Any, Any, Any]:
         """Create ``(global_vec, local_vec, scatter)`` with ``block_entries`` scalars per node."""
         PETSc = _import_petsc()
@@ -151,6 +614,35 @@ class HaloExchange:
     def destroy(self) -> None:
         if self._destroyed:
             return
+        if self._ghost_scatter is not None:
+            self._ghost_scatter.destroy()
+            self._ghost_scatter = None
+        for attr in ("_x_ghost", "_y_ghost", "_y_bnd_local", "_y_halo_accum"):
+            v = getattr(self, attr)
+            if v is not None:
+                v.destroy()
+                setattr(self, attr, None)
+        for v in self._extra_x_locals:
+            v.destroy()
+        self._extra_x_locals.clear()
+        for attr in ("_d_bnd_owned_dofs", "_d_recv_owned_dofs"):
+            b = getattr(self, attr)
+            if b is not None:
+                b.close()
+                setattr(self, attr, None)
+        for ev_attr in ("_ev_in", "_ev_int", "_ev_fwd", "_ev_bnd"):
+            raw_ev = getattr(self, ev_attr)
+            if raw_ev is not None:
+                self._cudrv.cuEventDestroy(raw_ev)
+                setattr(self, ev_attr, None)
+        if self._raw_bnd_stream is not None:
+            self._cudrv.cuStreamDestroy(self._raw_bnd_stream)
+            self._raw_bnd_stream = None
+            self._bnd_stream = None
+        if self._raw_compute_stream is not None:
+            self._cudrv.cuStreamDestroy(self._raw_compute_stream)
+            self._raw_compute_stream = None
+            self.compute_stream = None
         self.scatter.destroy()
         self.global_template.destroy()
         self.x_local.destroy()

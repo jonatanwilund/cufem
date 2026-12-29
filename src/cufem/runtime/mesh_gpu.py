@@ -42,12 +42,18 @@ class MeshGPU:
         bc_values: npt.NDArray[Any] | None = None,
         scalar_type: ScalarTypeName = "float64",
         device_id: int = 0,
+        stream: Any | None = None,
     ) -> None:
         cc = _import_cuda_core()
         self.device_id = device_id
         self.device: Any = cc.Device(device_id)
         self.device.set_current()
-        self.stream: Any = self.device.create_stream()
+        if stream is not None:
+            self.stream: Any = stream
+            self._owns_stream = False
+        else:
+            self.stream = self.device.create_stream()
+            self._owns_stream = True
 
         self.scalar_type: ScalarTypeName = scalar_type
         self.dtype = _numpy_scalar_dtype(scalar_type)
@@ -132,6 +138,18 @@ class MeshGPU:
             int, tuple[int, Any | None, npt.NDArray[np.int32]]
         ] = {}
         self._d_interior_subdomain_qmaps: dict[tuple[int, int], Any] = {}
+        self._overlap_split: (
+            tuple[
+                int,
+                Any | None,
+                int,
+                Any | None,
+                npt.NDArray[np.int32],
+                npt.NDArray[np.int32],
+            ]
+            | None
+        ) = None
+        self._d_all_cells: Any | None = None
 
         self._host_bc_dofs: npt.NDArray[np.int32] | None = None
         self.num_bc_dofs: int = 0
@@ -578,6 +596,66 @@ class MeshGPU:
         self._d_interior_qmaps[n_qf] = buf
         return buf
 
+    def bind_stream(self, stream: Any) -> None:
+        """Bind this ``MeshGPU`` to an external stream (e.g., PETSc's active CUDA stream)."""
+        if stream is self.stream:
+            return
+        self.stream.sync()
+        if self._owns_stream:
+            self.stream.close()
+        self.stream = stream
+        self._owns_stream = False
+
+    def get_all_cell_ids(self) -> Any | None:
+        """Return lazy cached GPU buffer ``[0, 1, ..., num_cells - 1]`` (``int32``)."""
+        if self.num_cells == 0:
+            return None
+        if self._d_all_cells is None:
+            all_ids = np.arange(self.num_cells, dtype=np.int32)
+            self._d_all_cells = to_device(all_ids, device=self.device, stream=self.stream)
+        return self._d_all_cells
+
+    def get_interior_boundary_split(
+        self,
+    ) -> tuple[
+        int,
+        Any | None,
+        int,
+        Any | None,
+        npt.NDArray[np.int32],
+        npt.NDArray[np.int32],
+    ]:
+        """Split owned cells into interior (zero ghost DOFs) and boundary (≥1 ghost DOF).
+
+        Returns ``(n_int, d_int_cells, n_bnd, d_bnd_cells, bnd_sc_dofs, bnd_owned_sc_dofs)``
+        and caches both host index arrays and GPU cell-list buffers until ``close()``.
+        """
+        if self._overlap_split is not None:
+            return self._overlap_split
+        dm = self._host_test_dofmap[: self.num_cells]
+        if dm.shape[0] == 0:
+            empty_i32 = np.empty(0, dtype=np.int32)
+            self._overlap_split = (0, None, 0, None, empty_i32, empty_i32)
+            return self._overlap_split
+        is_bnd = np.any(dm >= self.num_owned_scalar_dofs, axis=1)
+        int_cells = np.flatnonzero(~is_bnd).astype(np.int32)
+        bnd_cells = np.flatnonzero(is_bnd).astype(np.int32)
+        n_int = int(int_cells.size)
+        n_bnd = int(bnd_cells.size)
+        if n_bnd > 0:
+            bnd_sc_dofs = np.unique(dm[bnd_cells].ravel()).astype(np.int32)
+            bnd_owned_sc_dofs = bnd_sc_dofs[bnd_sc_dofs < self.num_owned_scalar_dofs]
+            d_bnd = to_device(bnd_cells, device=self.device, stream=self.stream)
+        else:
+            bnd_sc_dofs = np.empty(0, dtype=np.int32)
+            bnd_owned_sc_dofs = bnd_sc_dofs
+            d_bnd = None
+        d_int = (
+            to_device(int_cells, device=self.device, stream=self.stream) if n_int > 0 else None
+        )
+        self._overlap_split = (n_int, d_int, n_bnd, d_bnd, bnd_sc_dofs, bnd_owned_sc_dofs)
+        return self._overlap_split
+
     def close(self) -> None:
         """Release all device buffers owned by this ``MeshGPU``."""
         if self._closed:
@@ -614,9 +692,20 @@ class MeshGPU:
             buf.close()
         for buf in self._d_test_dofmaps.values():
             buf.close()
+        if self._overlap_split is not None:
+            _, d_int, _, d_bnd, _, _ = self._overlap_split
+            if d_int is not None:
+                d_int.close()
+            if d_bnd is not None:
+                d_bnd.close()
+            self._overlap_split = None
+        if self._d_all_cells is not None:
+            self._d_all_cells.close()
+            self._d_all_cells = None
         for buf in self._d_coeff_dofmaps.values():
             buf.close()
-        self.stream.close()
+        if self._owns_stream:
+            self.stream.close()
         self._closed = True
 
     def __enter__(self) -> MeshGPU:

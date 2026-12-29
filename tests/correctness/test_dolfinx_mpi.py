@@ -1160,3 +1160,213 @@ def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
         assert r_s["p_rel_err"] < 1e-7
         """,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
+    """2-rank in-memory CUBIN broadcast and double-overlapped MatShell/SNES/TS parity."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_overlap_cubin",
+        """
+        from __future__ import annotations
+
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+        from petsc4py import PETSc
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+        from cufem.cufc.jit.nvrtc_backend import clear_kernel_cache, compile_cuda_kernel
+        from cufem.petsc import get_petsc_stream, resolve_device_id
+        from cufem.petsc.vec_interop import mpi_compile_guard
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        cache_root = Path(sys.argv[1]) / f"r{comm.rank}"
+        opts = CompileOptions(cache_dir=cache_root)
+
+        # Part A: rank-0 compiles and broadcasts CUBIN bytes to rank 1 with empty separate caches
+        clear_kernel_cache()
+        dev_id = resolve_device_id(comm)
+        tiny_src = '''
+        extern "C" __global__ void cufc_bcast_probe(int n, double* x) {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) x[i] += 1.0;
+        }
+        '''
+        ker = mpi_compile_guard(
+            comm,
+            lambda: compile_cuda_kernel(
+                tiny_src,
+                "cufc_bcast_probe",
+                options=opts,
+                device_id=dev_id,
+                block_size=64,
+                warn_on_spills=False,
+            ),
+        )
+        if comm.rank == 0:
+            assert not ker.from_cache
+        else:
+            assert ker.from_cache
+
+        # Part B: Overlapped MatShell (mult + multAdd), SNES (qdata on/off), TS (BDF2)
+        msh = mesh.create_unit_square(comm, 12, 12, mesh.CellType.quadrilateral)
+        tdim = msh.topology.dim
+        fdim = tdim - 1
+        msh.topology.create_connectivity(fdim, tdim)
+        n_owned_cells = int(msh.topology.index_map(tdim).size_local)
+        all_cells = np.arange(n_owned_cells, dtype=np.int32)
+        all_tags = mesh.meshtags(msh, tdim, all_cells, np.ones(n_owned_cells, dtype=np.int32))
+        dx_all = ufl.Measure("dx", domain=msh, subdomain_data=all_tags)
+
+        V = fem.functionspace(msh, ("Lagrange", 2))
+        n_owned = int(V.dofmap.index_map.size_local)
+        bdry = mesh.locate_entities_boundary(
+            msh,
+            fdim,
+            lambda x: np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0),
+        )
+        bc_dofs = fem.locate_dofs_topological(V, fdim, bdry)
+        bcs = [fem.dirichletbc(np.float64(0.0), bc_dofs, V)]
+
+        # 1. MatShell mult & multAdd vs PETSc assembled reference
+        u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+        x = ufl.SpatialCoordinate(msh)
+        a = (
+            (1.0 + 0.5 * x[0] * x[1]) * ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v
+        ) * ufl.dx
+        A_ref = fem_petsc.assemble_matrix(fem.form(a), bcs=bcs)
+        A_ref.assemble()
+        rng = np.random.default_rng(42 + comm.rank)
+        x_arr = rng.standard_normal(n_owned)
+        y0_arr = rng.standard_normal(n_owned)
+
+        x_ref = A_ref.createVecRight()
+        y_ref = A_ref.createVecLeft()
+        y_add_ref = A_ref.createVecLeft()
+        x_ref.setArray(x_arr)
+        y_add_ref.setArray(y0_arr)
+        A_ref.mult(x_ref, y_ref)
+        A_ref.multAdd(x_ref, y_add_ref, y_add_ref)
+
+        with cdx.mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as sh:
+            assert sh.mesh.stream is get_petsc_stream()
+            assert sh._row_halo is not None and sh._row_halo.can_overlap
+            assert sh._use_overlap
+            x_g, y_g = sh.create_vecs()
+            y_add_g = sh.create_vecs()[1]
+            x_g.setArray(x_arr)
+            y_add_g.setArray(y0_arr)
+            sh.mat.mult(x_g, y_g)
+            sh.mat.multAdd(x_g, y_add_g, y_add_g)
+            np.testing.assert_allclose(
+                y_g.getArray(readonly=True), y_ref.getArray(readonly=True), rtol=1e-11, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                y_add_g.getArray(readonly=True),
+                y_add_ref.getArray(readonly=True),
+                rtol=1e-11,
+                atol=1e-12,
+            )
+            x_g.destroy()
+            y_g.destroy()
+            y_add_g.destroy()
+        x_ref.destroy()
+        y_ref.destroy()
+        y_add_ref.destroy()
+        A_ref.destroy()
+
+        # 2. SNESProblem: overlapped (qdata False/True) vs non-overlapped dx(1)
+        def _solve_snes(meas, cache_qd: bool) -> np.ndarray:
+            uh = fem.Function(V)
+            f_src = 2.0 + ufl.sin(np.pi * x[0]) * ufl.sin(np.pi * x[1])
+            F_nl = ((1.0 + uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v)) - f_src * v) * meas
+            with cdx.NonlinearProblem(
+                F_nl,
+                uh,
+                bcs=bcs,
+                petsc_options={
+                    "snes_type": "newtonls",
+                    "snes_rtol": 1e-11,
+                    "ksp_type": "cg",
+                    "pc_type": "jacobi",
+                    "ksp_rtol": 1e-12,
+                },
+                cache_jacobian_data=cache_qd,
+                compile_options=opts,
+                warn_on_spills=False,
+            ) as prob:
+                expect_ov = meas is ufl.dx
+                assert prob.problem._use_overlap is expect_ov
+                prob.solve()
+                assert prob.snes.getConvergedReason() > 0
+            return uh.x.array[:n_owned].copy()
+
+        s_ref = _solve_snes(dx_all(1), False)
+        for cache_qd in (False, True):
+            s_ov = _solve_snes(ufl.dx, cache_qd)
+            diff = s_ov - s_ref
+            rel = np.sqrt(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM)) / max(
+                np.sqrt(comm.allreduce(float(np.dot(s_ref, s_ref)), op=MPI.SUM)), 1e-30
+            )
+            assert rel < 1e-10, f"SNES overlap (qdata={cache_qd}) rel_err={rel:.3e}"
+
+        # 3. TSProblem BDF2: overlapped (qdata=True) vs non-overlapped dx(1)
+        def _solve_ts(meas, cache_qd: bool) -> np.ndarray:
+            uh = fem.Function(V)
+            udot = fem.Function(V)
+            uh.interpolate(lambda xx: np.sin(np.pi * xx[0]) * np.sin(np.pi * xx[1]))
+            F_ts = (
+                udot * v
+                + (0.05 + 0.02 * uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v))
+            ) * meas
+            with cdx.ts_problem(
+                F_ts,
+                uh,
+                udot,
+                bcs=bcs,
+                ts_type="bdf",
+                bdf_order=2,
+                adapt_type="none",
+                cache_jacobian_data=cache_qd,
+                compile_options=opts,
+                warn_on_spills=False,
+            ) as tsp:
+                assert tsp._use_overlap is (meas is ufl.dx)
+                tsp.snes.setTolerances(rtol=1e-11, atol=1e-14)
+                ksp = tsp.snes.getKSP()
+                ksp.setType("gmres")
+                ksp.getPC().setType("jacobi")
+                ksp.setTolerances(rtol=1e-12, atol=1e-14)
+                u_vec = tsp.create_vec()
+                cdx.function_to_cuda_vec(uh, u_vec)
+                tsp.ts.setTime(0.0)
+                tsp.ts.setTimeStep(0.02)
+                tsp.ts.setMaxSteps(5)
+                tsp.ts.solve(u_vec)
+                cdx.cuda_vec_to_function(u_vec, uh)
+                u_vec.destroy()
+            return uh.x.array[:n_owned].copy()
+
+        t_ref = _solve_ts(dx_all(1), False)
+        t_ov = _solve_ts(ufl.dx, True)
+        diff_t = t_ov - t_ref
+        rel_t = np.sqrt(comm.allreduce(float(np.dot(diff_t, diff_t)), op=MPI.SUM)) / max(
+            np.sqrt(comm.allreduce(float(np.dot(t_ref, t_ref)), op=MPI.SUM)), 1e-30
+        )
+        assert rel_t < 1e-10, f"TS BDF2 overlap (qdata=True) rel_err={rel_t:.3e}"
+        """,
+    )

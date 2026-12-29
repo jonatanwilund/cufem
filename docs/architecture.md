@@ -35,7 +35,7 @@ User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
   │
   ▼  Stage 5: JIT Compilation, Introspection & Auto-Tuning (cufem.cufc.jit / cufem.profiling)
      • Compiles via cuda.core / NVRTC with in-process + persistent disk cubin cache (CUFEM_CACHE_DIR)
-     • Deadlock-safe mpi_compile_guard(comm, fn) prevents N-rank cold-cache storms under MPI
+     • Deadlock-safe mpi_compile_guard(comm, fn) broadcasts rank-0 CUBIN bytes across MPI ranks
      • Queries cuFuncGetAttribute (NUM_REGS, LOCAL_SIZE_BYTES, SHARED_SIZE_BYTES, occupancy)
      • autotune_form() empirically races eligible strategies/launch configs on target GPU
        (rank-0-first with MPI broadcast), rejects spills, and caches per (form, sm_arch, dtype)
@@ -178,12 +178,11 @@ cufem/
 - Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `P`/`set_nullspace`/`warm_start` & zero-reallocation `update_*`, `NonlinearProblem` supporting single-field and nested `BlockSNESProblem`/`MatNest` solves with `P`/`attach_block_jacobi`/mutable BC DOF sets & zero-reallocation `update_*`, `block_snes_problem`, `CompiledVector`, `CompiledScalar`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `assemble_coarse_matrix`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and explicit `Function` ↔ `VECCUDA`/raw `Buffer` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
 - Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full, owned/ghost-aware via `d_owned_bc_indices`) with compact `O(num_bc_dofs)` / `O(num_owned_bc_dofs)` BC enforcement helper kernels, zero-host-sync `set_bc_values_device` / `apply_bc_values`, MPI-collective `MatShell.lift_rhs` / `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types, and opt-in automatic Jacobian linearization caching (`cache_jacobian_data=True` via exact Edmonds–Karp min-vertex-cut DAG splitting in `cufem.cufc.ir.qdata_split`).
-- PEP 561 `py.typed` marker, in-process JIT kernel cache (`clear_kernel_cache()`), deadlock-safe `mpi_compile_guard(comm, fn)`, register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()` with MPI rank-0 broadcast.
+- PEP 561 `py.typed` marker, in-process JIT kernel/CUBIN cache (`clear_kernel_cache()`, `record_compiled_cubins()`, `preload_cubin_cache()`), deadlock-safe rank-0 CUBIN-broadcasting `mpi_compile_guard(comm, fn)`, unified `MeshGPU.bind_stream()` stream ownership, interior/boundary cell split with double-overlapped `HaloExchange.execute_overlapped()` (low-priority interior stream, high-priority boundary pack/kernel stream, and reusable `CU_EVENT_DISABLE_TIMING` events across `MatShell`, `SNESProblem`, and `TSProblem`), register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()` with MPI rank-0 broadcast.
 - Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell` (`set_nullspace`/`set_near_nullspace`), `SNESProblem` (`P_form`), `BlockSNESProblem`, `TSProblem` (`P_form`, public `shift`/`shift_constant`, `autotune=True`), `BlockJacobiPC`, `BlockMatShell` (`P_form`, `set_nullspace`/`set_near_nullspace`), `PMultigrid`, `vec_stride_minmax`, and `CapturedOperatorGraph`.
 - End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`, DOLFINx + VTX) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
 
 ### Potential Future Extensions
-- Optional dual-stream interior/boundary cell overlap if profiling large multi-node GPU runs shows latency-bound `VecScatter` waits.
 - Optional thin C/C++ PETSc `MatShell` callback shim for eliminating the remaining ~10–15 μs Python callback overhead on tiny meshes.
 - $H(\text{div})$ (Raviart–Thomas) and $H(\text{curl})$ (Nédélec) covariant/contravariant Piola pullbacks.
 - ILP-based DAG instruction scheduling for very large 3D nonlinear constitutive laws (e.g., compressible Navier–Stokes / hyperelasticity).

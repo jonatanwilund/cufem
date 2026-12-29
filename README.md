@@ -12,7 +12,7 @@
 - **Empirical GPU Auto-Tuning & Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, broadcasts the winning config from rank 0 under MPI (`comm=`), and caches cubins both in-process (`clear_kernel_cache()`) and on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
 - **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem`, `NonlinearProblem`, `block_snes_problem`, `mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, `CompiledScalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, and `p_multigrid`, with optional preconditioner forms (`P`), `set_nullspace()`/`set_near_nullspace()`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
-  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via PETSc `VecScatter` and deadlock-safe `mpi_compile_guard`)
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via ghost-only double-overlapped `VecScatter` and rank-0 CUBIN-broadcasting `mpi_compile_guard`)
   - `SNESProblem` & `BlockSNESProblem` (single-field and nested `MatNest`/`PCFIELDSPLIT` nonlinear Newton–Krylov `SNES` with optional `P_form`/`p_mat`, `set_update`, dynamic GPU BC DOF-set updates, and multi-GPU MPI)
   - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P_form`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
@@ -181,7 +181,7 @@ If you use `cufem` in your research, please cite it using [CITATION.cff](CITATIO
   author  = {Wilund, Jonatan},
   title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
   url     = {https://github.com/jonatanwilund/cufem},
-  version = {0.4.7},
+  version = {0.4.8},
   year    = {2026}
 }
 ```

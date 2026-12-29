@@ -157,7 +157,7 @@ with cdx.ts_problem(
     # Multi-node Slurm cluster (4 GPUs per node; pass --nodes=M as needed)
     OMP_NUM_THREADS=1 srun --ntasks-per-node=4 --cpus-per-task=<cores_per_gpu> --gpus-per-node=4 python sim.py
     ```
-    For rank-0-first `mpi_compile_guard` cache reuse across nodes, keep `CUFEM_CACHE_DIR` on a shared filesystem (defaults to `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`).
+    For multi-node runs, `mpi_compile_guard` automatically broadcasts rank-0 compiled CUBIN bytes in memory to all ranks (no shared `CUFEM_CACHE_DIR` required for NVRTC reuse across nodes; setting `CUFEM_CACHE_DIR` persists cubins across separate jobs).
 - **Verification**: Run live serial and 2-rank MPI equivalence tests in any DOLFINx environment via:
   ```bash
   pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalence.py tests/correctness/test_dolfinx_mpi.py

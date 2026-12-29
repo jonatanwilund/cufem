@@ -20,6 +20,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    is_cell_everywhere_form,
     mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
@@ -129,6 +130,29 @@ class MatShell:
         self._compile_options = compile_options
         self._warn_on_spills = warn_on_spills
         self._stream = get_petsc_stream()
+        mesh.bind_stream(self._stream)
+        self.trial_mesh.bind_stream(self._stream)
+
+        # Build MPI halo exchange helpers only when comm.size > 1 (zero serial overhead)
+        is_dist = comm_size(self.comm) > 1
+        self._row_halo: HaloExchange | None = (
+            HaloExchange(mesh, self.comm, stream=self._stream) if is_dist else None
+        )
+        self._col_halo: HaloExchange | None = (
+            (
+                self._row_halo
+                if self.trial_mesh is mesh
+                else HaloExchange(self.trial_mesh, self.comm, stream=self._stream)
+            )
+            if is_dist
+            else None
+        )
+        self._use_overlap: bool = (
+            self._row_halo is not None
+            and self.trial_mesh is mesh
+            and self._row_halo.can_overlap
+            and is_cell_everywhere_form(form)
+        )
 
         # Compile primary matrix-free action operator (rank-0 first under MPI)
         self.action_op: MatrixFreeOperator = mpi_compile_guard(
@@ -141,6 +165,7 @@ class MatShell:
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
+                use_active_cells=self._use_overlap,
             ),
         )
 
@@ -178,6 +203,8 @@ class MatShell:
         self._diag_constants_buffer: Any | None = None
         self._adj_constants_buffer: Any | None = None
         self._bound_action: BoundOperator | None = None
+        self._bound_action_int: BoundOperator | None = None
+        self._bound_action_bnd: BoundOperator | None = None
         self._bound_diag: BoundOperator | None = None
         self._block_jacobi_pc: BlockJacobiPC | None = None
         self._nullspaces: list[Any] = []
@@ -190,20 +217,6 @@ class MatShell:
         if constants is not None:
             self.set_constants(constants)
 
-        # Build MPI halo exchange helpers only when comm.size > 1 (zero serial overhead)
-        is_dist = comm_size(self.comm) > 1
-        self._row_halo: HaloExchange | None = (
-            HaloExchange(mesh, self.comm, stream=self._stream) if is_dist else None
-        )
-        self._col_halo: HaloExchange | None = (
-            (
-                self._row_halo
-                if self.trial_mesh is mesh
-                else HaloExchange(self.trial_mesh, self.comm, stream=self._stream)
-            )
-            if is_dist
-            else None
-        )
         self._has_any_bc: bool = (
             self._row_halo.allreduce_any(mesh.d_bc_mask is not None)
             if self._row_halo is not None
@@ -263,6 +276,12 @@ class MatShell:
 
     def _invalidate_bindings(self) -> None:
         self._bound_action = None
+        if self._bound_action_int is not None:
+            self._bound_action_int.close()
+        self._bound_action_int = None
+        if self._bound_action_bnd is not None:
+            self._bound_action_bnd.close()
+        self._bound_action_bnd = None
         self._bound_diag = None
         if self._block_jacobi_pc is not None:
             if self._action_coeff_buffers:
@@ -508,12 +527,43 @@ class MatShell:
                 self._stream, grid, 256, np.int32(n), self.mesh.d_owned_bc_indices, d_x, d_y
             )
 
+    def _get_bound_action_overlap(self) -> tuple[BoundOperator, BoundOperator]:
+        assert self._row_halo is not None
+        assert self._row_halo.interior_subset is not None
+        assert self._row_halo.boundary_subset is not None
+        if self._bound_action_int is None or self._bound_action_bnd is None:
+            owned_nbytes = self._row_halo.num_owned_dofs * self.action_op.dtype.itemsize
+            self._bound_action_int = self.action_op.bind(
+                self.mesh,
+                coeff_buffers=self._action_coeff_buffers,
+                coeff_dofmaps=self._action_coeff_dms or None,
+                constants_buffer=self._constants_buffer,
+                apply_bc_identity=False,
+                y_nbytes=owned_nbytes,
+                stream=self._stream,
+                cell_subset=self._row_halo.interior_subset,
+            )
+            self._bound_action_bnd = self.action_op.bind(
+                self.mesh,
+                coeff_buffers=self._action_coeff_buffers,
+                coeff_dofmaps=self._action_coeff_dms or None,
+                constants_buffer=self._constants_buffer,
+                apply_bc_identity=False,
+                stream=self._stream,
+                cell_subset=self._row_halo.boundary_subset,
+            )
+        return self._bound_action_int, self._bound_action_bnd
+
     def _mult(self, x: Any, y: Any) -> None:
         PETSc = _import_petsc()
         validate_cuda_vec(x)
         validate_cuda_vec(y)
-        bound = self._get_bound_action()
-        if self._row_halo is not None and self._col_halo is not None:
+        if self._use_overlap and self._row_halo is not None:
+            b_int, b_bnd = self._get_bound_action_overlap()
+            self._row_halo.execute_overlapped(b_int, b_bnd, y, zero_output=True, x_global=x)
+            self._apply_owned_bc_identity(x, y, add=False)
+        elif self._row_halo is not None and self._col_halo is not None:
+            bound = self._get_bound_action()
             x_loc = self._col_halo.global_to_local(x)
             y_loc = self._row_halo.y_local
             hx = x_loc.getCUDAHandle("r")
@@ -526,6 +576,7 @@ class MatShell:
             self._row_halo.local_to_global_add(y_loc, y, zero_output=True)
             self._apply_owned_bc_identity(x, y, add=False)
         else:
+            bound = self._get_bound_action()
             hx = x.getCUDAHandle("r")
             hy = y.getCUDAHandle("w")
             try:
@@ -541,8 +592,12 @@ class MatShell:
         validate_cuda_vec(y)
         if v != y:
             v.copy(y)
-        bound = self._get_bound_action()
-        if self._row_halo is not None and self._col_halo is not None:
+        if self._use_overlap and self._row_halo is not None:
+            b_int, b_bnd = self._get_bound_action_overlap()
+            self._row_halo.execute_overlapped(b_int, b_bnd, y, zero_output=False, x_global=x)
+            self._apply_owned_bc_identity(x, y, add=True)
+        elif self._row_halo is not None and self._col_halo is not None:
+            bound = self._get_bound_action()
             x_loc = self._col_halo.global_to_local(x)
             y_loc = self._row_halo.y_local
             hx = x_loc.getCUDAHandle("r")
@@ -555,6 +610,7 @@ class MatShell:
             self._row_halo.local_to_global_add(y_loc, y, zero_output=False)
             self._apply_owned_bc_identity(x, y, add=True)
         else:
+            bound = self._get_bound_action()
             hx = x.getCUDAHandle("r")
             hy = y.getCUDAHandle("rw")
             try:
@@ -911,6 +967,12 @@ class MatShell:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
+        if self._bound_action_int is not None:
+            self._bound_action_int.close()
+            self._bound_action_int = None
+        if self._bound_action_bnd is not None:
+            self._bound_action_bnd.close()
+            self._bound_action_bnd = None
         if self._col_halo is not None and self._col_halo is not self._row_halo:
             self._col_halo.destroy()
         if self._row_halo is not None:

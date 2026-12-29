@@ -22,6 +22,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    is_cell_everywhere_form,
     mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
@@ -120,6 +121,19 @@ class SNESProblem:
         self._cache_jacobian_data = cache_jacobian_data
         self._qdata_dirty = True
         self._stream = get_petsc_stream()
+        mesh.bind_stream(self._stream)
+
+        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
+        self._halo: HaloExchange | None = (
+            HaloExchange(mesh, self.comm, stream=self._stream)
+            if comm_size(self.comm) > 1
+            else None
+        )
+        self._use_overlap: bool = (
+            self._halo is not None
+            and self._halo.can_overlap
+            and is_cell_everywhere_form(residual_form)
+        )
 
         # 1. Compile residual F(u; v)
         self.residual_op: MatrixFreeOperator = mpi_compile_guard(
@@ -132,6 +146,7 @@ class SNESProblem:
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
+                use_active_cells=self._use_overlap,
             ),
         )
 
@@ -151,6 +166,7 @@ class SNESProblem:
                 compile_options=compile_options,
                 warn_on_spills=warn_on_spills,
                 cache_jacobian_data=cache_jacobian_data,
+                use_active_cells=self._use_overlap,
             ),
         )
 
@@ -208,13 +224,6 @@ class SNESProblem:
         self._res_state_idx = self._find_coeff_index(self.residual_op, state)
         self._jac_state_idx = self._find_coeff_index(self.jac_action_op, state)
         self._diag_state_idx = self._find_coeff_index(self.jac_diag_op, state)
-
-        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
-        self._halo: HaloExchange | None = (
-            HaloExchange(mesh, self.comm, stream=self._stream)
-            if comm_size(self.comm) > 1
-            else None
-        )
 
         # Persistent GPU buffers (state snapshot for Jacobian, BC values g, aux coeffs/consts)
         self._owned_buffers: list[Any] = []
@@ -361,7 +370,11 @@ class SNESProblem:
 
         # Pre-bound zero-allocation operator dispatch plans
         self._bound_res: BoundOperator | None = None
+        self._bound_res_int: BoundOperator | None = None
+        self._bound_res_bnd: BoundOperator | None = None
         self._bound_jac: BoundOperator | None = None
+        self._bound_jac_int: BoundOperator | None = None
+        self._bound_jac_bnd: BoundOperator | None = None
         self._bound_diag: BoundOperator | None = None
         self._res_flops = _operator_total_flops(self.residual_op, mesh)
         self._jac_flops = _operator_total_flops(self.jac_action_op, mesh)
@@ -432,9 +445,21 @@ class SNESProblem:
 
     def _invalidate_bindings(self) -> None:
         self._bound_res = None
+        if self._bound_res_int is not None:
+            self._bound_res_int.close()
+        self._bound_res_int = None
+        if self._bound_res_bnd is not None:
+            self._bound_res_bnd.close()
+        self._bound_res_bnd = None
         if self._bound_jac is not None:
             self._bound_jac.close()
         self._bound_jac = None
+        if self._bound_jac_int is not None:
+            self._bound_jac_int.close()
+        self._bound_jac_int = None
+        if self._bound_jac_bnd is not None:
+            self._bound_jac_bnd.close()
+        self._bound_jac_bnd = None
         self._bound_diag = None
         self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
@@ -707,12 +732,96 @@ class SNESProblem:
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
 
+    def _get_bound_res_overlap(self) -> tuple[BoundOperator, BoundOperator]:
+        assert self._halo is not None
+        assert self._halo.interior_subset is not None
+        assert self._halo.boundary_subset is not None
+        if self._bound_res_int is None or self._bound_res_bnd is None:
+            dyn = (self._res_state_idx,) if self._res_state_idx is not None else ()
+            owned_nbytes = self._halo.num_owned_dofs * self.residual_op.dtype.itemsize
+            self._bound_res_int = self.residual_op.bind(
+                self.mesh,
+                coeff_buffers=self._res_coeff_bufs,
+                coeff_dofmaps=self._res_coeff_dms or None,
+                constants_buffer=self._res_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                y_nbytes=owned_nbytes,
+                stream=self._stream,
+                cell_subset=self._halo.interior_subset,
+            )
+            self._bound_res_bnd = self.residual_op.bind(
+                self.mesh,
+                coeff_buffers=self._res_coeff_bufs,
+                coeff_dofmaps=self._res_coeff_dms or None,
+                constants_buffer=self._res_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                stream=self._stream,
+                cell_subset=self._halo.boundary_subset,
+            )
+        return self._bound_res_int, self._bound_res_bnd
+
+    def _get_bound_jac_overlap(self) -> tuple[BoundOperator, BoundOperator]:
+        assert self._halo is not None
+        assert self._halo.interior_subset is not None
+        assert self._halo.boundary_subset is not None
+        if self._bound_jac_int is None or self._bound_jac_bnd is None:
+            dyn = (self._jac_state_idx,) if self._jac_state_idx is not None else ()
+            owned_nbytes = self._halo.num_owned_dofs * self.jac_action_op.dtype.itemsize
+            self._bound_jac_int = self.jac_action_op.bind(
+                self.mesh,
+                coeff_buffers=self._jac_coeff_bufs,
+                coeff_dofmaps=self._jac_coeff_dms or None,
+                constants_buffer=self._jac_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                y_nbytes=owned_nbytes,
+                stream=self._stream,
+                cell_subset=self._halo.interior_subset,
+            )
+            self._bound_jac_bnd = self.jac_action_op.bind(
+                self.mesh,
+                coeff_buffers=self._jac_coeff_bufs,
+                coeff_dofmaps=self._jac_coeff_dms or None,
+                constants_buffer=self._jac_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                stream=self._stream,
+                cell_subset=self._halo.boundary_subset,
+            )
+        return self._bound_jac_int, self._bound_jac_bnd
+
     def _eval_residual(self, snes: Any, u_vec: Any, f_vec: Any) -> None:
         PETSc = _import_petsc()
         validate_cuda_vec(u_vec)
         validate_cuda_vec(f_vec)
-        bound = self._get_bound_res()
-        if self._halo is not None:
+        if self._use_overlap and self._halo is not None:
+            b_int, b_bnd = self._get_bound_res_overlap()
+            dyn_g = {self._res_state_idx: u_vec} if self._res_state_idx is not None else None
+            self._halo.execute_overlapped(
+                b_int, b_bnd, f_vec, zero_output=True, dyn_global_vecs=dyn_g
+            )
+            if self._bc_res_cfg is not None:
+                cc = _import_cuda_core()
+                hu_own = u_vec.getCUDAHandle("r")
+                hf_own = f_vec.getCUDAHandle("rw")
+                try:
+                    cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_owned_bc_indices,
+                        np.uint64(int(hu_own)),
+                        self._bc_res_g,
+                        np.uint64(int(hf_own)),
+                    )
+                finally:
+                    f_vec.restoreCUDAHandle(hf_own, "rw")
+                    u_vec.restoreCUDAHandle(hu_own, "r")
+        elif self._halo is not None:
+            bound = self._get_bound_res()
             u_loc = self._halo.global_to_local(u_vec)
             y_loc = self._halo.y_local
             hu = u_loc.getCUDAHandle("r")
@@ -745,6 +854,7 @@ class SNESProblem:
                     f_vec.restoreCUDAHandle(hf_own, "rw")
                     u_vec.restoreCUDAHandle(hu_own, "r")
         else:
+            bound = self._get_bound_res()
             hu = u_vec.getCUDAHandle("r")
             hf = f_vec.getCUDAHandle("w")
             try:
@@ -770,6 +880,25 @@ class SNESProblem:
         PETSc.Log.logFlops(self._res_flops)
 
     def _refresh_qdata(self) -> None:
+        if self._use_overlap:
+            b_int, b_bnd = self._get_bound_jac_overlap()
+            if not b_int.has_qdata and not b_bnd.has_qdata:
+                self._qdata_dirty = False
+                return
+            hu = self._u_jac_vec.getCUDAHandle("r") if self._jac_state_idx is not None else None
+            try:
+                cptrs = (
+                    {self._jac_state_idx: int(hu)}
+                    if self._jac_state_idx is not None and hu is not None
+                    else None
+                )
+                b_int.update_qdata(self._stream, coeff_ptrs=cptrs)
+                b_bnd.update_qdata(self._stream, coeff_ptrs=cptrs)
+            finally:
+                if hu is not None:
+                    self._u_jac_vec.restoreCUDAHandle(hu, "r")
+            self._qdata_dirty = False
+            return
         bound = self._get_bound_jac()
         if not bound.has_qdata:
             self._qdata_dirty = False
@@ -803,10 +932,41 @@ class SNESProblem:
         PETSc = _import_petsc()
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
-        bound = self._get_bound_jac()
         if self._qdata_dirty:
             self._refresh_qdata()
-        if self._halo is not None:
+        if self._use_overlap and self._halo is not None:
+            b_int, b_bnd = self._get_bound_jac_overlap()
+            st_loc = (
+                {self._jac_state_idx: self._u_jac_vec} if self._jac_state_idx is not None else None
+            )
+            self._halo.execute_overlapped(
+                b_int,
+                b_bnd,
+                y_vec,
+                zero_output=True,
+                x_global=dx_vec,
+                static_local_vecs=st_loc,
+            )
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
+                ker = self.jac_action_op._get_bc_helper("set")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "rw") as d_y:
+                    ker.launch(
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_owned_bc_indices,
+                        d_dx,
+                        d_y,
+                    )
+        elif self._halo is not None:
+            bound = self._get_bound_jac()
             dx_loc = self._halo.global_to_local(dx_vec)
             y_loc = self._halo.y_local
             hu = self._u_jac_vec.getCUDAHandle("r")
@@ -845,6 +1005,7 @@ class SNESProblem:
                         d_y,
                     )
         else:
+            bound = self._get_bound_jac()
             hu = self._u_jac_vec.getCUDAHandle("r")
             hdx = dx_vec.getCUDAHandle("r")
             hy = y_vec.getCUDAHandle("w")
@@ -1086,9 +1247,17 @@ class SNESProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
-        if self._bound_jac is not None:
-            self._bound_jac.close()
-            self._bound_jac = None
+        for attr in (
+            "_bound_res_int",
+            "_bound_res_bnd",
+            "_bound_jac",
+            "_bound_jac_int",
+            "_bound_jac_bnd",
+        ):
+            bop = getattr(self, attr)
+            if bop is not None:
+                bop.close()
+                setattr(self, attr, None)
         self._snes.destroy()
         if self._p_mat is not None:
             self._p_mat.destroy()

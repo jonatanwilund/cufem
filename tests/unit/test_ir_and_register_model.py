@@ -615,3 +615,64 @@ def test_tensor_and_simplex_dg0_fast_path_and_batched_barriers() -> None:
     src_t, _, _, _ = generate_simplex_cuda_source(ir_t, plan_t)
     assert f"s_u{eps_t_idx}" not in src_t
     assert f"c_dof_{eps_t_idx} = coeff_dofmap_{eps_t_idx}[cell];" in src_t
+
+
+def test_use_active_cells_codegen_tensor_and_simplex() -> None:
+    """KernelIR.use_active_cells adds cell-subset indirection without altering default kernels."""
+    from dataclasses import replace
+
+    from cufem.cufc.codegen.kernel_simplex import generate_simplex_cuda_source
+    from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+    from cufem.cufc.ir.qdata_split import split_jacobian_qdata
+    from cufem.cufc.ir.sum_factorization import plan_sum_factorization
+
+    for cell_name, degree, is_tensor in (
+        ("quadrilateral", 2, True),
+        ("triangle", 2, False),
+    ):
+        dom = _domain(cell_name)
+        V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", cell_name, degree))
+        u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+        w = ufl.Coefficient(V)
+        form = (1.0 + w * w) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+        ir_default = lower_integral_to_ir(analyze_form(form, mode="action"))
+        assert not ir_default.use_active_cells
+        assert not ir_default.uses_active_cells
+
+        ir_sub = replace(ir_default, name=f"{ir_default.name}_sub", use_active_cells=True)
+        assert ir_sub.use_active_cells
+        assert ir_sub.uses_active_cells
+
+        # split_jacobian_qdata must propagate use_active_cells to both setup and action IRs
+        split = split_jacobian_qdata(ir_sub)
+        if split is not None:
+            assert split.setup_ir.use_active_cells and split.setup_ir.uses_active_cells
+            assert split.action_ir.use_active_cells and split.action_ir.uses_active_cells
+
+        if is_tensor:
+            sf_def = plan_sum_factorization(ir_default)
+            sf_sub = plan_sum_factorization(ir_sub)
+            assert sf_def is not None and sf_sub is not None
+            plan_def = select_launch_plan(
+                ir_default, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+            )
+            plan_sub = select_launch_plan(
+                ir_sub, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+            )
+            src_def, _, _, _ = generate_tensor_cuda_source(ir_default, sf_def, plan_def)
+            src_sub, _, _, _ = generate_tensor_cuda_source(ir_sub, sf_sub, plan_sub)
+        else:
+            for strat in (ExecutionStrategy.ONE_THREAD_PER_CELL, ExecutionStrategy.WARP_PER_CELL):
+                plan_def = select_launch_plan(ir_default, scalar_bits=64, strategy_override=strat)
+                plan_sub = select_launch_plan(ir_sub, scalar_bits=64, strategy_override=strat)
+                src_def, _, _, _ = generate_simplex_cuda_source(ir_default, plan_def)
+                src_sub, _, _, _ = generate_simplex_cuda_source(ir_sub, plan_sub)
+                assert "active_cells" not in src_def
+                assert "const int* __restrict__ active_cells" in src_sub
+                assert "active_cells[" in src_sub
+            continue
+
+        assert "active_cells" not in src_def
+        assert "const int* __restrict__ active_cells" in src_sub
+        assert "active_cells[" in src_sub
+

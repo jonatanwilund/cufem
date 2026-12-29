@@ -8,6 +8,8 @@ import json
 import os
 import tempfile
 import warnings
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,11 +20,35 @@ import numpy.typing as npt
 from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core, inspect_kernel
 
 _KERNEL_MEMORY_CACHE: dict[tuple[str, int], CompiledKernel] = {}
+_CUBIN_BYTES_CACHE: dict[tuple[str, str], bytes] = {}
+_ACTIVE_CUBIN_RECORDERS: list[dict[tuple[str, str], bytes]] = []
 
 
 def clear_kernel_cache() -> None:
-    """Clear the in-process JIT kernel cache."""
+    """Clear the in-process JIT kernel and cubin-byte caches."""
     _KERNEL_MEMORY_CACHE.clear()
+    _CUBIN_BYTES_CACHE.clear()
+
+
+@contextmanager
+def record_compiled_cubins() -> Iterator[dict[tuple[str, str], bytes]]:
+    """Record ``(cache_key, arch) -> cubin_bytes`` entries compiled or loaded in this scope."""
+    recorded: dict[tuple[str, str], bytes] = {}
+    _ACTIVE_CUBIN_RECORDERS.append(recorded)
+    try:
+        yield recorded
+    finally:
+        _ACTIVE_CUBIN_RECORDERS.remove(recorded)
+
+
+def preload_cubin_cache(entries: Mapping[tuple[str, str], bytes]) -> None:
+    """Pre-populate the in-memory cubin cache (e.g., from an MPI rank-0 broadcast)."""
+    _CUBIN_BYTES_CACHE.update(entries)
+
+
+def _record_cubin(key: tuple[str, str], raw: bytes) -> None:
+    for rec in _ACTIVE_CUBIN_RECORDERS:
+        rec[key] = raw
 
 
 def default_cache_dir() -> Path:
@@ -163,8 +189,11 @@ def compile_cuda_kernel(
     from_cache = False
 
     mem_key = (cache_key, device_id)
+    cubin_key = (cache_key, arch)
     if opts.use_cache and mem_key in _KERNEL_MEMORY_CACHE:
         cached = _KERNEL_MEMORY_CACHE[mem_key]
+        if _ACTIVE_CUBIN_RECORDERS and cubin_key in _CUBIN_BYTES_CACHE:
+            _record_cubin(cubin_key, _CUBIN_BYTES_CACHE[cubin_key])
         if warn_on_spills and cached.stats.has_register_spills:
             warnings.warn(
                 f"Kernel '{cached.name}' spills {cached.stats.local_size_bytes} bytes/thread "
@@ -184,8 +213,17 @@ def compile_cuda_kernel(
             cache_key=cached.cache_key,
         )
 
-    if opts.use_cache and cubin_path.is_file():
-        module = cc.ObjectCode.from_cubin(cubin_path.read_bytes())
+    if opts.use_cache and cubin_key in _CUBIN_BYTES_CACHE:
+        raw_cubin = _CUBIN_BYTES_CACHE[cubin_key]
+        module = cc.ObjectCode.from_cubin(raw_cubin)
+        _record_cubin(cubin_key, raw_cubin)
+        from_cache = True
+    elif opts.use_cache and cubin_path.is_file():
+        raw_cubin = cubin_path.read_bytes()
+        if opts.use_cache:
+            _CUBIN_BYTES_CACHE[cubin_key] = raw_cubin
+        _record_cubin(cubin_key, raw_cubin)
+        module = cc.ObjectCode.from_cubin(raw_cubin)
         from_cache = True
     else:
         prog_kwargs: dict[str, Any] = {
@@ -218,8 +256,11 @@ def compile_cuda_kernel(
             program.close()
 
         compile_log = log_buf.getvalue()
+        raw_cubin = bytes(module.code)
         if opts.use_cache:
-            _write_bytes_atomic(cubin_path, bytes(module.code))
+            _CUBIN_BYTES_CACHE[cubin_key] = raw_cubin
+            _write_bytes_atomic(cubin_path, raw_cubin)
+        _record_cubin(cubin_key, raw_cubin)
 
     kernel = module.get_kernel(kernel_name)
     stats = inspect_kernel(

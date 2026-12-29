@@ -11,7 +11,11 @@ import numpy.typing as npt
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
 from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver
-from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel
+from cufem.cufc.jit.nvrtc_backend import (
+    compile_cuda_kernel,
+    preload_cubin_cache,
+    record_compiled_cubins,
+)
 
 AccessMode = Literal["r", "w", "rw"]
 
@@ -250,11 +254,19 @@ def set_pc_jacobi_fix_diagonal(pc: Any, fix: bool = False) -> None:
             del opts[key]
 
 
-def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
-    """Run ``fn`` on rank 0 first under MPI to populate caches without N-rank storms.
+def is_cell_everywhere_form(form: Any) -> bool:
+    """Return True if every integral in ``form`` is an untagged cell (``dx``) integral."""
+    integrals = form.integrals()
+    return bool(integrals) and all(
+        ig.integral_type() == "cell" and ig.subdomain_id() == "everywhere" for ig in integrals
+    )
 
-    Broadcasts rank 0 success/error before non-zero ranks execute ``fn`` so all ranks
-    fail cleanly together instead of deadlocking if compilation raises.
+
+def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
+    """Run ``fn`` on rank 0 first under MPI and broadcast compiled CUBIN bytes to all ranks.
+
+    Avoids N-rank cold-cache storms, parallel-filesystem metadata contention, and enables
+    single-compile reuse across multi-node runs even with node-local ``CUFEM_CACHE_DIR``.
     """
     if comm_size(comm) <= 1 or comm is None:
         return fn()
@@ -265,18 +277,20 @@ def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
     result: T | None = None
     if rank == 0:
         try:
-            result = fn()
+            with record_compiled_cubins() as recorded:
+                result = fn()
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
-            err_msg_bcast = mpi_comm.bcast(err_msg, root=0)
-            del err_msg_bcast
+            mpi_comm.bcast((err_msg, None), root=0)
             raise
-        mpi_comm.bcast(None, root=0)
+        mpi_comm.bcast((None, recorded), root=0)
         return result  # type: ignore[return-value]
 
-    err_msg = mpi_comm.bcast(None, root=0)
+    err_msg, recorded = mpi_comm.bcast(None, root=0)
     if err_msg is not None:
         raise RuntimeError(f"Rank 0 compilation failed: {err_msg}")
+    if recorded:
+        preload_cubin_cache(recorded)
     return fn()
 
 

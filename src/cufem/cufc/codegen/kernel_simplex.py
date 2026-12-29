@@ -119,7 +119,7 @@ def _emit_constant_tables(
 def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
     ctype = cpp_scalar_type(scalar_type)
     params: list[str] = []
-    if ir.subdomain_id != "everywhere":
+    if ir.uses_active_cells:
         params.extend(
             [
                 "int num_active_cells",
@@ -171,7 +171,7 @@ def _emit_one_thread_per_cell(
 
     threads = threads_override if threads_override is not None else plan.threads_per_block
     min_blocks = min_blocks_override if min_blocks_override is not None else plan.min_blocks_per_sm
-    is_tagged = ir.subdomain_id != "everywhere"
+    is_tagged = ir.uses_active_cells
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads}, {min_blocks})',
@@ -534,7 +534,7 @@ def _emit_cooperative_cell_kernel(
         lines.append(f"    __shared__ {ctype} s_red[{smem_red_scalars}];")
         lines.append(f"    {ctype} scalar_acc = {zero};")
 
-    is_tagged = ir.subdomain_id != "everywhere"
+    is_tagged = ir.uses_active_cells
     if cpb > 1:
         if is_tagged:
             lines.extend(

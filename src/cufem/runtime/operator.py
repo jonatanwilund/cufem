@@ -168,7 +168,17 @@ class MatrixFreeOperator:
         else:
             if sd == "everywhere":
                 if mesh.num_cells > 0:
-                    batches.append((mesh.num_cells, [np.int32(mesh.num_cells)]))
+                    if self.ir.use_active_cells:
+                        d_all = mesh.get_all_cell_ids()
+                        if d_all is not None:
+                            batches.append(
+                                (
+                                    mesh.num_cells,
+                                    [np.int32(mesh.num_cells), d_all, np.int32(mesh.num_cells)],
+                                )
+                            )
+                    else:
+                        batches.append((mesh.num_cells, [np.int32(mesh.num_cells)]))
             else:
                 for tag in sd:
                     n_ent, d_buf = mesh.get_cell_subdomain(tag)
@@ -534,6 +544,7 @@ class MatrixFreeOperator:
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
         stream: Any | None = None,
+        cell_subset: tuple[int, Any] | None = None,
     ) -> BoundOperator:
         """Pre-bind all static kernel arguments & ``LaunchConfig``s for zero-overhead launches."""
         return BoundOperator(
@@ -548,6 +559,7 @@ class MatrixFreeOperator:
             dynamic_coeff_indices=dynamic_coeff_indices,
             y_nbytes=y_nbytes,
             stream=stream,
+            cell_subset=cell_subset,
         )
 
 
@@ -605,6 +617,7 @@ class BoundOperator:
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
         stream: Any | None = None,
+        cell_subset: tuple[int, Any] | None = None,
     ) -> None:
         if mesh.scalar_type != op.scalar_type:
             raise ValueError(
@@ -634,9 +647,27 @@ class BoundOperator:
         self._qdata_setup_stages: list[_BoundStage] = []
         alloc_stream = stream if stream is not None else mesh.stream
         for sub_op in (op, *op.extra_operators):
+            if cell_subset is not None:
+                n_sub, d_sub = cell_subset
+                if (
+                    sub_op.ir.integral_type != "cell"
+                    or sub_op.ir.subdomain_id != "everywhere"
+                    or not sub_op.ir.uses_active_cells
+                ):
+                    raise ValueError(
+                        "cell_subset requires cell-everywhere operators compiled with "
+                        "use_active_cells=True."
+                    )
+                batches: list[tuple[int, list[Any]]] = (
+                    [(int(n_sub), [np.int32(n_sub), d_sub, np.int32(mesh.num_cells)])]
+                    if int(n_sub) > 0 and d_sub is not None
+                    else []
+                )
+            else:
+                batches = sub_op._resolve_entity_batches(mesh)
+
             if sub_op.qdata_setup_op is not None and sub_op.num_qdata_slots > 0:
                 setup_op = sub_op.qdata_setup_op
-                batches = sub_op._resolve_entity_batches(mesh)
                 n_q = sub_op.ir.quadrature.num_points
                 itemsize = sub_op.dtype.itemsize
                 for n_entities, prefix in batches:
@@ -674,8 +705,9 @@ class BoundOperator:
                     self._stages.append(act_stage)
             else:
                 self._stages.extend(
-                    self._build_stages(
+                    self._build_stages_for_batches(
                         sub_op,
+                        batches,
                         mesh,
                         cbufs=cbufs,
                         cdms=cdms,
@@ -684,6 +716,7 @@ class BoundOperator:
                         trial_bc_mask=trial_bc_mask,
                         dyn_set=dyn_set,
                         placeholder=placeholder,
+                        d_qdata=None,
                     )
                 )
 
@@ -1057,7 +1090,10 @@ def _compile_single_integral(
     warn_on_spills: bool,
     kernel_name: str | None,
     cache_jacobian_data: bool = False,
+    use_active_cells: bool = False,
 ) -> MatrixFreeOperator:
+    from dataclasses import replace
+
     scalar_bits = 32 if scalar_type == "float32" else 64
     ir = lower_integral_to_ir(
         spec,
@@ -1065,6 +1101,8 @@ def _compile_single_integral(
         name=kernel_name,
         scalar_bytes=scalar_bits // 8,
     )
+    if use_active_cells and ir.integral_type == "cell" and ir.subdomain_id == "everywhere":
+        ir = replace(ir, name=f"{ir.name}_sub", use_active_cells=True)
     if cache_jacobian_data and ir.mode == "action" and ir.integral_type == "cell":
         split = split_jacobian_qdata(ir)
         if split is not None:
@@ -1144,6 +1182,7 @@ def compile_form(
     warn_on_spills: bool = True,
     kernel_name: str | None = None,
     cache_jacobian_data: bool = False,
+    use_active_cells: bool = False,
 ) -> MatrixFreeOperator:
     """Compile a UFL variational form (single or multi-integral) into a ``MatrixFreeOperator``."""
     spec = analyze_form(form, mode=mode, action_coefficient=action_coefficient)
@@ -1162,6 +1201,7 @@ def compile_form(
             warn_on_spills=warn_on_spills,
             kernel_name=kernel_name if idx == 0 else None,
             cache_jacobian_data=cache_jacobian_data,
+            use_active_cells=use_active_cells,
         )
         for idx in range(len(spec.integrals))
     ]
