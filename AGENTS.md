@@ -20,11 +20,15 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
   ```
   - **`cufem.cufc` MUST have zero upward imports** from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or adapters.
 - **Keep the codebase lean**: Do not add legacy aliases, compatibility shims, or unused fallback paths unless explicitly requested. Keep library additions general-purpose FEM abstractions rather than problem-specific helpers.
+- **Reuse shared `petsc/` helpers**: Put shared solver-wrapper glue in internal `petsc/` helpers (`_constants.py`, `_bc.py`, `_halo.py`) and reuse `BoundOperator` rather than duplicating it across `MatShell`/`SNESProblem`/`TSProblem`/`BlockSNESProblem`.
+- **Thin `dolfinx/` boundary**: Keep `cufem.dolfinx` as thin translation glue; setup-time CPU assembly (e.g., `assemble_coarse_matrix`) is allowed only outside `KSP`/`SNES`/`TS` hot paths.
+- **Standalone `examples/`**: Keep `examples/*.py` self-contained single-file scripts — do not extract `examples/_common.py` or move CLI/comparison harness code into `src/cufem/`.
 - **GPU-resident contract**:
   - Never call `vec.getArray()` or trigger hidden host–device copies on PETSc `KSP`/`SNES`/`TS` hot paths; use zero-copy `VECCUDA` handles (`getCUDAHandle("r"|"w"|"rw")`) and align kernel launches with PETSc's active CUDA stream.
   - Inside PETSc `TS` callbacks (e.g., `post_step`), always use read-only `"r"` handles for inspection so `TSBDF` does not see spurious vector-state increments and restart its history.
 - **Register-pressure discipline**:
   - Target `0 B` local-memory register spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`, noting NVIDIA's fixed 40 B `libdevice` stack frame for FP64 `sin`/`cos`/`tan`).
+  - Measure-first GPU tuning: A/B benchmark CUDA micro-optimizations on GPU and revert regressions or noise; keep `warn_on_spills=True` enabled.
 - **Multi-GPU & MPI safety**:
   - Always pass `device_id=mesh.device_id` to `compile_form` / `compile_cuda_kernel` so non-zero MPI ranks under shared `CUDA_VISIBLE_DEVICES` do not switch their active context back to GPU 0.
   - Wrap JIT/form compilation with `mpi_compile_guard(comm, ...)` under MPI to prevent N-rank cold-cache storms and deadlocks.
@@ -59,6 +63,7 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
    ```
    - Use `uv run pytest -q --tb=short -m "not problem"` (or targeted test files) for fast inner-loop iteration; always run the full suite (including `tests/problems/`) before committing.
    - Add targeted unit and GPU correctness tests for every new feature or bug fix.
+   - MPI changes require ghost-cell (`GhostMode.shared_facet`) and degenerate-rank (0 BC / 0 cell) tests; caching/optimization paths require numerical parity assertions rather than smoke-only checks.
 4. **GPU memory & race safety** (required whenever editing CUDA codegen in `src/cufem/cufc/codegen/`, runtime GPU memory/launch logic, or PETSc CUDA interop):
    ```bash
    compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
@@ -84,6 +89,6 @@ Whenever code changes alter public APIs, CLI flags, supported UFL/FEM features, 
 
 ## 5. Versioning & Git Hygiene
 
-- **Bump package version where applicable**: Before committing user-facing features, breaking API/structural changes, or bug fixes, update `version` in `pyproject.toml` following SemVer (`0.minor.0` for new features or breaking changes while `0.x`, `0.minor.patch` for fixes/tweaks) and refresh `uv.lock` (`uv sync --extra cu12 --inexact` or `uv lock`) so the lockfile stays consistent. Skip bumping for purely internal doc/chore edits unless releasing.
+- **Bump package version where applicable**: Before committing user-facing features, breaking API/structural changes, or bug fixes, update `version` in `pyproject.toml`, `src/cufem/__init__.py`, and `CITATION.cff` following SemVer (`0.minor.0` for new features or breaking changes while `0.x`, `0.minor.patch` for fixes/tweaks) and refresh `uv.lock` (`uv sync --extra cu12 --inexact` or `uv lock`) so the lockfile stays consistent. Skip bumping for purely internal doc/chore edits unless releasing.
 - **Use `git mv`** when relocating files so git preserves rename history.
 - **Respect `.gitignore`**: Never force-add (`git add -f`) or commit ignored local scratch/experiment files.

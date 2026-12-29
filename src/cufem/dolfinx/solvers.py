@@ -35,6 +35,7 @@ from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
     _import_petsc,
     comm_size,
+    create_cuda_vec,
     get_petsc_stream,
     mpi_compile_guard,
     orthonormalize_cuda_vecs,
@@ -1341,6 +1342,46 @@ def ts_problem(
     return prob
 
 
+def _near_nullspace_to_cuda_vecs(
+    near_nullspace: Sequence[Any],
+    bcs: Sequence[Any] | None = None,
+) -> list[Any]:
+    """Upload near-nullspace modes to GPU vecs, zeroing owned BC DOFs without mutating inputs."""
+    if not near_nullspace:
+        return []
+    if not bcs:
+        return [function_to_cuda_vec(fn) for fn in near_nullspace]
+
+    st = petsc_scalar_type()
+    np_dtype = np.float32 if st == "float32" else np.float64
+    V = near_nullspace[0].function_space
+    owned_bc = extract_bcs(V, bcs, dtype=np_dtype).owned_dofs
+    if owned_bc.size == 0:
+        return [function_to_cuda_vec(fn) for fn in near_nullspace]
+
+    bs = int(V.dofmap.bs)
+    n_owned = int(V.dofmap.index_map.size_local) * bs
+    comm = getattr(V.mesh, "comm", None)
+    cc = _import_cuda_core()
+    stream = get_petsc_stream()
+    vecs: list[Any] = []
+    try:
+        for fn in near_nullspace:
+            host = np.array(fn.x.array[:n_owned], dtype=np_dtype, copy=True)
+            host[owned_bc] = 0.0
+            vec = create_cuda_vec(n_owned, comm=comm, block_size=bs)
+            vecs.append(vec)
+            hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+            with petsc_vec_buffer(vec, "w") as d_vec:
+                d_vec.copy_from(hbuf, stream=stream)
+        stream.sync()
+    except Exception:
+        for v in vecs:
+            v.destroy()
+        raise
+    return vecs
+
+
 def assemble_coarse_matrix(
     a_coarse: ufl.Form,
     *,
@@ -1370,14 +1411,15 @@ def assemble_coarse_matrix(
             A.setBlockSize(bs)
 
     if near_nullspace:
-        raw_vecs = [function_to_cuda_vec(fn) for fn in near_nullspace]
+        raw_vecs = _near_nullspace_to_cuda_vecs(near_nullspace, bcs=bc_list)
         ortho: list[Any] = []
         ns: Any | None = None
         try:
             ortho = orthonormalize_cuda_vecs(raw_vecs)
-            comm = A.getComm()
-            ns = PETSc.NullSpace().create(constant=False, vectors=ortho, comm=comm)
-            A.setNearNullSpace(ns)
+            if ortho:
+                comm = A.getComm()
+                ns = PETSc.NullSpace().create(constant=False, vectors=ortho, comm=comm)
+                A.setNearNullSpace(ns)
         finally:
             if ns is not None:
                 ns.destroy()
@@ -1505,8 +1547,10 @@ def p_multigrid(
         # Ownership of assembled_coarse and owned_meshes transferred to pmg
         assembled_coarse = None
 
-        if coarse_near_nullspace and coarse_mat is not None:
-            raw_vecs = [function_to_cuda_vec(fn) for fn in coarse_near_nullspace]
+        if coarse_near_nullspace and not owns_coarse:
+            raw_vecs = _near_nullspace_to_cuda_vecs(
+                coarse_near_nullspace, bcs=bcs[0] if bcs is not None else None
+            )
             try:
                 pmg.set_coarse_near_nullspace(raw_vecs)
             finally:

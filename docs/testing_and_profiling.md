@@ -14,6 +14,7 @@ The test suite covers unit, GPU correctness, convergence, end-to-end PDE problem
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, and GLL collocation detection.
 - **[test_ir_and_register_model.py](../tests/unit/test_ir_and_register_model.py)**: Scalar DAG construction, `COND` folding, register-pressure scheduler & rematerialization, unified strategy selection across simplices & quads/hexes (`Q1` direct/sub-warp vs. `Q2+`/`H1+` sum-factorization), explicit `strategy_override` validation, and `use_active_cells` cell-subset codegen across tensor & simplex kernels.
 - **[test_jit_smoke.py](../tests/unit/test_jit_smoke.py)**: NVRTC compilation, disk cubin caching (`CUFEM_CACHE_DIR`), in-process kernel cache & `clear_kernel_cache()`, PEP 561 `py.typed` marker, `analyze_form(..., complex_mode=True)` guard, and `cuFuncGetAttribute` introspection smoke tests.
+- **[test_qdata_split.py](../tests/unit/test_qdata_split.py)**: Exact Edmonds–Karp min-vertex-cut `qdata` splitting, `QDataLayout` selection, `scalar_bytes` propagation on `KernelIR`, and reciprocal-CSE safe-range folding.
 - **[test_telemetry_and_autotune.py](../tests/unit/test_telemetry_and_autotune.py)**: `benchmark_operator()` / `ProfileReport` JSON export, multi-strategy `autotune_form()` racing `ONE_THREAD_PER_CELL` vs. `WARP_PER_CELL` vs. `BLOCK_3D_SUMFACT` on distorted (non-affine) `Q1` quads and 3D hexes, spill rejection, and disk cache hits.
 
 ### GPU Correctness, Integration & Convergence Tests (`tests/correctness/`, `tests/convergence/`)
@@ -28,6 +29,7 @@ The test suite covers unit, GPU correctness, convergence, end-to-end PDE problem
 - **[test_geometry_quantities.py](../tests/correctness/test_geometry_quantities.py)**: `CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, and `MaxCellEdgeLength` across all 5 cell types (including distorted non-affine trapezoid quads, `BLOCK_3D_SUMFACT` / `BLOCK_2D_ZSWEEP_SUMFACT` inverse vertex permutations, `WARP_PER_CELL`, DG1 SIPG action/diagonal with restricted `CellDiameter('+')`/`('-')`, and `0 B` spill checks).
 - **[test_dolfinx_adapter.py](../tests/correctness/test_dolfinx_adapter.py)**, **[test_dolfinx_equivalence.py](../tests/correctness/test_dolfinx_equivalence.py)**, **[test_dolfinx_mpi.py](../tests/correctness/test_dolfinx_mpi.py)** & **[test_examples_equivalence.py](../tests/correctness/test_examples_equivalence.py)**: `cufem.dolfinx` adapter verification (`LinearProblem`, single-field and nested `BlockSNESProblem` `NonlinearProblem`, `CompiledVector`/`CompiledScalar`, `P`/`P_form` + `shift_constant`, `set_nullspace()`/`set_near_nullspace()`, dynamic BC DOF-set updates, `mesh_from_dolfinx`, `MeshTags`, `DirichletBC`, vector `Constant`s, cross-space `coeff_dofmaps`, `SNES`, `TS`, `BlockMatShell`, `PMultigrid`, `MeshGPU` owned/ghost BC safety, `resolve_device_id`, and DOLFINx 0.12 discontinuous geometry via `fem.interpolate_geometry`), live serial `@pytest.mark.dolfinx` equivalence tests comparing directly against `dolfinx.fem.petsc` (including all standardized examples), and live `mpirun -n 2` MPI tests (`LinearProblem` with localized BCs/`update_*`/`warm_start`, DG1 SIPG `dx+dS+ds` under `GhostMode.shared_facet` + `GhostMode.none` guard, `NonlinearProblem` continuation + vector `BlockJacobiPC`, nested `BlockSNESProblem`, `TSProblem` `BDF2`, 3D `PMultigrid` adjointness + solve, 2D Stokes `BlockMatShell`, MPI nullspace/`P_form` verification, and multi-node in-memory CUBIN broadcast + double-overlapped `MatShell`/`SNESProblem`/`TSProblem` parity).
 - **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `PMultigrid` ($p$-multigrid V/W-cycles, `fine_shell` reuse, `BlockJacobiPC` smoothers, `FGMRES`/`GMRES` non-SPD solves, `petsc_options` cleanup), 2-rank MPI `MatShell` (`mult`, `multAdd`, `multTranspose`, `getDiagonal`, `lift_rhs`, CG solve), and `CapturedOperatorGraph` CUDA Graph replay.
+- **[test_qdata_caching.py](../tests/correctness/test_qdata_caching.py)**: `cache_jacobian_data=True` GPU parity across `MatShell`, `SNESProblem`, `TSProblem`, `float32`, vector `block_size=3`, cross-space DG0 coefficients, and DOLFINx nonlinear/TS numerical parity.
 
 ### End-to-End PDE Problem Verification Suite (`tests/problems/`, `@pytest.mark.problem`)
 Eight canonical PDE suites (24 parametrized cases) verifying full UFL → GPU PETSc solve accuracy (MMS $L^2$/$H^1$/temporal rates, invariants, and spill checks):
@@ -52,6 +54,12 @@ uv run mypy src
 # Verify zero GPU memory errors (ignore UCX/MPI startup cuCtxSetFlags API probe)
 compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
   uv run pytest -q tests/problems/
+```
+
+**Persistent disk CUBIN cache:** The test suite shares `$CUFEM_CACHE_DIR` (defaults to `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`), storing content-addressed CUBINs keyed by SHA-256 hash (including CUDA/NVRTC version) with atomic writes, while cache-contract tests isolate via `tmp_path`. To run a cold-cache smoke check against a clean directory:
+
+```bash
+CUFEM_CACHE_DIR=$(mktemp -d) uv run pytest -q tests/unit/test_jit_smoke.py
 ```
 
 ---
