@@ -385,3 +385,73 @@ def test_ufl_variable_and_diff_stripping_and_lowering() -> None:
         got = _eval_graph(ir_var.qpoint_graph, ir_var.fluxes[0].node_id, c_sample)
         expected = 200.0 * c_sample * (1.0 - c_sample) * (1.0 - 2.0 * c_sample)
         assert got == pytest.approx(expected, abs=1e-12)
+
+
+def test_p_transfer_tp_factorization_and_codegen() -> None:
+    """Verify 1D TP transfer extraction and sum-fact vs SoA 1TPC CUDA codegen."""
+    from cufem.petsc.pmultigrid import _extract_tp_transfer_1d, _generate_p_transfer_source
+
+    for cell_name, dim in (("quadrilateral", 2), ("hexahedron", 3)):
+        for variant in (basix.LagrangeVariant.equispaced, basix.LagrangeVariant.gll_warped):
+            for p_c, p_f in ((1, 2), (1, 3), (2, 3)):
+                el_c = basix.ufl.element("Lagrange", cell_name, p_c, variant)
+                el_f = basix.ufl.element("Lagrange", cell_name, p_f, variant)
+                be_c, be_f = el_c.basix_element, el_f.basix_element
+                interp = np.asarray(
+                    basix.compute_interpolation_operator(be_c, be_f), dtype=np.float64
+                )
+                tp = _extract_tp_transfer_1d(be_c, be_f, interp)
+                assert tp is not None
+                assert tp.dim == dim
+                assert tp.m_c == p_c + 1
+                assert tp.m_f == p_f + 1
+                assert tp.isotropic
+
+                for stype, fma_tok, zero_tok, one_tok in (
+                    ("float64", "fma(", "0.0", "1.0"),
+                    ("float32", "fmaf(", "0.0f", "1.0f"),
+                ):
+                    src, block_threads, cpb = _generate_p_transfer_source(
+                        interp, 3, stype, f"p{p_c}_p{p_f}_{cell_name}", tp_data=tp
+                    )
+                    assert "__shared__" in src
+                    assert "c_I0" in src
+                    assert fma_tok in src
+                    assert f"== {one_tok}" in src
+                    assert f"? {zero_tok}" in src
+                    assert block_threads % cpb == 0
+                    # Shared memory estimate must stay within 48 KB static limit
+                    sbytes = 4 if stype == "float32" else 8
+                    if dim == 2:
+                        smem_bytes = max(tp.m_c**2, tp.m_c * tp.m_f) * cpb * sbytes
+                    else:
+                        smem_bytes = (
+                            (tp.m_c * tp.m_f * tp.m_f + tp.m_c * tp.m_f * tp.m_c) * cpb * sbytes
+                        )
+                    assert smem_bytes <= 49152
+
+        # Coarsening (p=2 -> p=1) fails m_c <= m_f check and falls back cleanly
+        el_hi = basix.ufl.element("Lagrange", cell_name, 2, basix.LagrangeVariant.gll_warped)
+        el_lo = basix.ufl.element("Lagrange", cell_name, 1, basix.LagrangeVariant.gll_warped)
+        interp_rev = np.asarray(
+            basix.compute_interpolation_operator(el_hi.basix_element, el_lo.basix_element),
+            dtype=np.float64,
+        )
+        assert _extract_tp_transfer_1d(el_hi.basix_element, el_lo.basix_element, interp_rev) is None
+
+    for cell_name in ("interval", "triangle", "tetrahedron"):
+        el_c = basix.ufl.element("Lagrange", cell_name, 1)
+        el_f = basix.ufl.element("Lagrange", cell_name, 2)
+        interp = np.asarray(
+            basix.compute_interpolation_operator(el_c.basix_element, el_f.basix_element),
+            dtype=np.float64,
+        )
+        assert _extract_tp_transfer_1d(el_c.basix_element, el_f.basix_element, interp) is None
+        src_f64, bt, cpb = _generate_p_transfer_source(interp, 1, "float64", f"p1_p2_{cell_name}")
+        assert "__shared__" not in src_f64
+        assert "* num_cells + cell" in src_f64
+        assert bt == 128 and cpb == 128
+        src_f32, _, _ = _generate_p_transfer_source(interp, 1, "float32", f"p1_p2_{cell_name}")
+        assert "fmaf(" in src_f32
+        assert "== 1.0f" in src_f32
+        assert "? 0.0f" in src_f32

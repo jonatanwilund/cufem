@@ -666,3 +666,463 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
         f"2-rank MPI test failed (rc={proc.returncode}).\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def _unit_interval_cells(n: int) -> tuple[np.ndarray, np.ndarray]:
+    coords = np.linspace(0.0, 1.0, n + 1, dtype=np.float64)[:, None]
+    cells = np.column_stack([np.arange(n), np.arange(1, n + 1)]).astype(np.int32)
+    return coords, cells
+
+
+def _expand_bc_dofs(scalar_bc: np.ndarray | None, block_size: int) -> np.ndarray | None:
+    if scalar_bc is None or block_size == 1:
+        return scalar_bc
+    offs = np.arange(block_size, dtype=np.int32)[None, :]
+    return (scalar_bc[:, None] * block_size + offs).ravel()
+
+
+@pytest.mark.parametrize(
+    ("cell_name", "p_c", "p_f", "block_size", "with_bc"),
+    [
+        ("interval", 1, 2, 1, False),
+        ("interval", 1, 3, 1, True),
+        ("quadrilateral", 1, 2, 1, False),
+        ("quadrilateral", 1, 3, 1, True),
+        ("quadrilateral", 2, 3, 1, False),
+        ("quadrilateral", 1, 3, 3, True),
+        ("hexahedron", 1, 2, 1, False),
+        ("hexahedron", 1, 3, 1, True),
+        ("hexahedron", 2, 3, 1, False),
+        ("hexahedron", 1, 2, 3, True),
+        ("hexahedron", 1, 3, 3, False),
+        ("hexahedron", 2, 3, 3, True),
+        ("triangle", 1, 2, 1, True),
+        ("tetrahedron", 1, 2, 1, True),
+    ],
+)
+def test_p_transfer_sumfact_all_dims_and_vector(
+    cell_name: str, p_c: int, p_f: int, block_size: int, with_bc: bool
+) -> None:
+    """Verify exact polynomial repro, adjointness, and 0 B spills across dims/orders/bs."""
+    from tests.correctness.test_simplex_mvp import _unit_cube_tets, _unit_square_triangles
+
+    if cell_name == "interval":
+        coords, cells = _unit_interval_cells(6)
+    elif cell_name == "quadrilateral":
+        coords, cells = _unit_square_quads(4, 3)
+    elif cell_name == "hexahedron":
+        coords, cells = _unit_cube_hexes(2, 2, 2, distort=True)
+    elif cell_name == "triangle":
+        coords, cells = _unit_square_triangles(3, 3)
+    else:
+        coords, cells = _unit_cube_tets(2, 2, 2)
+
+    from cufem.cufc.frontend.basix_tables import extract_basix_element
+
+    variant = (
+        basix.LagrangeVariant.gll_warped
+        if cell_name in ("quadrilateral", "hexahedron")
+        else basix.LagrangeVariant.equispaced
+    )
+    shape = (block_size,) if block_size > 1 else ()
+    el_c = basix.ufl.element("Lagrange", cell_name, p_c, variant, shape=shape)
+    el_f = basix.ufl.element("Lagrange", cell_name, p_f, variant, shape=shape)
+    be_c, _, _ = extract_basix_element(el_c)
+    be_f, _, _ = extract_basix_element(el_f)
+    dm_c, pts_c = _build_element_dofmap(coords, cells, be_c)
+    dm_f, pts_f = _build_element_dofmap(coords, cells, be_f)
+
+    def _bdry(pts: np.ndarray) -> np.ndarray | None:
+        if not with_bc:
+            return None
+        mask = np.any((pts < 1e-10) | (pts > 1.0 - 1e-10), axis=1)
+        return _expand_bc_dofs(np.where(mask)[0].astype(np.int32), block_size)
+
+    opts = CompileOptions()
+    with (
+        MeshGPU(coords, cells, dm_c, block_size=block_size, bc_dofs=_bdry(pts_c)) as mesh_c,
+        MeshGPU(coords, cells, dm_f, block_size=block_size, bc_dofs=_bdry(pts_f)) as mesh_f,
+        PTransferMat(el_c, el_f, mesh_c, mesh_f, compile_options=opts) as transfer,
+    ):
+        assert transfer.prolong_kernel.stats.local_size_bytes == 0
+        assert transfer.restrict_kernel.stats.local_size_bytes == 0
+
+        xc = create_cuda_vec(mesh_c.total_dofs)
+        xf = create_cuda_vec(mesh_f.total_dofs)
+        yf = create_cuda_vec(mesh_f.total_dofs)
+        yc = create_cuda_vec(mesh_c.total_dofs)
+        try:
+            if not with_bc:
+                dim = coords.shape[1]
+                weights = np.array([2.0, -3.0, 4.0][:dim], dtype=np.float64)
+                pc_vals = np.empty((pts_c.shape[0], block_size), dtype=np.float64)
+                pf_vals = np.empty((pts_f.shape[0], block_size), dtype=np.float64)
+                for comp in range(block_size):
+                    pc_vals[:, comp] = (1.0 + comp * 0.5) + pts_c @ (weights * (1.0 + 0.25 * comp))
+                    pf_vals[:, comp] = (1.0 + comp * 0.5) + pts_f @ (weights * (1.0 + 0.25 * comp))
+                xc.setArray(pc_vals.ravel())
+                transfer.mat.mult(xc, yf)
+                np.testing.assert_allclose(
+                    yf.getArray(readonly=True), pf_vals.ravel(), rtol=1e-12, atol=1e-12
+                )
+
+            rng = np.random.default_rng(700 + p_c * 13 + p_f * 7 + block_size + int(with_bc))
+            xc.setArray(rng.standard_normal(mesh_c.total_dofs))
+            xf.setArray(rng.standard_normal(mesh_f.total_dofs))
+            transfer.mat.mult(xc, yf)
+            transfer.mat.multTranspose(xf, yc)
+            lhs = float(yf.dot(xf))
+            rhs = float(xc.dot(yc))
+            np.testing.assert_allclose(lhs, rhs, rtol=1e-12, atol=1e-12)
+        finally:
+            xc.destroy()
+            xf.destroy()
+            yf.destroy()
+            yc.destroy()
+
+
+@pytest.mark.parametrize(
+    ("cell_name", "p_c", "p_f", "block_size"),
+    [
+        ("interval", 1, 2, 1),
+        ("quadrilateral", 1, 3, 1),
+        ("quadrilateral", 1, 3, 3),
+        ("hexahedron", 1, 2, 1),
+        ("hexahedron", 1, 3, 1),
+        ("hexahedron", 2, 3, 1),
+        ("hexahedron", 1, 3, 3),
+        ("hexahedron", 2, 3, 3),
+        ("triangle", 1, 2, 1),
+    ],
+)
+def test_p_transfer_float32_adjoint_and_zero_spills(
+    cell_name: str, p_c: int, p_f: int, block_size: int
+) -> None:
+    """Verify float32 P/R kernels compile with 0 B spills and preserve adjointness."""
+    import basix
+
+    from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel
+    from cufem.cufc.optimize.strategy import DofmapLayout
+    from cufem.petsc.pmultigrid import _extract_tp_transfer_1d, _generate_p_transfer_source
+    from tests.correctness.test_simplex_mvp import _unit_square_triangles
+
+    if cell_name == "interval":
+        coords, cells = _unit_interval_cells(6)
+    elif cell_name == "quadrilateral":
+        coords, cells = _unit_square_quads(4, 3)
+    elif cell_name == "hexahedron":
+        coords, cells = _unit_cube_hexes(2, 2, 2, distort=True)
+    else:
+        coords, cells = _unit_square_triangles(3, 3)
+
+    variant = (
+        basix.LagrangeVariant.gll_warped
+        if cell_name in ("quadrilateral", "hexahedron")
+        else basix.LagrangeVariant.equispaced
+    )
+    be_c = basix.ufl.element("Lagrange", cell_name, p_c, variant).basix_element
+    be_f = basix.ufl.element("Lagrange", cell_name, p_f, variant).basix_element
+    dm_c, pts_c = _build_element_dofmap(coords, cells, be_c)
+    dm_f, pts_f = _build_element_dofmap(coords, cells, be_f)
+    interp = np.asarray(basix.compute_interpolation_operator(be_c, be_f), dtype=np.float64)
+    tp_data = _extract_tp_transfer_1d(be_c, be_f, interp)
+    tag = f"f32_p{p_c}_to_p{p_f}_{cell_name}_bs{block_size}"
+    src, block_threads, cpb = _generate_p_transfer_source(
+        interp, block_size, "float32", tag, tp_data=tp_data
+    )
+
+    opts = CompileOptions()
+    k_p = compile_cuda_kernel(
+        src, f"cufc_p_prolong_{tag}", options=opts, block_size=block_threads, warn_on_spills=True
+    )
+    k_r = compile_cuda_kernel(
+        src, f"cufc_p_restrict_{tag}", options=opts, block_size=block_threads, warn_on_spills=True
+    )
+    assert k_p.stats.local_size_bytes == 0
+    assert k_r.stats.local_size_bytes == 0
+
+    counts = np.bincount(dm_f.ravel(), minlength=pts_f.shape[0]).astype(np.float64)
+    inv_mult = np.where(counts > 0, 1.0 / counts, 0.0).astype(np.float32)
+
+    with (
+        MeshGPU(coords, cells, dm_c, block_size=block_size, scalar_type="float32") as mesh_c,
+        MeshGPU(coords, cells, dm_f, block_size=block_size, scalar_type="float32") as mesh_f,
+    ):
+        d_inv = to_device(inv_mult, device=mesh_f.device, stream=mesh_f.stream)
+        rng = np.random.default_rng(900 + p_c * 17 + p_f * 5 + block_size)
+        xc_host = rng.standard_normal(mesh_c.total_dofs).astype(np.float32)
+        xf_host = rng.standard_normal(mesh_f.total_dofs).astype(np.float32)
+        dim = coords.shape[1]
+        weights = np.array([2.0, -3.0, 4.0][:dim], dtype=np.float64)
+        pc_vals = np.empty((pts_c.shape[0], block_size), dtype=np.float32)
+        pf_vals = np.empty((pts_f.shape[0], block_size), dtype=np.float32)
+        for comp in range(block_size):
+            pc_vals[:, comp] = (
+                (1.0 + comp * 0.5) + pts_c @ (weights * (1.0 + 0.25 * comp))
+            ).astype(np.float32)
+            pf_vals[:, comp] = (
+                (1.0 + comp * 0.5) + pts_f @ (weights * (1.0 + 0.25 * comp))
+            ).astype(np.float32)
+
+        d_xc = to_device(pc_vals.ravel(), device=mesh_f.device, stream=mesh_f.stream)
+        d_xf = to_device(xf_host, device=mesh_f.device, stream=mesh_f.stream)
+        d_yf = to_device(
+            np.zeros(mesh_f.total_dofs, dtype=np.float32),
+            device=mesh_f.device,
+            stream=mesh_f.stream,
+        )
+        d_yc = to_device(
+            np.zeros(mesh_c.total_dofs, dtype=np.float32),
+            device=mesh_f.device,
+            stream=mesh_f.stream,
+        )
+        try:
+            n_cells = mesh_f.num_cells
+            grid = (n_cells + cpb - 1) // cpb
+            k_p.launch(
+                mesh_f.stream,
+                grid,
+                block_threads,
+                np.int32(n_cells),
+                mesh_c.get_test_dofmap(DofmapLayout.SOA),
+                mesh_f.get_test_dofmap(DofmapLayout.SOA),
+                d_inv,
+                np.uint64(0),
+                np.uint64(0),
+                d_xc,
+                d_yf,
+            )
+            yf_poly = from_device(d_yf, (mesh_f.total_dofs,), np.float32, stream=mesh_f.stream)
+            np.testing.assert_allclose(yf_poly, pf_vals.ravel(), rtol=1e-5, atol=1e-5)
+
+            d_xc.close()
+            d_xc = to_device(xc_host, device=mesh_f.device, stream=mesh_f.stream)
+            d_yf.fill(0, stream=mesh_f.stream)
+            d_yc.fill(0, stream=mesh_f.stream)
+            k_p.launch(
+                mesh_f.stream,
+                grid,
+                block_threads,
+                np.int32(n_cells),
+                mesh_c.get_test_dofmap(DofmapLayout.SOA),
+                mesh_f.get_test_dofmap(DofmapLayout.SOA),
+                d_inv,
+                np.uint64(0),
+                np.uint64(0),
+                d_xc,
+                d_yf,
+            )
+            k_r.launch(
+                mesh_f.stream,
+                grid,
+                block_threads,
+                np.int32(n_cells),
+                mesh_c.get_test_dofmap(DofmapLayout.SOA),
+                mesh_f.get_test_dofmap(DofmapLayout.SOA),
+                d_inv,
+                np.uint64(0),
+                np.uint64(0),
+                d_xf,
+                d_yc,
+            )
+            mesh_f.stream.sync()
+            yf_np = from_device(d_yf, (mesh_f.total_dofs,), np.float32, stream=mesh_f.stream)
+            yc_np = from_device(d_yc, (mesh_c.total_dofs,), np.float32, stream=mesh_f.stream)
+            lhs = float(np.dot(yf_np.astype(np.float64), xf_host.astype(np.float64)))
+            rhs = float(np.dot(xc_host.astype(np.float64), yc_np.astype(np.float64)))
+            np.testing.assert_allclose(lhs, rhs, rtol=1e-5, atol=1e-5)
+        finally:
+            d_inv.close()
+            d_xc.close()
+            d_xf.close()
+            d_yf.close()
+            d_yc.close()
+
+
+def test_mpi_p_transfer_empty_cell_rank_and_vector(tmp_path: Path) -> None:
+    """2-rank MPI PTransferMat test: balanced Q1->Q3 vector hex + degenerate 0-cell rank."""
+    mpirun = _find_mpirun()
+    if mpirun is None:
+        pytest.skip("mpirun not found")
+
+    worker = tmp_path / "mpi_p_transfer_worker.py"
+    worker.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import basix
+            import basix.ufl
+            import numpy as np
+            from petsc4py import PETSc
+
+            from cufem import CompileOptions, MeshGPU
+            from cufem.petsc import PTransferMat
+            from cufem.petsc.vec_interop import resolve_device_id
+            from tests.correctness.test_sum_factorization import (
+                _build_element_dofmap,
+                _unit_cube_hexes,
+            )
+
+
+            def _partition_level(
+                coords: np.ndarray,
+                cells: np.ndarray,
+                dofmap: np.ndarray,
+                pts: np.ndarray,
+                r0_cells: np.ndarray,
+                r1_cells: np.ndarray,
+                rank: int,
+                block_size: int,
+                dev_id: int,
+            ) -> tuple[MeshGPU, np.ndarray]:
+                n_global = pts.shape[0]
+                my_cells = r0_cells if rank == 0 else r1_cells
+                r0_set = set(dofmap[r0_cells].ravel().tolist()) if len(r0_cells) else set()
+                r1_set = set(dofmap[r1_cells].ravel().tolist()) if len(r1_cells) else set()
+                shared = sorted(r0_set & r1_set)
+                r0_only = sorted(r0_set - r1_set)
+                r1_only = sorted(r1_set - r0_set)
+                r0_owned = r0_only + shared[0::2]
+                r1_owned = r1_only + shared[1::2]
+
+                perm = np.empty(n_global, dtype=np.int64)
+                for i, g in enumerate(r0_owned):
+                    perm[g] = i
+                off = len(r0_owned)
+                for i, g in enumerate(r1_owned):
+                    perm[g] = off + i
+
+                my_owned = r0_owned if rank == 0 else r1_owned
+                my_all = (
+                    sorted(set(dofmap[my_cells].ravel().tolist())) if len(my_cells) else []
+                )
+                owned_set = set(my_owned)
+                my_ghost = [d for d in my_all if d not in owned_set]
+                local_orig = my_owned + my_ghost
+                orig_to_loc = {o: i for i, o in enumerate(local_orig)}
+                if len(my_cells) > 0:
+                    local_dm = np.array(
+                        [[orig_to_loc[int(v)] for v in row] for row in dofmap[my_cells]],
+                        dtype=np.int32,
+                    )
+                else:
+                    local_dm = np.empty((0, dofmap.shape[1]), dtype=np.int32)
+                g_idx = (
+                    perm[local_orig] if local_orig else np.empty(0, dtype=np.int64)
+                )
+                bdry_global = np.any((pts < 1e-10) | (pts > 1.0 - 1e-10), axis=1)
+                bc_scalar = np.array(
+                    [i for i, o in enumerate(local_orig) if bdry_global[o]], dtype=np.int32
+                )
+                bc_dofs = (
+                    (bc_scalar[:, None] * block_size + np.arange(block_size, dtype=np.int32))
+                    .ravel()
+                    if bc_scalar.size > 0
+                    else None
+                )
+                my_cell_arr = (
+                    cells[my_cells]
+                    if len(my_cells) > 0
+                    else np.empty((0, cells.shape[1]), np.int32)
+                )
+                m = MeshGPU(
+                    coords,
+                    my_cell_arr,
+                    local_dm,
+                    block_size=block_size,
+                    num_dofs=len(local_orig),
+                    num_owned_cells=len(my_cells),
+                    num_owned_dofs=len(my_owned),
+                    global_dof_indices=g_idx,
+                    bc_dofs=bc_dofs,
+                    device_id=dev_id,
+                )
+                return m, np.array(my_owned, dtype=np.int32)
+
+
+            def main() -> None:
+                comm = PETSc.COMM_WORLD
+                rank = comm.getRank()
+                assert comm.getSize() == 2
+                dev_id = resolve_device_id(comm)
+                opts = CompileOptions()
+
+                coords, cells = _unit_cube_hexes(4, 2, 2, distort=True)
+                bs = 3
+                el_c = basix.ufl.element(
+                    "Lagrange", "hexahedron", 1, basix.LagrangeVariant.gll_warped, shape=(bs,)
+                )
+                el_f = basix.ufl.element(
+                    "Lagrange", "hexahedron", 3, basix.LagrangeVariant.gll_warped, shape=(bs,)
+                )
+                dm_c, pts_c = _build_element_dofmap(
+                    coords, cells, el_c.sub_elements[0].basix_element
+                )
+                dm_f, pts_f = _build_element_dofmap(
+                    coords, cells, el_f.sub_elements[0].basix_element
+                )
+                cx = coords[cells, 0].mean(axis=1)
+                splits = [
+                    ("balanced", np.where(cx < 0.5)[0], np.where(cx >= 0.5)[0]),
+                    ("empty_r1", np.arange(len(cells)), np.empty(0, dtype=np.int64)),
+                ]
+                for label, r0_cells, r1_cells in splits:
+                    mesh_c, own_c = _partition_level(
+                        coords, cells, dm_c, pts_c, r0_cells, r1_cells, rank, bs, dev_id
+                    )
+                    mesh_f, own_f = _partition_level(
+                        coords, cells, dm_f, pts_f, r0_cells, r1_cells, rank, bs, dev_id
+                    )
+                    with (
+                        mesh_c,
+                        mesh_f,
+                        PTransferMat(el_c, el_f, mesh_c, mesh_f, comm=comm, compile_options=opts)
+                        as transfer,
+                    ):
+                        assert transfer.prolong_kernel.stats.local_size_bytes == 0
+                        assert transfer.restrict_kernel.stats.local_size_bytes == 0
+                        xc = transfer.mat.createVecRight()
+                        xf = transfer.mat.createVecLeft()
+                        yf = transfer.mat.createVecLeft()
+                        yc = transfer.mat.createVecRight()
+                        try:
+                            rng = np.random.default_rng(1234 if label == "balanced" else 5678)
+                            xc_full = rng.standard_normal((pts_c.shape[0], bs))
+                            xf_full = rng.standard_normal((pts_f.shape[0], bs))
+                            xc.setArray(xc_full[own_c].ravel() if len(own_c) else np.empty(0))
+                            xf.setArray(xf_full[own_f].ravel() if len(own_f) else np.empty(0))
+                            transfer.mat.mult(xc, yf)
+                            transfer.mat.multTranspose(xf, yc)
+                            lhs = float(yf.dot(xf))
+                            rhs = float(xc.dot(yc))
+                            np.testing.assert_allclose(lhs, rhs, rtol=1e-12, atol=1e-12)
+                        finally:
+                            xc.destroy()
+                            xf.destroy()
+                            yf.destroy()
+                            yc.destroy()
+
+
+            if __name__ == "__main__":
+                main()
+            """
+        )
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path.cwd()) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [mpirun, "-n", "2", sys.executable, str(worker)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"2-rank MPI PTransferMat test failed (rc={proc.returncode}).\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

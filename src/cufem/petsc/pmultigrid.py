@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import basix
@@ -12,7 +13,7 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName, cpp_scalar_type, emit_constant_array
-from cufem.cufc.frontend.basix_tables import extract_basix_element
+from cufem.cufc.frontend.basix_tables import extract_basix_element, extract_tp_1d_factors
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._halo import HaloExchange
@@ -40,26 +41,572 @@ _DEFAULT_GPU_GAMG_OPTIONS: dict[str, Any] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _TPTransferData:
+    dim: int
+    m_c: int
+    m_f: int
+    interp_1d: tuple[npt.NDArray[np.float64], ...]
+    perm_c: npt.NDArray[np.int32] | None
+    perm_f: npt.NDArray[np.int32] | None
+    isotropic: bool
+
+
+def _extract_tp_transfer_1d(
+    be_c: basix.finite_element.FiniteElement,
+    be_f: basix.finite_element.FiniteElement,
+    interp: npt.NDArray[np.float64],
+) -> _TPTransferData | None:
+    """Factorize ``interp`` into 1D operators for 2D quad / 3D hex elements when exact."""
+    if be_c.cell_type != be_f.cell_type:
+        return None
+    c_info = extract_tp_1d_factors(be_c)
+    f_info = extract_tp_1d_factors(be_f)
+    if c_info is None or f_info is None:
+        return None
+    c_factors, perm_c = c_info
+    f_factors, perm_f = f_info
+    dim = len(c_factors)
+    if len(f_factors) != dim or dim not in (2, 3):
+        return None
+
+    i_1d: list[npt.NDArray[np.float64]] = []
+    for axis in range(dim):
+        op = np.asarray(
+            basix.compute_interpolation_operator(c_factors[axis], f_factors[axis]),
+            dtype=np.float64,
+        )
+        op[np.abs(op) < 1e-14] = 0.0
+        i_1d.append(op)
+
+    m_f, m_c = int(i_1d[0].shape[0]), int(i_1d[0].shape[1])
+    if any(op.shape != (m_f, m_c) for op in i_1d):
+        return None
+    if not (1 <= m_c <= m_f <= 10 and m_c <= 8):
+        return None
+
+    kron_i: npt.NDArray[np.float64] = i_1d[0]
+    for axis in range(1, dim):
+        kron_i = np.asarray(np.kron(kron_i, i_1d[axis]), dtype=np.float64)
+    pf = perm_f if perm_f is not None else np.arange(be_f.dim, dtype=np.int32)
+    pc = perm_c if perm_c is not None else np.arange(be_c.dim, dtype=np.int32)
+    if not np.allclose(interp[np.ix_(pf, pc)], kron_i, atol=1e-12):
+        return None
+
+    if perm_c is not None and np.array_equal(perm_c, np.arange(be_c.dim, dtype=np.int32)):
+        perm_c = None
+    if perm_f is not None and np.array_equal(perm_f, np.arange(be_f.dim, dtype=np.int32)):
+        perm_f = None
+    isotropic = all(np.allclose(op, i_1d[0], atol=1e-14) for op in i_1d[1:])
+    return _TPTransferData(
+        dim=dim,
+        m_c=m_c,
+        m_f=m_f,
+        interp_1d=tuple(i_1d),
+        perm_c=perm_c,
+        perm_f=perm_f,
+        isotropic=isotropic,
+    )
+
+
+def _emit_int_constant_array(name: str, arr: npt.NDArray[np.int32]) -> str:
+    flat = np.ascontiguousarray(arr, dtype=np.int32).ravel()
+    items = ", ".join(str(int(v)) for v in flat)
+    return f"__constant__ int {name}[{flat.size}] = {{{items}}};"
+
+
+def _select_tp_launch_config(
+    tp_data: _TPTransferData, scalar_type: ScalarTypeName
+) -> tuple[int, int] | None:
+    """Return ``(block_threads, cells_per_block)`` or ``None`` if smem/threads exceed limits."""
+    m_c, m_f, dim = tp_data.m_c, tp_data.m_f, tp_data.dim
+    scalar_bytes = 4 if scalar_type == "float32" else 8
+    threads_per_cell = m_f if dim == 2 else m_f * m_f
+    max_smem_scalars = (
+        max(m_c * m_c, m_c * m_f) if dim == 2 else m_c * m_f * m_f + m_c * m_f * m_c
+    )
+
+    for cpb in (32, 16, 8, 4, 2, 1):
+        if cpb * threads_per_cell <= 192 and cpb * max_smem_scalars * scalar_bytes <= 16384:
+            return cpb * threads_per_cell, cpb
+    if threads_per_cell <= 512 and max_smem_scalars * scalar_bytes <= 49152:
+        return threads_per_cell, 1
+    return None
+
+
+def _generate_tp_p_transfer_source(
+    tp_data: _TPTransferData,
+    block_size: int,
+    scalar_type: ScalarTypeName,
+    tag: str,
+    block_threads: int,
+    cpb: int,
+) -> str:
+    """Emit cooperative sum-factorized P and P^T kernels for 2D quad / 3D hex elements."""
+    m_c, m_f, dim = tp_data.m_c, tp_data.m_f, tp_data.dim
+    ctype = cpp_scalar_type(scalar_type)
+    fma_fn = "fmaf" if scalar_type == "float32" else "fma"
+    zero = "0.0f" if scalar_type == "float32" else "0.0"
+    one = "1.0f" if scalar_type == "float32" else "1.0"
+
+    decls = [emit_constant_array("c_I0", tp_data.interp_1d[0], scalar_type)]
+    if tp_data.isotropic:
+        i0_name = i1_name = i2_name = "c_I0"
+    else:
+        decls.append(emit_constant_array("c_I1", tp_data.interp_1d[1], scalar_type))
+        i0_name, i1_name = "c_I0", "c_I1"
+        if dim == 3:
+            decls.append(emit_constant_array("c_I2", tp_data.interp_1d[2], scalar_type))
+            i2_name = "c_I2"
+        else:
+            i2_name = ""
+
+    if tp_data.perm_c is not None:
+        decls.append(_emit_int_constant_array("c_perm_c", tp_data.perm_c))
+        perm_c_expr = "c_perm_c[{idx}]"
+    else:
+        perm_c_expr = "({idx})"
+    if tp_data.perm_f is not None:
+        decls.append(_emit_int_constant_array("c_perm_f", tp_data.perm_f))
+        perm_f_expr = "c_perm_f[{idx}]"
+    else:
+        perm_f_expr = "({idx})"
+
+    def _dof_expr(base: str) -> str:
+        return f"({base} * {block_size} + comp)" if block_size > 1 else base
+
+    sig_tail = (
+        f"    int num_cells,\n"
+        f"    const int* __restrict__ coarse_dofmap,\n"
+        f"    const int* __restrict__ fine_dofmap,\n"
+        f"    const {ctype}* __restrict__ inv_mult,\n"
+        f"    const unsigned char* __restrict__ coarse_bc_mask,\n"
+        f"    const unsigned char* __restrict__ fine_bc_mask,"
+    )
+    inter_comp_sync = (
+        f"        if (comp + 1 < {block_size}) __syncthreads();\n" if block_size > 1 else ""
+    )
+
+    if dim == 3:
+        p_t1 = m_c * m_c * m_c * cpb
+        p_t2 = m_c * m_f * m_c * cpb
+        r_t1 = m_c * m_f * m_f * cpb
+        r_t2 = m_c * m_f * m_c * cpb
+        fc_expr = perm_c_expr.format(idx=f"(p0 * {m_c} + p1) * {m_c} + kc")
+        ff_expr = perm_f_expr.format(idx=f"(p0 * {m_f} + p1) * {m_f} + kf")
+        c_dof_expr = _dof_expr("cdof_base")
+        f_dof_expr = _dof_expr("fdof_base")
+
+        kernels = f"""
+extern "C" __global__ void __launch_bounds__({block_threads}, 2)
+cufc_p_prolong_{tag}(
+{sig_tail}
+    const {ctype}* __restrict__ u_coarse,
+    {ctype}* __restrict__ u_fine
+) {{
+    __shared__ {ctype} s_t1[{p_t1}];
+    __shared__ {ctype} s_t2[{p_t2}];
+    const int tid = threadIdx.x;
+    const int c_loc = tid % {cpb};
+    const int n_loc = tid / {cpb};
+    const int p0 = n_loc / {m_f};
+    const int p1 = n_loc % {m_f};
+    const int cell = blockIdx.x * {cpb} + c_loc;
+    const bool valid = (cell < num_cells);
+    const bool has_c_bc = (coarse_bc_mask != nullptr);
+    const bool has_f_bc = (fine_bc_mask != nullptr);
+
+    for (int comp = 0; comp < {block_size}; ++comp) {{
+        if (valid && p0 < {m_c} && p1 < {m_c}) {{
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                const int cdof_base = coarse_dofmap[{fc_expr} * num_cells + cell];
+                const int cdof = {c_dof_expr};
+                const {ctype} uc = (has_c_bc && coarse_bc_mask[cdof]) ? {zero} : u_coarse[cdof];
+                s_t1[((kc * {m_c} + p0) * {m_c} + p1) * {cpb} + c_loc] = uc;
+            }}
+        }}
+        __syncthreads();
+
+        if (valid && p1 < {m_c}) {{
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int ic = 0; ic < {m_c}; ++ic) {{
+                    acc = {fma_fn}({i0_name}[p0 * {m_c} + ic],
+                                   s_t1[((kc * {m_c} + ic) * {m_c} + p1) * {cpb} + c_loc], acc);
+                }}
+                s_t2[((kc * {m_f} + p0) * {m_c} + p1) * {cpb} + c_loc] = acc;
+            }}
+        }}
+        __syncthreads();
+
+        if (valid) {{
+            {ctype} r_z[{m_c}];
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int jc = 0; jc < {m_c}; ++jc) {{
+                    acc = {fma_fn}({i1_name}[p1 * {m_c} + jc],
+                                   s_t2[((kc * {m_f} + p0) * {m_c} + jc) * {cpb} + c_loc], acc);
+                }}
+                r_z[kc] = acc;
+            }}
+            #pragma unroll
+            for (int kf = 0; kf < {m_f}; ++kf) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int kc = 0; kc < {m_c}; ++kc) {{
+                    acc = {fma_fn}({i2_name}[kf * {m_c} + kc], r_z[kc], acc);
+                }}
+                const int fdof_base = fine_dofmap[{ff_expr} * num_cells + cell];
+                const int fdof = {f_dof_expr};
+                if (!has_f_bc || !fine_bc_mask[fdof]) {{
+                    const {ctype} scale = inv_mult[fdof_base];
+                    if (scale == {one}) {{
+                        u_fine[fdof] = acc;
+                    }} else {{
+                        atomicAdd(&u_fine[fdof], scale * acc);
+                    }}
+                }}
+            }}
+        }}
+{inter_comp_sync}    }}
+}}
+
+extern "C" __global__ void __launch_bounds__({block_threads}, 2)
+cufc_p_restrict_{tag}(
+{sig_tail}
+    const {ctype}* __restrict__ v_fine,
+    {ctype}* __restrict__ v_coarse
+) {{
+    __shared__ {ctype} s_t1[{r_t1}];
+    __shared__ {ctype} s_t2[{r_t2}];
+    const int tid = threadIdx.x;
+    const int c_loc = tid % {cpb};
+    const int n_loc = tid / {cpb};
+    const int p0 = n_loc / {m_f};
+    const int p1 = n_loc % {m_f};
+    const int cell = blockIdx.x * {cpb} + c_loc;
+    const bool valid = (cell < num_cells);
+    const bool has_c_bc = (coarse_bc_mask != nullptr);
+    const bool has_f_bc = (fine_bc_mask != nullptr);
+
+    for (int comp = 0; comp < {block_size}; ++comp) {{
+        if (valid) {{
+            {ctype} r_z[{m_c}];
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) r_z[kc] = {zero};
+            #pragma unroll
+            for (int kf = 0; kf < {m_f}; ++kf) {{
+                const int fdof_base = fine_dofmap[{ff_expr} * num_cells + cell];
+                const int fdof = {f_dof_expr};
+                const {ctype} vf = (has_f_bc && fine_bc_mask[fdof])
+                    ? {zero} : (inv_mult[fdof_base] * v_fine[fdof]);
+                #pragma unroll
+                for (int kc = 0; kc < {m_c}; ++kc) {{
+                    r_z[kc] = {fma_fn}({i2_name}[kf * {m_c} + kc], vf, r_z[kc]);
+                }}
+            }}
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                s_t1[kc * {m_f * m_f * cpb} + tid] = r_z[kc];
+            }}
+        }}
+        __syncthreads();
+
+        if (valid && p1 < {m_c}) {{
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int jf = 0; jf < {m_f}; ++jf) {{
+                    acc = {fma_fn}({i1_name}[jf * {m_c} + p1],
+                                   s_t1[((kc * {m_f} + p0) * {m_f} + jf) * {cpb} + c_loc], acc);
+                }}
+                s_t2[((kc * {m_f} + p0) * {m_c} + p1) * {cpb} + c_loc] = acc;
+            }}
+        }}
+        __syncthreads();
+
+        if (valid && p0 < {m_c} && p1 < {m_c}) {{
+            #pragma unroll
+            for (int kc = 0; kc < {m_c}; ++kc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int if_ = 0; if_ < {m_f}; ++if_) {{
+                    acc = {fma_fn}({i0_name}[if_ * {m_c} + p0],
+                                   s_t2[((kc * {m_f} + if_) * {m_c} + p1) * {cpb} + c_loc], acc);
+                }}
+                const int cdof_base = coarse_dofmap[{fc_expr} * num_cells + cell];
+                const int cdof = {c_dof_expr};
+                if (!has_c_bc || !coarse_bc_mask[cdof]) {{
+                    atomicAdd(&v_coarse[cdof], acc);
+                }}
+            }}
+        }}
+{inter_comp_sync}    }}
+}}
+"""
+    else:
+        p_t1 = m_c * m_c * cpb
+        r_t1 = m_c * m_f * cpb
+        fc_expr = perm_c_expr.format(idx=f"p0 * {m_c} + jc")
+        ff_expr = perm_f_expr.format(idx=f"p0 * {m_f} + jf")
+        c_dof_expr = _dof_expr("cdof_base")
+        f_dof_expr = _dof_expr("fdof_base")
+
+        kernels = f"""
+extern "C" __global__ void __launch_bounds__({block_threads}, 2)
+cufc_p_prolong_{tag}(
+{sig_tail}
+    const {ctype}* __restrict__ u_coarse,
+    {ctype}* __restrict__ u_fine
+) {{
+    __shared__ {ctype} s_t1[{p_t1}];
+    const int tid = threadIdx.x;
+    const int c_loc = tid % {cpb};
+    const int p0 = tid / {cpb};
+    const int cell = blockIdx.x * {cpb} + c_loc;
+    const bool valid = (cell < num_cells);
+    const bool has_c_bc = (coarse_bc_mask != nullptr);
+    const bool has_f_bc = (fine_bc_mask != nullptr);
+
+    for (int comp = 0; comp < {block_size}; ++comp) {{
+        if (valid && p0 < {m_c}) {{
+            #pragma unroll
+            for (int jc = 0; jc < {m_c}; ++jc) {{
+                const int cdof_base = coarse_dofmap[{fc_expr} * num_cells + cell];
+                const int cdof = {c_dof_expr};
+                const {ctype} uc = (has_c_bc && coarse_bc_mask[cdof]) ? {zero} : u_coarse[cdof];
+                s_t1[(jc * {m_c} + p0) * {cpb} + c_loc] = uc;
+            }}
+        }}
+        __syncthreads();
+
+        if (valid) {{
+            {ctype} r_y[{m_c}];
+            #pragma unroll
+            for (int jc = 0; jc < {m_c}; ++jc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int ic = 0; ic < {m_c}; ++ic) {{
+                    acc = {fma_fn}({i0_name}[p0 * {m_c} + ic],
+                                   s_t1[(jc * {m_c} + ic) * {cpb} + c_loc], acc);
+                }}
+                r_y[jc] = acc;
+            }}
+            #pragma unroll
+            for (int jf = 0; jf < {m_f}; ++jf) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int jc = 0; jc < {m_c}; ++jc) {{
+                    acc = {fma_fn}({i1_name}[jf * {m_c} + jc], r_y[jc], acc);
+                }}
+                const int fdof_base = fine_dofmap[{ff_expr} * num_cells + cell];
+                const int fdof = {f_dof_expr};
+                if (!has_f_bc || !fine_bc_mask[fdof]) {{
+                    const {ctype} scale = inv_mult[fdof_base];
+                    if (scale == {one}) {{
+                        u_fine[fdof] = acc;
+                    }} else {{
+                        atomicAdd(&u_fine[fdof], scale * acc);
+                    }}
+                }}
+            }}
+        }}
+{inter_comp_sync}    }}
+}}
+
+extern "C" __global__ void __launch_bounds__({block_threads}, 2)
+cufc_p_restrict_{tag}(
+{sig_tail}
+    const {ctype}* __restrict__ v_fine,
+    {ctype}* __restrict__ v_coarse
+) {{
+    __shared__ {ctype} s_t1[{r_t1}];
+    const int tid = threadIdx.x;
+    const int c_loc = tid % {cpb};
+    const int p0 = tid / {cpb};
+    const int cell = blockIdx.x * {cpb} + c_loc;
+    const bool valid = (cell < num_cells);
+    const bool has_c_bc = (coarse_bc_mask != nullptr);
+    const bool has_f_bc = (fine_bc_mask != nullptr);
+
+    for (int comp = 0; comp < {block_size}; ++comp) {{
+        if (valid) {{
+            {ctype} r_y[{m_c}];
+            #pragma unroll
+            for (int jc = 0; jc < {m_c}; ++jc) r_y[jc] = {zero};
+            #pragma unroll
+            for (int jf = 0; jf < {m_f}; ++jf) {{
+                const int fdof_base = fine_dofmap[{ff_expr} * num_cells + cell];
+                const int fdof = {f_dof_expr};
+                const {ctype} vf = (has_f_bc && fine_bc_mask[fdof])
+                    ? {zero} : (inv_mult[fdof_base] * v_fine[fdof]);
+                #pragma unroll
+                for (int jc = 0; jc < {m_c}; ++jc) {{
+                    r_y[jc] = {fma_fn}({i1_name}[jf * {m_c} + jc], vf, r_y[jc]);
+                }}
+            }}
+            #pragma unroll
+            for (int jc = 0; jc < {m_c}; ++jc) {{
+                s_t1[(jc * {m_f} + p0) * {cpb} + c_loc] = r_y[jc];
+            }}
+        }}
+        __syncthreads();
+
+        if (valid && p0 < {m_c}) {{
+            #pragma unroll
+            for (int jc = 0; jc < {m_c}; ++jc) {{
+                {ctype} acc = {zero};
+                #pragma unroll
+                for (int if_ = 0; if_ < {m_f}; ++if_) {{
+                    acc = {fma_fn}({i0_name}[if_ * {m_c} + p0],
+                                   s_t1[(jc * {m_f} + if_) * {cpb} + c_loc], acc);
+                }}
+                const int cdof_base = coarse_dofmap[{fc_expr} * num_cells + cell];
+                const int cdof = {c_dof_expr};
+                if (!has_c_bc || !coarse_bc_mask[cdof]) {{
+                    atomicAdd(&v_coarse[cdof], acc);
+                }}
+            }}
+        }}
+{inter_comp_sync}    }}
+}}
+"""
+
+    return "\n".join(decls) + "\n" + kernels
+
+
 def _generate_p_transfer_source(
     interp_matrix: npt.NDArray[np.float64],
     block_size: int,
     scalar_type: ScalarTypeName,
     tag: str,
-) -> str:
+    *,
+    tp_data: _TPTransferData | None = None,
+) -> tuple[str, int, int]:
     """Emit spill-free GPU prolongation (P) and exact-adjoint restriction (P^T) kernels.
 
+    Returns ``(cuda_source, block_threads, cells_per_block)``.
     Uses inverse fine-DOF multiplicity ``inv_mult[i] = 1 / count(cells containing i)`` so:
       - ``P u_c`` reproduces ``P_loc u_c`` identically on continuous C0 functions, and
       - ``<P u_c, v_f> == <u_c, P^T v_f>`` holds to machine precision!
     """
+    if tp_data is not None:
+        launch_cfg = _select_tp_launch_config(tp_data, scalar_type)
+        if launch_cfg is not None:
+            block_threads, cpb = launch_cfg
+            src = _generate_tp_p_transfer_source(
+                tp_data, block_size, scalar_type, tag, block_threads, cpb
+            )
+            return src, block_threads, cpb
+
     n_f, n_c = interp_matrix.shape
     ctype = cpp_scalar_type(scalar_type)
+    fma_fn = "fmaf" if scalar_type == "float32" else "fma"
     zero = "0.0f" if scalar_type == "float32" else "0.0"
+    one = "1.0f" if scalar_type == "float32" else "1.0"
     p_decl = emit_constant_array("c_P", interp_matrix, scalar_type)
     if interp_matrix.nbytes > 32768:
         p_decl = p_decl.replace("__constant__ ", "__device__ const ", 1)
 
-    return f"""{p_decl}
+    c_dof_expr = "(cdof_base * " + str(block_size) + " + comp)" if block_size > 1 else "cdof_base"
+    f_dof_expr = "(fdof_base * " + str(block_size) + " + comp)" if block_size > 1 else "fdof_base"
+
+    if n_c <= 10:
+        prolong_body = f"""    for (int comp = 0; comp < {block_size}; ++comp) {{
+        {ctype} uc[{n_c}];
+        #pragma unroll
+        for (int j = 0; j < {n_c}; ++j) {{
+            const int cdof_base = coarse_dofmap[j * num_cells + cell];
+            const int cdof = {c_dof_expr};
+            uc[j] = (has_c_bc && coarse_bc_mask[cdof]) ? {zero} : u_coarse[cdof];
+        }}
+        #pragma unroll
+        for (int i = 0; i < {n_f}; ++i) {{
+            const int fdof_base = fine_dofmap[i * num_cells + cell];
+            const int fdof = {f_dof_expr};
+            if (has_f_bc && fine_bc_mask[fdof]) continue;
+            {ctype} acc = {zero};
+            #pragma unroll
+            for (int j = 0; j < {n_c}; ++j) {{
+                acc = {fma_fn}(c_P[i * {n_c} + j], uc[j], acc);
+            }}
+            const {ctype} scale = inv_mult[fdof_base];
+            if (scale == {one}) {{
+                u_fine[fdof] = acc;
+            }} else {{
+                atomicAdd(&u_fine[fdof], scale * acc);
+            }}
+        }}
+    }}"""
+        restrict_body = f"""    for (int comp = 0; comp < {block_size}; ++comp) {{
+        {ctype} acc[{n_c}];
+        #pragma unroll
+        for (int j = 0; j < {n_c}; ++j) acc[j] = {zero};
+        #pragma unroll
+        for (int i = 0; i < {n_f}; ++i) {{
+            const int fdof_base = fine_dofmap[i * num_cells + cell];
+            const int fdof = {f_dof_expr};
+            const {ctype} vf = (has_f_bc && fine_bc_mask[fdof])
+                ? {zero} : (inv_mult[fdof_base] * v_fine[fdof]);
+            #pragma unroll
+            for (int j = 0; j < {n_c}; ++j) {{
+                acc[j] = {fma_fn}(c_P[i * {n_c} + j], vf, acc[j]);
+            }}
+        }}
+        #pragma unroll
+        for (int j = 0; j < {n_c}; ++j) {{
+            const int cdof_base = coarse_dofmap[j * num_cells + cell];
+            const int cdof = {c_dof_expr};
+            if (!has_c_bc || !coarse_bc_mask[cdof]) {{
+                atomicAdd(&v_coarse[cdof], acc[j]);
+            }}
+        }}
+    }}"""
+    else:
+        prolong_body = f"""    for (int i = 0; i < {n_f}; ++i) {{
+        const int fdof_base = fine_dofmap[i * num_cells + cell];
+        const {ctype} scale = inv_mult[fdof_base];
+        for (int comp = 0; comp < {block_size}; ++comp) {{
+            const int fdof = {f_dof_expr};
+            if (has_f_bc && fine_bc_mask[fdof]) continue;
+            {ctype} acc = {zero};
+            for (int j = 0; j < {n_c}; ++j) {{
+                const int cdof_base = coarse_dofmap[j * num_cells + cell];
+                const int cdof = {c_dof_expr};
+                const {ctype} uc = (has_c_bc && coarse_bc_mask[cdof]) ? {zero} : u_coarse[cdof];
+                acc = {fma_fn}(c_P[i * {n_c} + j], uc, acc);
+            }}
+            if (scale == {one}) {{
+                u_fine[fdof] = acc;
+            }} else {{
+                atomicAdd(&u_fine[fdof], scale * acc);
+            }}
+        }}
+    }}"""
+        restrict_body = f"""    for (int j = 0; j < {n_c}; ++j) {{
+        const int cdof_base = coarse_dofmap[j * num_cells + cell];
+        for (int comp = 0; comp < {block_size}; ++comp) {{
+            const int cdof = {c_dof_expr};
+            if (has_c_bc && coarse_bc_mask[cdof]) continue;
+            {ctype} acc = {zero};
+            for (int i = 0; i < {n_f}; ++i) {{
+                const int fdof_base = fine_dofmap[i * num_cells + cell];
+                const int fdof = {f_dof_expr};
+                const {ctype} vf = (has_f_bc && fine_bc_mask[fdof])
+                    ? {zero} : (inv_mult[fdof_base] * v_fine[fdof]);
+                acc = {fma_fn}(c_P[i * {n_c} + j], vf, acc);
+            }}
+            atomicAdd(&v_coarse[cdof], acc);
+        }}
+    }}"""
+
+    src = f"""{p_decl}
 
 extern "C" __global__ void __launch_bounds__(128, 2)
 cufc_p_prolong_{tag}(
@@ -77,22 +624,7 @@ cufc_p_prolong_{tag}(
     const bool has_c_bc = (coarse_bc_mask != nullptr);
     const bool has_f_bc = (fine_bc_mask != nullptr);
 
-    for (int i = 0; i < {n_f}; ++i) {{
-        const int fdof_base = fine_dofmap[cell * {n_f} + i];
-        const {ctype} scale = inv_mult[fdof_base];
-        for (int comp = 0; comp < {block_size}; ++comp) {{
-            const int fdof = ({block_size} > 1) ? (fdof_base * {block_size} + comp) : fdof_base;
-            if (has_f_bc && fine_bc_mask[fdof]) continue;
-            {ctype} acc = {zero};
-            for (int j = 0; j < {n_c}; ++j) {{
-                const int cdof_base = coarse_dofmap[cell * {n_c} + j];
-                const int cdof = ({block_size} > 1) ? (cdof_base * {block_size} + comp) : cdof_base;
-                const {ctype} uc = (has_c_bc && coarse_bc_mask[cdof]) ? {zero} : u_coarse[cdof];
-                acc = fma(c_P[i * {n_c} + j], uc, acc);
-            }}
-            atomicAdd(&u_fine[fdof], scale * acc);
-        }}
-    }}
+{prolong_body}
 }}
 
 extern "C" __global__ void __launch_bounds__(128, 2)
@@ -111,24 +643,10 @@ cufc_p_restrict_{tag}(
     const bool has_c_bc = (coarse_bc_mask != nullptr);
     const bool has_f_bc = (fine_bc_mask != nullptr);
 
-    for (int j = 0; j < {n_c}; ++j) {{
-        const int cdof_base = coarse_dofmap[cell * {n_c} + j];
-        for (int comp = 0; comp < {block_size}; ++comp) {{
-            const int cdof = ({block_size} > 1) ? (cdof_base * {block_size} + comp) : cdof_base;
-            if (has_c_bc && coarse_bc_mask[cdof]) continue;
-            {ctype} acc = {zero};
-            for (int i = 0; i < {n_f}; ++i) {{
-                const int fdof_base = fine_dofmap[cell * {n_f} + i];
-                const int fdof = ({block_size} > 1) ? (fdof_base * {block_size} + comp) : fdof_base;
-                const {ctype} vf = (has_f_bc && fine_bc_mask[fdof])
-                    ? {zero} : (inv_mult[fdof_base] * v_fine[fdof]);
-                acc = fma(c_P[i * {n_c} + j], vf, acc);
-            }}
-            atomicAdd(&v_coarse[cdof], acc);
-        }}
-    }}
+{restrict_body}
 }}
 """
+    return src, 128, 128
 
 
 class _PTransferContext:
@@ -178,7 +696,15 @@ class PTransferMat:
             )
 
         tag = f"p{be_c.degree}_to_p{be_f.degree}_{be_c.cell_type.name}"
-        src = _generate_p_transfer_source(interp, bs_c, scalar_type, tag)
+        tp_data = _extract_tp_transfer_1d(be_c, be_f, interp)
+        src, block_threads, cells_per_block = _generate_p_transfer_source(
+            interp, bs_c, scalar_type, tag, tp_data=tp_data
+        )
+        self._block_threads = block_threads
+        self._cells_per_block = cells_per_block
+        self._uses_sum_factorization = (
+            tp_data is not None and _select_tp_launch_config(tp_data, scalar_type) is not None
+        )
         self.prolong_kernel = mpi_compile_guard(
             self.comm,
             lambda: compile_cuda_kernel(
@@ -186,8 +712,8 @@ class PTransferMat:
                 f"cufc_p_prolong_{tag}",
                 options=compile_options,
                 device_id=fine_mesh.device_id,
-                block_size=128,
-                warn_on_spills=False,
+                block_size=block_threads,
+                warn_on_spills=True,
             ),
         )
         self.restrict_kernel = mpi_compile_guard(
@@ -197,8 +723,8 @@ class PTransferMat:
                 f"cufc_p_restrict_{tag}",
                 options=compile_options,
                 device_id=fine_mesh.device_id,
-                block_size=128,
-                warn_on_spills=False,
+                block_size=block_threads,
+                warn_on_spills=True,
             ),
         )
 
@@ -260,7 +786,7 @@ class PTransferMat:
             with petsc_vec_buffer(y_vec, "w") as d_y:
                 d_y.fill(0, stream=self._stream)
             return
-        grid = (n_cells + 127) // 128
+        grid = (n_cells + self._cells_per_block - 1) // self._cells_per_block
         c_bc: Any = (
             self.coarse_mesh.d_bc_mask if self.coarse_mesh.d_bc_mask is not None else np.uint64(0)
         )
@@ -272,10 +798,10 @@ class PTransferMat:
             kernel.launch(
                 self._stream,
                 grid,
-                128,
+                self._block_threads,
                 np.int32(n_cells),
-                self.coarse_mesh.get_test_dofmap(DofmapLayout.AOS),
-                self.fine_mesh.get_test_dofmap(DofmapLayout.AOS),
+                self.coarse_mesh.get_test_dofmap(DofmapLayout.SOA),
+                self.fine_mesh.get_test_dofmap(DofmapLayout.SOA),
                 self._d_inv_mult,
                 c_bc,
                 f_bc,

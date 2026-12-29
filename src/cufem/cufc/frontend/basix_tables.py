@@ -199,17 +199,17 @@ def extract_basix_element(
     raise TypeError(f"Unsupported finite element type: {type(element)!r}")
 
 
-def _try_extract_tensor_product(
+def extract_tp_1d_factors(
     be: basix.finite_element.FiniteElement,
-    quadrature: QuadratureRule,
-) -> TensorProductTable | None:
-    """Extract 1D tensor-product basis tables and optional std→TP DOF permutation."""
-    if not quadrature.is_tensor_product or quadrature.points_1d is None:
-        return None
-    if not is_tensor_product_cell(be.cell_type):
-        return None
-    if be.value_size != 1:
-        # Vector-valued non-blocked elements (e.g., RT/Nedelec) need Piola handling.
+) -> tuple[tuple[Any, ...], npt.NDArray[np.int32] | None] | None:
+    """Return ``(factors_1d, dof_permutation)`` for tensor-product scalar Basix elements.
+
+    ``dof_permutation`` maps lexicographic tensor-product DOF indices to ``be``'s native
+    DOF ordering (or ``None`` if ``be`` already uses tensor-product ordering). Returns
+    ``None`` for non-tensor-product cells, non-scalar value sizes, or non-factorizable
+    elements.
+    """
+    if not is_tensor_product_cell(be.cell_type) or be.value_size != 1:
         return None
 
     dim = _cell_tdim(be.cell_type)
@@ -246,7 +246,21 @@ def _try_extract_tensor_product(
     tp_rep = tp_el.get_tensor_product_representation()
     if len(tp_rep) != 1 or len(tp_rep[0]) != dim:
         return None
-    factors_1d = tp_rep[0]
+    return tuple(tp_rep[0]), dof_perm
+
+
+def _try_extract_tensor_product(
+    be: basix.finite_element.FiniteElement,
+    quadrature: QuadratureRule,
+) -> TensorProductTable | None:
+    """Extract 1D tensor-product basis tables and optional std→TP DOF permutation."""
+    if not quadrature.is_tensor_product or quadrature.points_1d is None:
+        return None
+    tp_info = extract_tp_1d_factors(be)
+    if tp_info is None:
+        return None
+    factors_1d, dof_perm = tp_info
+    dim = len(factors_1d)
 
     basis_1d_list: list[npt.NDArray[np.float64]] = []
     deriv_1d_list: list[npt.NDArray[np.float64]] = []
