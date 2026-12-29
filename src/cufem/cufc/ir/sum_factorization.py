@@ -64,6 +64,7 @@ class SumFactSmemLayout:
     total_smem_scalars: int
     total_smem_bytes: int
     min_cell_smem_bytes: int
+    diag_region_scalars: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,10 +132,6 @@ def can_use_sum_factorization(ir: KernelIR) -> bool:
             return False
         test_tp = ir.test_table.tensor_product
         if test_tp is None or test_tp.dim not in (2, 3):
-            return False
-        # 3D hex block_diagonal with large block size (e.g. b >= 4) allocates up to 3*b^2 3D slabs;
-        # fall back to the shared-memory-light cooperative simplex emitter in that regime.
-        if ir.mode == "block_diagonal" and test_tp.dim == 3 and ir.test_table.block_size > 3:
             return False
         # Require isotropic 1D quadrature count across axes
         if len(set(test_tp.num_q1d)) != 1 or len(set(test_tp.num_dofs_1d)) != 1:
@@ -228,6 +225,21 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     )
 
 
+def compute_3d_diag_smem_scalars(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int]:
+    """Return ``(s_y_scalars, s_out_q_scalars, diag_region_scalars)`` for 3D diagonal kernels."""
+    n_active_out = len({t.component for t in ir.diagonal_terms})
+    n_unique_roots = len(dict.fromkeys(ir.output_roots))
+    s_y_scalars = n_active_out * (sf.p1d_test**3)
+    s_out_q_scalars = n_unique_roots * (sf.q1d**2)
+    needs_u_tmp = any(
+        (not ce.is_cell_constant) and (not ce.is_collocated_identity) for ce in sf.coeff_plans
+    )
+    slab_scalars = sf.m1d * sf.m1d * sf.pad_m1d
+    base = s_y_scalars + s_out_q_scalars
+    diag_region_scalars = max(base, slab_scalars) if needs_u_tmp else base
+    return s_y_scalars, s_out_q_scalars, diag_region_scalars
+
+
 def count_3d_sumfact_slabs(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int]:
     """Return ``(n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs)`` for a 3D hex kernel."""
     n_coeff_slabs = sum(
@@ -241,19 +253,8 @@ def count_3d_sumfact_slabs(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int
     if ir.mode in ("scalar", "qdata_setup"):
         n_out_slabs = 0
     elif sf.is_diagonal:
-        assert ir.test_table is not None
-        bs_test = ir.test_table.block_size
-        out_bs = (bs_test * bs_test) if ir.mode == "block_diagonal" else bs_test
-        n_out_slabs = sum(
-            len(
-                {
-                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 2)
-                    for t in ir.diagonal_terms
-                    if t.component == comp
-                }
-            )
-            for comp in range(out_bs)
-        )
+        # 3D diagonal kernels stage compact (s_y, s_out_q) buffers instead of full 3D slabs.
+        return n_coeff_slabs, 0, 0
     else:
         assert ir.test_table is not None
         bs_test = ir.test_table.block_size
@@ -290,6 +291,7 @@ def compute_sumfact_smem(
         n_coeff_slabs = 0
         n_out_slabs = 0
         n_extra_utmp_slabs = 0
+        diag_region_scalars = 0
         fixed_scalars = coord_scalars
         max_fwd_bs = max(
             (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
@@ -298,8 +300,11 @@ def compute_sumfact_smem(
     else:
         slab_scalars = m1 * m1 * pad_m1
         n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs = count_3d_sumfact_slabs(ir, sf)
+        diag_region_scalars = compute_3d_diag_smem_scalars(ir, sf)[2] if sf.is_diagonal else 0
         fixed_scalars = (
-            coord_scalars + (n_coeff_slabs + n_out_slabs + n_extra_utmp_slabs) * slab_scalars
+            coord_scalars
+            + (n_coeff_slabs + n_out_slabs + n_extra_utmp_slabs) * slab_scalars
+            + diag_region_scalars
         )
         max_fwd_bs = max(
             (
@@ -352,6 +357,7 @@ def compute_sumfact_smem(
         total_smem_scalars=total_smem_scalars,
         total_smem_bytes=total_smem_scalars * scalar_bytes,
         min_cell_smem_bytes=base_cell_smem_bytes,
+        diag_region_scalars=diag_region_scalars,
     )
 
 

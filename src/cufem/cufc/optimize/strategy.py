@@ -11,6 +11,7 @@ from cufem.cufc.ir.sum_factorization import (
     STATIC_SMEM_LIMIT_BYTES,
     SumFactPlan,
     compute_sumfact_smem,
+    diag_table_for_axis,
     needs_geometry,
     plan_sum_factorization,
 )
@@ -375,10 +376,13 @@ def _build_and_score_sumfact_candidate(
         max_regs_32bit=max_regs_32bit,
         baseline_regs_32bit=baseline_regs,
     )
-    bdiag_regs = len(kernel_ir.diagonal_terms) if kernel_ir.mode == "block_diagonal" else 0
-    est_regs_sf = baseline_regs + rps * (
-        gdim * gdim + out_bs + bdiag_regs + dag_sched_sf.peak_live_scalars
-    )
+    if dim == 3 and is_diag:
+        est_regs_sf = baseline_regs + rps * (gdim * gdim + dag_sched_sf.peak_live_scalars)
+    else:
+        bdiag_regs = len(kernel_ir.diagonal_terms) if kernel_ir.mode == "block_diagonal" else 0
+        est_regs_sf = baseline_regs + rps * (
+            gdim * gdim + out_bs + bdiag_regs + dag_sched_sf.peak_live_scalars
+        )
     occ_sf = _estimate_occupancy(est_regs_sf, sf_threads, shared_bytes, device_info)
     eta_lanes_sf = 0.7 * eta_q + 0.3 * eta_d
 
@@ -395,19 +399,29 @@ def _build_and_score_sumfact_candidate(
     # Account for batched __syncthreads() barriers in shared-memory sum-factorization
     # (DG0 cell-constant coefficients are loaded directly into registers with 0 barriers).
     n_fwd_batches = sum(math.ceil(ce.num_components / batch_size) for ce in non_dg0_coeffs)
-    n_adj_batches = (
-        0
-        if is_no_test
-        else (
-            len(kernel_ir.diagonal_terms)
-            if is_diag
-            else math.ceil(out_bs / batch_size)
+    if is_no_test:
+        n_adj_barriers = 0
+    elif is_diag and dim == 3:
+        n_diag_groups = len(
+            {
+                (
+                    t.node_id,
+                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 0),
+                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 1),
+                )
+                for t in kernel_ir.diagonal_terms
+            }
         )
-    )
+        n_adj_barriers = 1 + 2 * n_diag_groups
+    else:
+        n_adj_batches = (
+            len(kernel_ir.diagonal_terms) if is_diag else math.ceil(out_bs / batch_size)
+        )
+        n_adj_barriers = 3 * n_adj_batches
     n_barriers = (
         (1 if (needs_coords and n_fwd_batches == 0) else 0)
         + 3 * n_fwd_batches
-        + 3 * n_adj_batches
+        + n_adj_barriers
     )
     barrier_eff = 1.0 / (1.0 + 0.06 * n_barriers)
     score_sf = (
