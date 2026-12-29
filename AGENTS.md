@@ -2,6 +2,8 @@
 
 This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-resident, matrix-free finite element library powered by its internal CUDA Form Compiler (**`cufem.cufc`**).
 
+> **Mission & Non-Goals (see `README.md`):** Match or exceed frontier matrix-free GPU FEM throughput and multi-GPU scalability with a Python-native, UFL-driven API using DOLFINx (`0.12+`) as the optional frontend. Stay pure Python + NVRTC by default, and keep out of scope: GPU mesh generation/I/O, hanging-node AMR/constraint graphs, and general high-order GPU sparse matrix assembly.
+
 ---
 
 ## 1. Architecture & Codebase Invariants

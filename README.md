@@ -2,6 +2,17 @@
 
 **cufem** is a GPU-resident, matrix-free finite element library powered by its internal CUDA Form Compiler (**`cufem.cufc`**), translating [UFL](https://github.com/FEniCS/ufl) variational forms into register-aware, GPU-optimized CUDA kernels for **PETSc (`VECCUDA`)**.
 
+## Mission, Scope & Non-Goals
+
+**Mission:** Build a Python-native, UFL-driven GPU finite element library that pairs DOLFINx's variational ergonomics with frontier matrix-free GPU throughput and multi-GPU scalability—matching or exceeding C++/CUDA libraries (`libCEED`, `deal.II`, `MFEM`, `NekRS`) on target workloads while keeping both the user API and codebase dramatically simpler.
+
+- **Architecture split:** DOLFINx (`0.12+`) serves as the optional first-class frontend for meshes, MPI partitioning, function spaces, UFL forms, BCs, and I/O; **`cufem`** executes form compilation, matrix-free operators, preconditioning, and linear/nonlinear/transient solves natively on GPUs.
+- **Core scope:**
+  - *Tier 1 (production core):* Matrix-free Lagrange and DG operators on simplices and tensor-product cells (straight & curved), subdomain/facet integrals (`dx`/`ds`/`dS`), coupled mixed/block systems, nonlinear (`SNES`) and transient (`TS`) solvers, GPU preconditioners (`BlockJacobiPC`, `PMultigrid`, `PCFIELDSPLIT`), and multi-GPU MPI.
+  - *Tier 2 (planned FEM breadth):* Mixed-precision preconditioning, multi-field `BlockTSProblem`, Piola-mapped $H(\text{div})$/$H(\text{curl})$ elements, complex scalars, and periodic/MPC constraints.
+- **Explicit non-goals:** GPU mesh generation or file I/O, hanging-node AMR / constraint graphs, and general high-order GPU sparse matrix assembly (sparse `MATAIJ` assembly is strictly reserved for low-order coarse grids or small preconditioner blocks).
+- **Performance discipline:** Stay pure Python + NVRTC by default; consider a small optional compiled C callback shim only if GPU strong-scaling benchmarks show Python callback latency is the limiting bottleneck.
+
 ## Key Features
 
 - **Register-Aware UFL → CUDA Compilation (`cufem.cufc`)**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, geometric quantities `CellDiameter`/`CellVolume`/`FacetArea`/`Circumradius`/`MinCellEdgeLength`/`MaxCellEdgeLength`, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills and opt-in automatic Jacobian linearization caching (`cache_jacobian_data=True`).
