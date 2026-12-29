@@ -1,6 +1,6 @@
 # UFL Internals and Symbolic Transformations for Matrix-Free GPU FEM
 
-This document explains how the **Unified Form Language (UFL)** represents variational forms, what preprocessing algorithms it already provides for form compilers, and how `cufc` should leverage UFL's symbolic transformations (`ufl.action`, `ufl.derivative`, `ufl.adjoint`, `compute_form_data`, etc.) for matrix-free GPU-resident solves.
+This document explains how the **Unified Form Language (UFL)** represents variational forms, what preprocessing algorithms it provides, and how `cufem.cufc` leverages UFL's symbolic transformations (`ufl.action`, `ufl.derivative`, `ufl.adjoint`, `compute_form_data`, etc.) for matrix-free GPU-resident solves.
 
 ---
 
@@ -109,7 +109,7 @@ A major optimization enabled by inspecting the preprocessed UFL graph is recogni
    - UFL/Basix tells us whether the mesh coordinate element is degree 1 on a simplex (strictly affine: $J$ is constant across all quadrature points in the cell!) vs. bilinear/trilinear hex or curved high-order geometry ($J(\hat{x}_q)$ varies per quadrature point).
    - For affine cells, `J_inv` and `detJ` are **piecewise** (computed once per cell, held in shared memory or 10 registers, not recomputed per quadrature point!).
 2. **Precomputable Quadrature-Point Coefficients (libCEED-style $Q$-data)**:
-   - For linear PDEs solved over 50–500 Krylov iterations (or a Newton step where $J(u_k)$ is solved over 20–100 Krylov iterations), any part of the UFL integrand that depends *only* on geometry, constants, and frozen coefficients $u_k$ (and **not** on the matrix-free input vector `x`) can optionally be **precomputed once at quadrature points** and streamed during `MatMult`.
+   - For linear PDEs solved over 50–500 Krylov iterations (or a Newton step where $J(u_k)$ is solved over 20–100 Krylov iterations), `cache_jacobian_data=True` (`cufem.cufc.ir.qdata_split`) automatically computes an exact Edmonds–Karp min-vertex-cut separating frozen-coefficient subexpressions from the action coefficient `x`, caches them once per quadrature point, and streams them during `MatMult`.
    - Tradeoff: On GPUs, streaming precomputed $Q$-data (e.g., a symmetric $3 \times 3$ tensor = 6 doubles/qpoint) vs. recomputing from coordinates is a classic bandwidth-vs-compute tradeoff that depends on polynomial degree $p$, coordinate degree $p_g$, and complexity of the constitutive law (e.g., hyperelasticity / Neo-Hookean tangent strongly favors precomputing $Q$-data or caching state at quadrature points!).
    - Because UFL explicitly distinguishes `x` (the action coefficient) from frozen coefficients and geometry, `cufc` can **automatically detect** which subexpressions of the DAG are invariant across `MatMult` calls!
 
@@ -123,3 +123,4 @@ A major optimization enabled by inspecting the preprocessed UFL graph is recogni
 4. **Conditionals (`ufl.conditional`) and math intrinsics (`sin`, `exp`, `sqrt`, `abs`, `pow`)**: Must map cleanly to CUDA device math (`sqrt`, `rsqrt`, `fma`, `pow`, ternary `?:` to avoid warp divergence where possible).
 5. **Complex-valued forms**: UFL supports `ufl.conj` / complex scalars; `cufc` should target real FP64 and FP32 first, with a clean scalar-type abstraction (`double` / `float` / `cuDoubleComplex`) for future complex support.
 6. **Reciprocal CSE safe range**: `ScalarGraph.op` lowers `a / b` to `a * (1.0 / b)` so repeated divisions share one reciprocal. Literal `1.0 / c` is constant-folded only when `c` is normal and finite in the target precision; scale subnormal or extreme denominators near `1e-308`/`1e308` (FP64) or `1e-38`/`1e38` (FP32) to avoid overflow or underflow in `1.0 / b`.
+7. **First-order spatial derivative scope**: `cufem.cufc` currently lowers first-order spatial derivatives (`grad`, `div`, `curl`) only. Second-order spatial derivatives (such as `div(grad(u))`) are not lowered and raise `NotImplementedError` in `graph.py`; integrate by parts or rewrite in mixed form (see [mixed_biharmonic.py](../examples/mixed_biharmonic.py) and [supg_convection_diffusion.py](../examples/supg_convection_diffusion.py)).

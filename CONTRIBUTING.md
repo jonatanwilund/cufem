@@ -27,13 +27,13 @@ Configure disk caching via `CUFEM_CACHE_DIR` (defaults to `$XDG_CACHE_HOME/cufem
    - `feat/<short-name>`, `fix/<short-name>`, `docs/<short-name>`, `refactor/<short-name>`.
 3. Use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
 4. Open a Pull Request against `main`, complete the PR checklist, and squash- or rebase-merge once checks pass.
-5. Tag releases with annotated SemVer tags (e.g., `v0.4.0`) and keep `version` synchronized across `pyproject.toml`, `src/cufem/__init__.py`, `CITATION.cff`, `README.md`, and `uv.lock`.
+5. Tag releases with annotated SemVer tags (e.g., `v0.4.0`) and keep `version` synchronized across `pyproject.toml`, `src/cufem/__init__.py`, `CITATION.cff`, and `uv.lock`.
 
 ---
 
 ## 3. Core Design Principles
 
-- **Strict acyclic layering**: `cufem.cufc` must have zero upward imports from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or `cufem.dolfinx`.
+- **Strict acyclic 5-layer DAG**: `cufc` → `runtime` → `profiling` → `petsc` → `dolfinx` (enforced in CI): lower layers must never import from higher layers, `cufc`/`runtime`/`profiling` must never import `petsc4py` or `dolfinx`, and `petsc` must never import `dolfinx`.
 - **General-purpose FEM abstractions**: Library additions should work broadly across FEM problems rather than adding problem-specific helpers. Keep the codebase lean without unused shims or aliases.
 - **GPU-resident PETSc contract**: Avoid `vec.getArray()` and unintended host–device copies on hot paths; use zero-copy `VECCUDA` handles (`getCUDAHandle("r"|"w"|"rw")`) and read-only `"r"` handles in `TS` inspection callbacks.
 - **Register-pressure discipline**: Target `0 B` local-memory spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`, noting NVIDIA's fixed 40 B `libdevice` stack frame for FP64 `sin`/`cos`/`tan`).

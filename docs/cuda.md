@@ -38,15 +38,16 @@ Why register spilling happens in CPU-style FEM kernels (like FFCx) and how `cufc
    - To maintain 50% occupancy (1,024 threads/SM), each thread gets **≤ 64 32-bit registers** (32 FP64 `double`s). Crossing a register threshold (e.g., 64 → 68 or 128 → 136) causes a discrete occupancy cliff; exceeding 255 forces spilling to local memory.
 2. **Implemented Protections in `cufc`**:
    - **Zero dynamically indexed thread-local arrays**: Indexed element/quadrature staging always lives in `__shared__` memory; register-only `ONE_THREAD_PER_CELL` unrolls all local DOF/coord variables into explicit scalar registers.
-   - **Register-budget-aware DAG scheduler & rematerialization** ([register_model.py](../src/cufc/optimize/register_model.py)): Tracks live scalar ranges across the quadrature-point physics DAG and rematerializes cheap intermediates instead of hoarding them across high-pressure regions.
+   - **Register-budget-aware DAG scheduler & rematerialization** ([register_model.py](../src/cufem/cufc/optimize/register_model.py)): Tracks live scalar ranges across the quadrature-point physics DAG and rematerializes cheap intermediates instead of hoarding them across high-pressure regions.
    - **Explicit `__launch_bounds__(threads_per_block, min_blocks_per_sm)`** emitted on every kernel.
-   - **Post-JIT driver introspection** ([introspection.py](../src/cufc/jit/introspection.py)): Queries `CU_FUNC_ATTRIBUTE_NUM_REGS`, `LOCAL_SIZE_BYTES`, `SHARED_SIZE_BYTES`, and theoretical occupancy immediately after NVRTC compilation and warns (or rejects candidates during auto-tuning) on any spill (`LOCAL_SIZE_BYTES > 0`).
+   - **Post-JIT driver introspection** ([introspection.py](../src/cufem/cufc/jit/introspection.py)): Queries `CU_FUNC_ATTRIBUTE_NUM_REGS`, `LOCAL_SIZE_BYTES`, `SHARED_SIZE_BYTES`, and theoretical occupancy immediately after NVRTC compilation and warns (or rejects candidates during auto-tuning) on any spill (`LOCAL_SIZE_BYTES > 0`, noting NVIDIA's fixed 40 B `libdevice` frame for FP64 `sin`/`cos`/`tan`).
+   - **Zero-spill specialized kernels**: `BlockJacobiPC` inverts $b \times b$ nodal blocks in `__shared__` memory via Gauss–Jordan (`0 B` spills); `PTransferMat` uses cooperative sum-factorized SoA `P`/`R` kernels on 2D quads and 3D hexes (`0 B` spills); and 3D `block_diagonal` assembly eagerly sinks unique quadrature-point roots into compact `s_out_q` and accumulates on-the-fly into thread-private `s_y` (`0 B` spills across `Q2`/`Q3` `bs=3` & `bs=5`, including `Q3` `bs=3` Neo-Hookean, without hitting CUDA's 64 KB `__constant__` limit).
 
 ---
 
 ## 4. Implemented Execution Strategies (`ExecutionStrategy`)
 
-No single thread-to-cell mapping is optimal for every cell type, degree, and PDE system. `cufc` implements **five strategies** in [strategy.py](../src/cufc/optimize/strategy.py), [kernel_simplex.py](../src/cufc/codegen/kernel_simplex.py), and [kernel_tensor.py](../src/cufc/codegen/kernel_tensor.py):
+No single thread-to-cell mapping is optimal for every cell type, degree, and PDE system. `cufc` implements **five strategies** in [strategy.py](../src/cufem/cufc/optimize/strategy.py), [kernel_simplex.py](../src/cufem/cufc/codegen/kernel_simplex.py), and [kernel_tensor.py](../src/cufem/cufc/codegen/kernel_tensor.py):
 
 | `ExecutionStrategy` | Dofmap Layout | Codegen Module | Target Regime |
 | --- | --- | --- | --- |
@@ -67,9 +68,9 @@ No single thread-to-cell mapping is optimal for every cell type, degree, and PDE
 1. **Full Kernel Fusion ($G^T B^T D B G$ in one launch)**: Eliminates global E-vector/Q-vector traffic and intermediate kernel launches.
 2. **Hardware `atomicAdd` for CG + Non-Atomic Scatter for DG**: Preserves mesh locality (Hilbert/Morton ordering) without graph-coloring overhead; DG test spaces emit direct stores.
 3. **Strategy-Matched Coalesced Dofmaps**: `MeshGPU` lazily uploads SoA dofmaps for `ONE_THREAD_PER_CELL` and AoS dofmaps for cooperative/sum-factorized kernels.
-4. **Bank-Conflict Padding**: Automatically pads even inner shared-memory dimensions by `+1` (`s[m1][m1 + 1]`).
+4. **Bank-Conflict Padding & 48 KB Static Shared-Memory Guard**: Automatically pads even inner shared-memory dimensions by `+1` (`s[m1][m1 + 1]`). `compute_sumfact_smem` (shared between `strategy.py` and `kernel_tensor.py`) enforces `STATIC_SMEM_LIMIT_BYTES = 49152` (48 KB); 3D high-order `diagonal`/`block_diagonal` forms stage compact `(s_y, s_out_q)` buffers (`compute_3d_diag_smem_scalars`) so `bs > 3` stays well within limits, and forms that still exceed 48 KB at `cells_per_block=1` automatically fall back to direct/cooperative kernels.
 5. **DG0 Cell-Constant Fast Path & Batched Sum-Factorization**: Value-only DG0 (`P = 1`, basis `= 1`) coefficients bypass shared-memory staging, 1D constant tables, 3D slabs, and barriers entirely (loaded straight into registers in both tensor-product and cooperative simplex kernels). Multi-component quad/hex fields fuse `coeff_dofmap` loads once per node and batch components across shared-memory scratch slices (without shrinking `cells_per_block`) to slash `__syncthreads()` barriers by ~4× on 4-component systems.
-6. **CUDA Streams & CUDA Graphs**: All launches accept a `cuda.core.Stream` matching PETSc's stream; `CapturedOperatorGraph` ([cuda_graph.py](../src/cufem/runtime/cuda_graph.py)) captures multi-stage (`dx` + `ds` + BC) operators for single-launch CUDA Graph replay.
+6. **CUDA Streams & Standalone CUDA Graphs**: All launches accept a `cuda.core.Stream` matching PETSc's stream; `CapturedOperatorGraph` ([cuda_graph.py](../src/cufem/runtime/cuda_graph.py)) provides standalone CUDA Graph replay for multi-stage (`dx` + `ds` + BC) operators (not wired into active `cufem.petsc` MPI hot paths).
 7. **Non-Affine & Curved Geometry**: Both `kernel_tensor.py` (1D-factorized isoparametric geometry) and `kernel_simplex.py` / `cuda_emitter.py` (unrolled per-qpoint Jacobians) handle arbitrary distorted/curved elements cleanly.
 8. **Opt-In Jacobian Linearization Caching (`cache_jacobian_data=True`)**: For nonlinear/variable-coefficient cell `action` operators (e.g., high-order Euler or hyperelasticity Newton–Krylov Jacobians), `cufem.cufc.ir.qdata_split` computes an exact Edmonds–Karp minimum-cardinality vertex cut on the frozen-coefficient sub-DAG (strictly excluding action-dependent and boolean comparison nodes, leaving straight-sided mesh geometry on-the-fly). It emits a lean `qdata_setup` kernel writing only the minimal scalar slots per quadrature point (`CELL_SOA` for `ONE_THREAD_PER_CELL`, `QPOINT_SOA` for cooperative/sum-factorized kernels) and a slim `action` kernel reading those slots via `QDATA_LOAD` — shrinking register pressure and allowing high-order simplices to drop from cooperative sub-warp back to zero-barrier `ONE_THREAD_PER_CELL`.
 
@@ -78,6 +79,6 @@ No single thread-to-cell mapping is optimal for every cell type, degree, and PDE
 ## 6. Python-to-CUDA JIT Stack
 
 `cufem.cufc` uses NVIDIA's official **`cuda.core` + `cuda.bindings`** stack ([nvrtc_backend.py](../src/cufem/cufc/jit/nvrtc_backend.py)):
-- Emits zero-dependency CUDA C++ compiled in-process via NVRTC (supports both CUDA 12 via `uv sync --extra cu12` and CUDA 13 via `uv sync --extra cu13`).
-- Caches compiled cubins atomically on disk under `$CUFEM_CACHE_DIR` (default `~/.cache/cufem`).
+- Emits zero-dependency CUDA C++ compiled in-process via NVRTC (supports both CUDA 12 via `uv sync --extra cu12 --inexact` and CUDA 13 via `uv sync --extra cu13 --inexact`).
+- Caches compiled cubins atomically on disk under `$CUFEM_CACHE_DIR` (default `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`): SHA-256 keys include NVRTC/CUDA toolkit version, explicit `cache_dir` is honored without memory-cache bypass, `KernelStats` re-inspects when `(block_size, dynamic_shared_bytes)` differs, and corrupt `.cubin` files automatically trigger recompile and atomic overwrite.
 - Exposes exact driver attributes (`NUM_REGS`, `LOCAL_SIZE_BYTES`, `SHARED_SIZE_BYTES`, occupancy) immediately after compilation.

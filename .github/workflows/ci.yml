@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   cpu-checks:
     name: Lint, Type Check, Layering & CPU Unit Tests
@@ -21,8 +24,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+      - name: Set up Python (.python-version)
+        run: uv python install
 
       - name: Install base and dev dependencies
         run: uv sync --locked
@@ -33,37 +36,57 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy src
 
-      - name: Check acyclic cufem.cufc layering
+      - name: Check acyclic 5-layer package DAG
         run: |
           uv run python -c "
           import ast, pathlib
-          forbidden = ('cufem.runtime', 'cufem.profiling', 'cufem.petsc', 'cufem.dolfinx', 'petsc4py', 'dolfinx')
+          layers = ['cufc', 'runtime', 'profiling', 'petsc', 'dolfinx']
+          rank = {name: i for i, name in enumerate(layers)}
+          extra_forbidden = {
+              'cufc': ('petsc4py', 'dolfinx'),
+              'runtime': ('petsc4py', 'dolfinx'),
+              'profiling': ('petsc4py', 'dolfinx'),
+              'petsc': ('dolfinx',),
+              'dolfinx': (),
+          }
           bad = []
-          for p in sorted(pathlib.Path('src/cufem/cufc').rglob('*.py')):
-              tree = ast.parse(p.read_text(), filename=str(p))
-              for node in ast.walk(tree):
-                  mods = []
-                  if isinstance(node, ast.Import):
-                      mods = [a.name for a in node.names]
-                  elif isinstance(node, ast.ImportFrom) and node.module:
-                      mods = [node.module]
-                  for m in mods:
-                      if any(m == f or m.startswith(f + '.') for f in forbidden):
-                          bad.append((str(p), node.lineno, m))
-          assert not bad, f'Forbidden upward imports in cufem.cufc: {bad}'
-          print('Acyclic layering check passed.')
+          for layer in layers:
+              for p in sorted(pathlib.Path(f'src/cufem/{layer}').rglob('*.py')):
+                  tree = ast.parse(p.read_text(), filename=str(p))
+                  for node in ast.walk(tree):
+                      mods = []
+                      if isinstance(node, ast.Import):
+                          mods = [a.name for a in node.names]
+                      elif isinstance(node, ast.ImportFrom) and node.module:
+                          mods = [node.module]
+                      for m in mods:
+                          for other, r in rank.items():
+                              if r > rank[layer] and (m == f'cufem.{other}' or m.startswith(f'cufem.{other}.')):
+                                  bad.append((str(p), node.lineno, m))
+                          for ef in extra_forbidden[layer]:
+                              if m == ef or m.startswith(ef + '.'):
+                                  bad.append((str(p), node.lineno, m))
+          assert not bad, f'Layering DAG violations: {bad}'
+          print('Acyclic 5-layer DAG check passed.')
           "
 
-      - name: Check Python syntax (src, tests, benchmarks, examples)
+      - name: Check version parity (pyproject.toml, __init__.py, CITATION.cff)
         run: |
           uv run python -c "
-          import ast, pathlib
-          count = 0
-          for root in ('src', 'tests', 'benchmarks', 'examples'):
-              for p in sorted(pathlib.Path(root).rglob('*.py')):
-                  ast.parse(p.read_text(), filename=str(p))
-                  count += 1
-          print(f'Syntax check passed for {count} files.')
+          import pathlib, re, tomllib
+          v_pyproject = tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version']
+          init_txt = pathlib.Path('src/cufem/__init__.py').read_text()
+          m_init = re.search(r'__version__\s*=\s*\"([^\"]+)\"', init_txt)
+          assert m_init, 'Missing __version__ in src/cufem/__init__.py'
+          v_init = m_init.group(1)
+          cit_txt = pathlib.Path('CITATION.cff').read_text()
+          m_cit = re.search(r'^version:\s*\"?([^\s\"]+)\"?', cit_txt, re.M)
+          assert m_cit, 'Missing version in CITATION.cff'
+          v_cit = m_cit.group(1)
+          assert v_pyproject == v_init == v_cit, (
+              f'Version mismatch: pyproject={v_pyproject}, __init__={v_init}, CITATION={v_cit}'
+          )
+          print(f'Version parity check passed: {v_pyproject}')
           "
 
       - name: Run CPU-only unit tests

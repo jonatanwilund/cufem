@@ -20,9 +20,9 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
      ▲
   cufem.dolfinx (optional adapter layer)
   ```
-  - **`cufem.cufc` MUST have zero upward imports** from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or adapters.
+  - **Strict 5-layer DAG** (enforced in CI): lower layers must never import from higher layers, `cufc`/`runtime`/`profiling` must never import `petsc4py` or `dolfinx`, and `petsc` must never import `dolfinx`.
 - **Keep the codebase lean**: Do not add legacy aliases, compatibility shims, or unused fallback paths unless explicitly requested. Keep library additions general-purpose FEM abstractions rather than problem-specific helpers.
-- **Reuse shared `petsc/` helpers**: Put shared solver-wrapper glue in internal `petsc/` helpers (`_constants.py`, `_bc.py`, `_halo.py`) and reuse `BoundOperator` rather than duplicating it across `MatShell`/`SNESProblem`/`TSProblem`/`BlockSNESProblem`.
+- **Reuse shared `petsc/` helpers**: Put shared solver-wrapper glue in internal `petsc/` helpers (`_constants.py`, `_bc.py`, `_halo.py`) and reuse `BoundOperator` (`cufem.runtime`) rather than duplicating it across `MatShell`/`SNESProblem`/`TSProblem`/`BlockSNESProblem`.
 - **Thin `dolfinx/` boundary**: Keep `cufem.dolfinx` as thin translation glue; setup-time CPU assembly (e.g., `assemble_coarse_matrix`) is allowed only outside `KSP`/`SNES`/`TS` hot paths.
 - **Standalone `examples/`**: Keep `examples/*.py` self-contained single-file scripts — do not extract `examples/_common.py` or move CLI/comparison harness code into `src/cufem/`.
 - **GPU-resident contract**:

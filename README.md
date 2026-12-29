@@ -28,18 +28,19 @@
   - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P_form`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
   - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with optional `P_form`/`p_shell`, `set_nullspace()`/`set_near_nullspace()`, and MPI-collective GPU `lift_rhs`)
-  - `PMultigrid` (scalable $p$-multigrid with optional `MATAIJCUSPARSE` + `PCGAMG` coarse solves, `BlockJacobiPC` smoothers, non-SPD `FGMRES`/`GMRES`, `fine_shell` reuse, and `PCFIELDSPLIT` integration) & `CapturedOperatorGraph` (CUDA Graphs)
+  - `PMultigrid` (scalable $p$-multigrid with sum-factorized SoA `PTransferMat`, optional `MATAIJCUSPARSE` + `PCGAMG` coarse solves, `BlockJacobiPC` smoothers, non-SPD `FGMRES`/`GMRES`, `fine_shell` reuse, and `PCFIELDSPLIT` integration)
+- **Standalone CUDA Graph Replay (`cufem.runtime`)**: `CapturedOperatorGraph` records multi-stage operators for single-launch CUDA Graph replay (standalone runtime primitive, not wired into active `cufem.petsc` MPI hot paths).
 
 ## Installation (`uv`)
 
 Choose the CUDA extra matching your NVIDIA driver / CUDA major version (`cu12` or `cu13`):
 
 ```bash
-# CUDA 12
-uv sync --extra cu12
+# CUDA 12 (--inexact preserves locally built CUDA-enabled petsc4py)
+uv sync --extra cu12 --inexact
 
 # CUDA 13
-uv sync --extra cu13
+uv sync --extra cu13 --inexact
 ```
 
 To link against a local CUDA-enabled PETSc installation:
@@ -90,6 +91,7 @@ a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
 op = compile_form(a, mode="action")
 
 # Rank-0 scalar functionals (energy, L2/H1 norms, fluxes, multi-integral dx + ds + dS)
+w = ufl.Coefficient(V)
 J_op = compile_form((ufl.inner(ufl.grad(w), ufl.grad(w)) + w * w) * ufl.dx, mode="scalar")
 # energy = J_op.scalar_numpy(mesh, coeff_arrays={0: w_arr})  # or coeff_buffers={0: d_w}
 
@@ -185,14 +187,13 @@ compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
 
 ## Citing
 
-If you use `cufem` in your research, please cite it using [CITATION.cff](CITATION.cff) or the following BibTeX entry:
+If you use `cufem` in your research, please cite it using [CITATION.cff](CITATION.cff) (authoritative release version metadata) or the following BibTeX entry:
 
 ```bibtex
 @software{wilund_cufem,
   author  = {Wilund, Jonatan},
   title   = {cufem: GPU-resident matrix-free finite element library powered by the cufc CUDA Form Compiler},
   url     = {https://github.com/jonatanwilund/cufem},
-  version = {0.4.8},
   year    = {2026}
 }
 ```
