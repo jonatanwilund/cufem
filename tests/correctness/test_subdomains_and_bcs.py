@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix.ufl
 import numpy as np
 import numpy.typing as npt
@@ -70,7 +68,7 @@ def _tagged_box_exterior_facets(
     return {k: np.array(v, dtype=np.int32) for k, v in tags.items()}
 
 
-def test_subdomain_validation_and_empty_subdomain(tmp_path: Path) -> None:
+def test_subdomain_validation_and_empty_subdomain() -> None:
     """Unregistered subdomain tags raise ValueError; empty registered tags cleanly skip."""
     coords, cells = _box_triangles(4, 4)
     el_m = basix.ufl.element("Lagrange", "triangle", 1, shape=(2,))
@@ -78,7 +76,7 @@ def test_subdomain_validation_and_empty_subdomain(tmp_path: Path) -> None:
     dom = ufl.Mesh(el_m)
     V = ufl.FunctionSpace(dom, el_u)
     u = ufl.Coefficient(V)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     op_cell = compile_form(u * ufl.dx(5), mode="scalar", compile_options=opts)
     op_ext = compile_form(u * ufl.ds(7), mode="scalar", compile_options=opts)
@@ -114,7 +112,6 @@ def test_subdomain_validation_and_empty_subdomain(tmp_path: Path) -> None:
 def test_cell_subdomains_all_strategies_and_additive_semantics(
     cell_name: str,
     strategy: ExecutionStrategy,
-    tmp_path: Path,
 ) -> None:
     """Verify dx(1), dx(2), dx((1, 2)), and additive dx + 2*dx(1) across all 5 strategies."""
     if cell_name == "triangle":
@@ -157,7 +154,7 @@ def test_cell_subdomains_all_strategies_and_additive_semantics(
     j_add = ufl.as_ufl(1.0) * dx_all + ufl.as_ufl(2.0) * dx_1
     j_coeff = (w * w) * dx_1
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_add = compile_form(a_additive, mode="action", strategy=strategy, compile_options=opts)
     op_disj = compile_form(a_disjoint, mode="action", strategy=strategy, compile_options=opts)
     op_tup = compile_form(a_tuple, mode="action", strategy=strategy, compile_options=opts)
@@ -224,7 +221,7 @@ def test_cell_subdomains_all_strategies_and_additive_semantics(
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_facet_subdomains_exterior_and_interior(cell_name: str, tmp_path: Path) -> None:
+def test_facet_subdomains_exterior_and_interior(cell_name: str) -> None:
     """Verify per-wall ds(k), tuple ds((1, 3)), and midline interior interface dS(1)."""
     lx, ly = 2.0, 1.5
     coords, cells = (
@@ -259,7 +256,7 @@ def test_facet_subdomains_exterior_and_interior(cell_name: str, tmp_path: Path) 
     n = ufl.FacetNormal(dom)
 
     dx_q = ufl.dx(domain=dom, metadata={"quadrature_degree": 4})
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     op_div = compile_form(ufl.div(F) * dx_q, mode="scalar", compile_options=opts)
     ops_wall = {
@@ -313,7 +310,7 @@ def test_facet_subdomains_exterior_and_interior(cell_name: str, tmp_path: Path) 
 
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
-def test_mesh_bc_values_and_robin_neumann_dirichlet_ksp(tmp_path: Path) -> None:
+def test_mesh_bc_values_and_robin_neumann_dirichlet_ksp() -> None:
     """Solve 2D Poisson with Dirichlet (x=0, y=0), Robin (x=1), and Neumann (y=1)."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -351,7 +348,7 @@ def test_mesh_bc_values_and_robin_neumann_dirichlet_ksp(tmp_path: Path) -> None:
     bc_dofs = np.where((xs < 1e-12) | (ys < 1e-12))[0].astype(np.int32)
     bc_vals_compact = u_exact[bc_dofs]
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     mesh = MeshGPU(coords, cells, dofmap, bc_dofs=bc_dofs, bc_values=bc_vals_compact)
     mesh.set_exterior_facet_subdomains(wall_facets)
     try:
@@ -400,7 +397,7 @@ def test_mesh_bc_values_and_robin_neumann_dirichlet_ksp(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
-def test_block_matshell_inhomogeneous_stokes_lift_rhs(tmp_path: Path) -> None:
+def test_block_matshell_inhomogeneous_stokes_lift_rhs() -> None:
     """Solve 2D Q2-Q1 Stokes Poiseuille flow with inhomogeneous BCs via MatNest lift_rhs."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -443,7 +440,7 @@ def test_block_matshell_inhomogeneous_stokes_lift_rhs(tmp_path: Path) -> None:
         coords, cells, dm_v, block_size=2, bc_dofs=bc_dofs_v, bc_values=u_exact.ravel()[bc_dofs_v]
     )
     mesh_p = MeshGPU(coords, cells, dm_p)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     try:
         with (
             BlockMatShell(a, [mesh_v, mesh_p], compile_options=opts) as block_mat,
@@ -523,7 +520,7 @@ def test_block_matshell_inhomogeneous_stokes_lift_rhs(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
-def test_snes_mesh_bc_values_and_dynamic_update(tmp_path: Path) -> None:
+def test_snes_mesh_bc_values_and_dynamic_update() -> None:
     """Verify SNESProblem inherits mesh.d_bc_values and supports update_g_bc."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -553,7 +550,7 @@ def test_snes_mesh_bc_values_and_dynamic_update(tmp_path: Path) -> None:
         bc_dofs=bc_dofs,
         bc_values=np.full(bc_dofs.size, 2.5, dtype=np.float64),
     )
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     try:
         with SNESProblem(F_form, u, mesh, compile_options=opts) as prob:
             prob.snes.setTolerances(rtol=1e-11, atol=1e-12, max_it=20)
@@ -583,8 +580,7 @@ def test_snes_mesh_bc_values_and_dynamic_update(tmp_path: Path) -> None:
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
 @pytest.mark.parametrize("mode", ["host_fn", "gpu_updater"])
 def test_ts_time_dependent_dirichlet_bcs_host_and_100pct_gpu(
-    mode: str, tmp_path: Path
-) -> None:
+    mode: str) -> None:
     """Verify time-dependent Dirichlet BCs u(x,y,t) = (1 + t^2)*(x + 2y) with BDF2 & CN."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -615,7 +611,7 @@ def test_ts_time_dependent_dirichlet_bcs_host_and_100pct_gpu(
     base_bc = base_spatial[bc_dofs]
 
     mesh = MeshGPU(coords, cells, cells, bc_dofs=bc_dofs)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     d_base_bc = to_device(base_bc, device=mesh.device, stream=mesh.stream)
     gpu_bc_ker = compile_cuda_kernel(

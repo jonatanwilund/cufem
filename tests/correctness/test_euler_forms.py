@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix.ufl
 import numpy as np
 import pytest
@@ -53,7 +51,7 @@ def _exterior_facets(
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_euler_div_listtensor_and_ibp_equivalence(cell_name: str, tmp_path: Path) -> None:
+def test_euler_div_listtensor_and_ibp_equivalence(cell_name: str) -> None:
     """ufl.div(as_matrix(...)) matches manual divergence & IBP+ds on tri/quad with 0 spills."""
     if cell_name == "triangle":
         coords, cells = _unit_square_triangles(4, 3)
@@ -105,7 +103,7 @@ def test_euler_div_listtensor_and_ibp_equivalence(cell_name: str, tmp_path: Path
     L_poly_strong = ufl.inner(ufl.div(F_poly), W) * dx_q
     L_poly_ibp = -ufl.inner(F_poly, ufl.grad(W)) * dx_q + ufl.inner(F_poly * n, W) * ds_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_div = compile_form(L_div, mode="residual", compile_options=opts)
     op_man = compile_form(L_manual, mode="residual", compile_options=opts)
     op_ps = compile_form(L_poly_strong, mode="residual", compile_options=opts)
@@ -144,7 +142,7 @@ def test_euler_div_listtensor_and_ibp_equivalence(cell_name: str, tmp_path: Path
         np.testing.assert_allclose(r_ps, r_pi, rtol=1e-12, atol=1e-12)
 
 
-def test_subwarp_and_one_thread_per_cell_agreement(tmp_path: Path) -> None:
+def test_subwarp_and_one_thread_per_cell_agreement() -> None:
     """Sub-warp cooperative sizes (4, 8, 16, 32) match 1-thread/cell on partial-warp meshes."""
     # 5x3 grid = 30 triangles (not a multiple of 32 -> tests partial-warp __syncwarp safety!)
     coords, cells = _unit_square_triangles(5, 3)
@@ -158,7 +156,7 @@ def test_subwarp_and_one_thread_per_cell_agreement(tmp_path: Path) -> None:
         + ufl.inner(u, v)
     ) * ufl.dx(metadata={"quadrature_degree": 3})
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_1t = compile_form(
         a, mode="action", strategy=ExecutionStrategy.ONE_THREAD_PER_CELL, compile_options=opts
     )
@@ -181,7 +179,7 @@ def test_subwarp_and_one_thread_per_cell_agreement(tmp_path: Path) -> None:
             np.testing.assert_allclose(y_sw, y_ref, rtol=1e-13, atol=1e-13)
 
 
-def test_bound_operator_matches_apply_device(tmp_path: Path) -> None:
+def test_bound_operator_matches_apply_device() -> None:
     """BoundOperator zero-allocation launch matches apply_device to 1e-14 (Buffer & uint64)."""
     coords, cells = _unit_square_triangles(4, 4)
     bc_nodes = np.arange(0, 5)
@@ -191,7 +189,7 @@ def test_bound_operator_matches_apply_device(tmp_path: Path) -> None:
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     a = (2.0 * ufl.inner(ufl.sym(ufl.grad(u)), ufl.sym(ufl.grad(v))) + ufl.inner(u, v)) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(a, mode="action", compile_options=opts)
 
     rng = np.random.default_rng(19)
@@ -220,7 +218,7 @@ def test_bound_operator_matches_apply_device(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> None:
+def test_block_diagonal_and_block_jacobi_pc(cell_name: str) -> None:
     """mode='block_diagonal' matches exact column probing and BlockJacobiPC solves cleanly."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -237,7 +235,7 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> N
     eps = lambda w: ufl.sym(ufl.grad(w))  # noqa: E731
     a = (2.0 * ufl.inner(eps(u), eps(v)) + 15.0 * ufl.div(u) * ufl.div(v)) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_act = compile_form(a, mode="action", compile_options=opts)
     op_bd = compile_form(a, mode="block_diagonal", compile_options=opts)
     assert op_bd.compiled.stats.local_size_bytes == 0
@@ -275,7 +273,7 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
-def test_snes_state_invalidation_refreshes_pc_diagonal(tmp_path: Path) -> None:
+def test_snes_state_invalidation_refreshes_pc_diagonal() -> None:
     """SNESProblem bumps Mat state on Newton/coeff/const updates so PCJACOBI refreshes."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -300,7 +298,7 @@ def test_snes_state_invalidation_refreshes_pc_diagonal(tmp_path: Path) -> None:
         - f_rhs * v
     ) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, cells, bc_dofs=bc_dofs) as mesh,
         SNESProblem(
@@ -380,15 +378,14 @@ def _extract_ext_and_int_facets(
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
 def test_facet_diagonal_exterior_robin_and_interior_sipg(
-    cell_name: str, tmp_path: Path
-) -> None:
+    cell_name: str) -> None:
     """Verify ds (Robin) and dx+dS+ds (SIPG DG1) mode='diagonal' vs exact column probing."""
     if cell_name == "triangle":
         coords, cells = _unit_square_triangles(3, 3)
     else:
         coords, cells = _unit_square_quads(3, 3)
     ext_f, int_f = _extract_ext_and_int_facets(cells, cell_name)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     # 1. CG1 Robin: dx + ds
     dom = ufl.Mesh(basix.ufl.element("Lagrange", cell_name, 1, shape=(2,)))
@@ -446,8 +443,7 @@ def test_facet_diagonal_exterior_robin_and_interior_sipg(
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
 def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(
-    cell_name: str, tmp_path: Path
-) -> None:
+    cell_name: str) -> None:
     """Weak-BC Euler (dx IBP + ds Lax-Friedrichs & slip wall): exact block_diag + positive eigs."""
     nx, ny = 8, 2
     if cell_name == "triangle":
@@ -504,7 +500,7 @@ def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(
     )
     J = ufl.derivative(R, U, dU)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_act = compile_form(J, mode="action", compile_options=opts)
     op_diag = compile_form(J, mode="diagonal", compile_options=opts)
     op_bdiag = compile_form(J, mode="block_diagonal", compile_options=opts)

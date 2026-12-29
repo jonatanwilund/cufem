@@ -85,7 +85,7 @@ def _run_sod_case(
 
     # Exact mass operator for global conservation check (int_Omega U_k dx)
     dU_t = ufl.TrialFunction(V_U)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_mass = compile_form(
         ufl.inner(dU_t, W) * dx_q, mode="action", compile_options=opts, warn_on_spills=False
     )

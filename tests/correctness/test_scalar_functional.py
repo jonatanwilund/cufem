@@ -78,7 +78,7 @@ def _interior_facets_2d(cells: np.ndarray, cell_name: str) -> np.ndarray:
     return np.array(interior, dtype=np.int32)
 
 
-def test_scalar_mode_validation(tmp_path: Path) -> None:
+def test_scalar_mode_validation() -> None:
     """Validate rank checks and helpful error messages for mode='scalar'."""
     el_mesh = basix.ufl.element("Lagrange", "triangle", 1, shape=(2,))
     el_u = basix.ufl.element("Lagrange", "triangle", 1)
@@ -87,7 +87,7 @@ def test_scalar_mode_validation(tmp_path: Path) -> None:
     u = ufl.TrialFunction(V)
     v = ufl.TestFunction(V)
     w = ufl.Coefficient(V)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     # Rank-0 passed to mode="action" should hint mode="scalar"
     with pytest.raises(ValueError, match="mode='scalar'"):
@@ -112,8 +112,7 @@ def test_scalar_mode_validation(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("n_cells", [1, 7, 31, 33, 127, 129])
 def test_scalar_1d_interval_and_non_multiple_of_32_counts(
-    n_cells: int, tmp_path: Path
-) -> None:
+    n_cells: int) -> None:
     """Zero-coeff 1D length and coordinate integrals across edge-case cell counts."""
     L = 2.5
     coords, cells = _interval_mesh(n_cells, length=L)
@@ -125,7 +124,7 @@ def test_scalar_1d_interval_and_non_multiple_of_32_counts(
     form_len = ufl.as_ufl(1.0) * dx_q
     form_x2 = (x[0] ** 2) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_len = compile_form(form_len, mode="scalar", compile_options=opts)
     op_x2 = compile_form(form_x2, mode="scalar", compile_options=opts)
 
@@ -143,7 +142,7 @@ def test_scalar_1d_interval_and_non_multiple_of_32_counts(
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral", "tetrahedron", "hexahedron"])
-def test_scalar_geometry_volume_and_spatial_coordinate(cell_name: str, tmp_path: Path) -> None:
+def test_scalar_geometry_volume_and_spatial_coordinate(cell_name: str) -> None:
     """Zero-coefficient domain measure and spatial-coordinate integrals in 2D and 3D."""
     if cell_name == "triangle":
         coords, cells = _unit_square_triangles(5, 4)
@@ -174,7 +173,7 @@ def test_scalar_geometry_volume_and_spatial_coordinate(cell_name: str, tmp_path:
     form_vol = ufl.as_ufl(1.0) * dx_q
     form_coord = sum(x[d] for d in range(gdim)) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_vol = compile_form(form_vol, mode="scalar", compile_options=opts)
     op_coord = compile_form(form_coord, mode="scalar", compile_options=opts)
     assert op_vol.compiled.stats.local_size_bytes == 0
@@ -212,7 +211,6 @@ def test_scalar_geometry_volume_and_spatial_coordinate(cell_name: str, tmp_path:
 def test_scalar_simplex_all_strategies_and_precisions(
     strategy: ExecutionStrategy,
     scalar_type: Literal["float32", "float64"],
-    tmp_path: Path,
 ) -> None:
     """Verify H1 energy + constants + mixed DG0*P2 across all 3 simplex strategies & precisions."""
     coords, cells = _rect_quads(5, 3, lx=2.0, ly=1.5)
@@ -237,7 +235,7 @@ def test_scalar_simplex_all_strategies_and_precisions(
     # grad u = (2 + 2x - y, -3 - x + y)
     form = (kappa * ufl.inner(ufl.grad(u), ufl.grad(u)) + alpha * u * u) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(
         form,
         mode="scalar",
@@ -297,7 +295,6 @@ def test_scalar_simplex_all_strategies_and_precisions(
 def test_scalar_quad_sumfact_and_direct_strategies(
     degree: int,
     strategy: ExecutionStrategy,
-    tmp_path: Path,
 ) -> None:
     """Verify 2D quad scalar functionals (incl. non-multiple-of-32 block sizes in sum-fact)."""
     # 7 x 5 = 35 cells (non-multiple of block size and of 32)
@@ -311,7 +308,7 @@ def test_scalar_quad_sumfact_and_direct_strategies(
     dx_q = ufl.dx(metadata={"quadrature_degree": 2 * degree})
     form = (ufl.inner(u, u) + ufl.inner(ufl.grad(u), ufl.grad(u))) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(form, mode="scalar", strategy=strategy, compile_options=opts)
     assert op.compiled.stats.local_size_bytes == 0
 
@@ -355,7 +352,6 @@ def test_scalar_quad_sumfact_and_direct_strategies(
 def test_scalar_3d_hex_zsweep_and_direct(
     degree: int,
     strategy: ExecutionStrategy,
-    tmp_path: Path,
 ) -> None:
     """Verify 3D hexahedron scalar functionals on both z-sweep sum-fact and 1TPC."""
     coords, cells = _unit_cube_hexes(3, 2, 2, distort=False)
@@ -368,7 +364,7 @@ def test_scalar_3d_hex_zsweep_and_direct(
     dx_q = ufl.dx(metadata={"quadrature_degree": 2 * degree})
     form = (u * u + ufl.inner(ufl.grad(u), ufl.grad(u))) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(form, mode="scalar", strategy=strategy, compile_options=opts)
     assert op.compiled.stats.local_size_bytes == 0
 
@@ -398,7 +394,7 @@ def test_scalar_3d_hex_zsweep_and_direct(
         mesh.close()
 
 
-def test_scalar_ignores_mesh_bc_dofs(tmp_path: Path) -> None:
+def test_scalar_ignores_mesh_bc_dofs() -> None:
     """MeshGPU with bc_dofs set must NOT zero boundary values during scalar integration."""
     coords, cells = _rect_quads(4, 4, lx=1.0, ly=1.0)
     el_mesh = basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,))
@@ -408,7 +404,7 @@ def test_scalar_ignores_mesh_bc_dofs(tmp_path: Path) -> None:
     u = ufl.Coefficient(V)
     form = (u * u) * ufl.dx(metadata={"quadrature_degree": 2})
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(form, mode="scalar", compile_options=opts)
 
     bc_dofs = np.where(
@@ -443,8 +439,7 @@ def test_scalar_ignores_mesh_bc_dofs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
 def test_scalar_facets_gauss_divergence_and_multi_integral(
-    cell_name: str, tmp_path: Path
-) -> None:
+    cell_name: str) -> None:
     """Verify ds (Gauss divergence theorem), dS (DG jump norm), and combined dx + ds + dS."""
     coords, q_cells = _rect_quads(5, 4, lx=2.0, ly=1.5)
     if cell_name == "triangle":
@@ -482,7 +477,7 @@ def test_scalar_facets_gauss_divergence_and_multi_integral(
     # 4. Combined multi-integral: dx + ds + dS
     form_combined = ufl.div(F) * dx_q + ufl.dot(F, n) * ds_q + (ufl.jump(q_dg) ** 2) * dS_q
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_perim = compile_form(form_perim, mode="scalar", compile_options=opts)
     op_div = compile_form(form_div, mode="scalar", compile_options=opts)
     op_flux = compile_form(form_flux, mode="scalar", compile_options=opts)
@@ -547,7 +542,7 @@ def test_scalar_bound_operator_benchmark_and_autotune(tmp_path: Path) -> None:
     u = ufl.Coefficient(V)
     form = (u * u) * ufl.dx(metadata={"quadrature_degree": 2})
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(form, mode="scalar", compile_options=opts)
     mesh = MeshGPU(coords, cells, cells)
     mesh.register_coeff_dofmap(0, cells)

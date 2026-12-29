@@ -7,7 +7,6 @@ and PETSc VECCUDA solves even in environments without DOLFINx installed.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import basix.ufl
@@ -299,7 +298,7 @@ def _make_space(
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_vector_and_scalar_constants_flat_offsets(tmp_path: Path) -> None:
+def test_vector_and_scalar_constants_flat_offsets() -> None:
     """Verify vector + scalar ufl.Constants do not collide in MatShell or TSProblem."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
@@ -319,7 +318,7 @@ def test_vector_and_scalar_constants_flat_offsets(tmp_path: Path) -> None:
         (beta_val[0] * ufl.grad(u)[0] + beta_val[1] * ufl.grad(u)[1]) * v + sigma_val * u * v
     ) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     rng = np.random.default_rng(7)
     x_np = rng.standard_normal(int(dm.max()) + 1)
 
@@ -371,7 +370,7 @@ def test_vector_and_scalar_constants_flat_offsets(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_matshell_cross_space_coeff_dofmaps(tmp_path: Path) -> None:
+def test_matshell_cross_space_coeff_dofmaps() -> None:
     """Verify MatShell with a DG0 coefficient on a CG2 space (mult, multTranspose, diagonal)."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
@@ -388,7 +387,7 @@ def test_matshell_cross_space_coeff_dofmaps(tmp_path: Path) -> None:
     kappa_vals = 1.0 + 2.5 * cell_pts[:, 0] + 0.7 * cell_pts[:, 1]
 
     a = kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     rng = np.random.default_rng(13)
     n_dofs = int(dm_q2.max()) + 1
     x_np = rng.standard_normal(n_dofs)
@@ -487,9 +486,7 @@ def test_mesh_from_dolfinx_geometry_facets_meshtags_and_guards() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant(
-    tmp_path: Path,
-) -> None:
+def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant() -> None:
     """End-to-end LinearProblem with MeshTags, inhomogeneous BCs, DG0 coeff, & vector Constant."""
     skip_unless_float64()
     coords, cells = rect_mesh(10, 10, "quadrilateral")
@@ -550,7 +547,7 @@ def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant(
     bcs = [FakeDirichletBC(u_D, bc_dofs)]
 
     uh = FakeFunction(V)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with cdx.LinearProblem(
         a,
         L,
@@ -570,7 +567,7 @@ def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant(
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_assemble_vector_and_scalar(tmp_path: Path) -> None:
+def test_dolfinx_assemble_vector_and_scalar() -> None:
     """Verify assemble_vector and assemble_scalar (including MeshTags and MPI allreduce)."""
     skip_unless_float64()
     coords, cells = rect_mesh(8, 8, "quadrilateral")
@@ -587,7 +584,7 @@ def test_dolfinx_assemble_vector_and_scalar(tmp_path: Path) -> None:
 
     w = FakeFunction(V)
     w.interpolate(lambda p: 2.0 * p[0] + 3.0 * p[1])
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     # Integral of (2x + 3y) over x in [0, 0.5], y in [0, 1] is 0.5*(0.5) + 0.5*(1.5) = 1.0
     J = w * dx_t(1)
@@ -616,13 +613,13 @@ def test_dolfinx_assemble_vector_and_scalar(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_snes_and_ts_problems(tmp_path: Path) -> None:
+def test_dolfinx_snes_and_ts_problems() -> None:
     """Verify snes_problem (nonlinear p-Laplacian) and ts_problem (heat + GPU bc_updater)."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
     msh = FakeMesh(coords, cells, "quadrilateral")
     V = _make_space(msh, "quadrilateral", 1)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     dof_pts = V._dof_coords
     bdry = (
@@ -721,7 +718,7 @@ extern "C" __global__ void test_dx_time_bc(
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_block_mat_shell_and_p_multigrid(tmp_path: Path) -> None:
+def test_dolfinx_block_mat_shell_and_p_multigrid() -> None:
     """Verify block_mat_shell (Q2-Q1 Stokes) and p_multigrid (Q1->Q2 Poisson)."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
@@ -730,7 +727,7 @@ def test_dolfinx_block_mat_shell_and_p_multigrid(tmp_path: Path) -> None:
     V_q2 = _make_space(msh, "quadrilateral", 2)
     V_u = _make_space(msh, "quadrilateral", 2, shape=(2,))
     dom = msh.ufl_domain()
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     # --- 1. p_multigrid Q1 -> Q2 Poisson ---
     a_levels = []
@@ -912,7 +909,7 @@ def test_meshgpu_owned_ghost_metadata_and_resolve_device_id() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_compiled_vector_scalar_and_sync_device_to_function(tmp_path: Path) -> None:
+def test_compiled_vector_scalar_and_sync_device_to_function() -> None:
     """Verify reusable CompiledVector/CompiledScalar and sync_device_to_function."""
     from dolfinx import fem, mesh
     from mpi4py import MPI
@@ -935,7 +932,7 @@ def test_compiled_vector_scalar_and_sync_device_to_function(tmp_path: Path) -> N
     L_dg0 = alpha * u * q * ufl.dx(metadata={"quadrature_degree": 2})
     J = alpha * u * u * ufl.dx
     eps = fem.Function(W0)
-    opts = CompileOptions(cache_dir=tmp_path / "cufc_cache")
+    opts = CompileOptions()
 
     with (
         cdx.mesh_from_dolfinx(V, bcs=[bc]) as mesh_v,
@@ -986,7 +983,7 @@ def test_compiled_vector_scalar_and_sync_device_to_function(tmp_path: Path) -> N
 @pytest.mark.dolfinx
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_tier1_nullspace_constants_and_pform(tmp_path: Path) -> None:
+def test_tier1_nullspace_constants_and_pform() -> None:
     """Verify keyed MatShell constants, nullspaces, P/P_form, shift_constant, and Block P."""
     import numpy as np
     import ufl
@@ -996,7 +993,7 @@ def test_tier1_nullspace_constants_and_pform(tmp_path: Path) -> None:
     import cufem.dolfinx as cdx
     from cufem import CompileOptions
 
-    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
     V = fem.functionspace(msh, ("Lagrange", 1))
     u_t, v = ufl.TrialFunction(V), ufl.TestFunction(V)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -42,7 +41,6 @@ from tests.problems._helpers import (  # noqa: E402
 def test_problem_2d_mixed_bc_poisson_helmholtz_mms(
     cell_type: Literal["triangle", "quadrilateral"],
     degree: int,
-    tmp_path: Path,
 ) -> None:
     """2D variable-coeff Poisson-Helmholtz with simultaneous Dirichlet, Neumann, and Robin BCs."""
     skip_unless_float64()
@@ -89,7 +87,7 @@ def test_problem_2d_mixed_bc_poisson_helmholtz_mms(
         gy = -0.7 * np.pi * np.sin(np.pi * pts[:, 0]) * np.sin(0.7 * np.pi * pts[:, 1])
         return np.column_stack([gx, gy])
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 
@@ -151,7 +149,7 @@ def test_problem_2d_mixed_bc_poisson_helmholtz_mms(
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.problem
-def test_problem_3d_hex_q2_mixed_bc_poisson_mms(tmp_path: Path) -> None:
+def test_problem_3d_hex_q2_mixed_bc_poisson_mms() -> None:
     """3D Q2 hexahedral Poisson with strong Dirichlet + weak Robin/Neumann BCs."""
     skip_unless_float64()
 
@@ -182,7 +180,7 @@ def test_problem_3d_hex_q2_mixed_bc_poisson_mms(tmp_path: Path) -> None:
             + 0.2 * pts[:, 2]
         )
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 

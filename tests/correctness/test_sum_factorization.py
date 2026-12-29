@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix
 import basix.ufl
 import numpy as np
@@ -149,9 +147,7 @@ def _reference_poisson_action_and_diag(
 @pytest.mark.parametrize("degree", [1, 2, 3, 4, 5, 6, 7])
 @pytest.mark.parametrize("use_tp_element", [False, True])
 @pytest.mark.parametrize("quad_mode", ["gl", "gll_collocated"])
-def test_2d_quad_sum_factorization_p1_to_p7(
-    tmp_path: Path,
-    degree: int,
+def test_2d_quad_sum_factorization_p1_to_p7(degree: int,
     use_tp_element: bool,
     quad_mode: str,
 ) -> None:
@@ -189,7 +185,7 @@ def test_2d_quad_sum_factorization_p1_to_p7(
         dx_m = ufl.dx(metadata={"quadrature_degree": 2 * degree, "quadrature_rule": "gl"})
 
     a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * dx_m
-    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+    opts = CompileOptions()
     op_act = compile_form(
         a,
         mode="action",
@@ -262,9 +258,7 @@ def test_2d_quad_sum_factorization_p1_to_p7(
         (7, True, "gll_collocated"),
     ],
 )
-def test_3d_hex_sum_factorization_p1_to_p7(
-    tmp_path: Path,
-    degree: int,
+def test_3d_hex_sum_factorization_p1_to_p7(degree: int,
     use_tp_element: bool,
     quad_mode: str,
 ) -> None:
@@ -298,7 +292,7 @@ def test_3d_hex_sum_factorization_p1_to_p7(
         dx_m = ufl.dx(metadata={"quadrature_degree": 2 * degree, "quadrature_rule": "gl"})
 
     a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * dx_m
-    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+    opts = CompileOptions()
     sf_strat = ExecutionStrategy.BLOCK_3D_SUMFACT if degree == 1 else None
     op_act = compile_form(
         a, mode="action", scalar_type="float64", strategy=sf_strat, compile_options=opts
@@ -339,7 +333,7 @@ def test_3d_hex_sum_factorization_p1_to_p7(
 
 
 @pytest.mark.gpu
-def test_curved_quadratic_isoparametric_hex(tmp_path: Path) -> None:
+def test_curved_quadratic_isoparametric_hex() -> None:
     """Verify 1D-factorized curved geometry (coord_degree=2, P_c=3) on a curved 3D hex mesh."""
     coords_lin, dm_lin = _unit_cube_hexes(2, 2, 2, distort=False)
     be_c2 = basix.ufl.element("Lagrange", "hexahedron", 2).basix_element
@@ -355,7 +349,7 @@ def test_curved_quadratic_isoparametric_hex(tmp_path: Path) -> None:
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx(metadata={"quadrature_degree": 6})
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_act = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
     op_diag = compile_form(a, mode="diagonal", scalar_type="float64", compile_options=opts)
     assert op_act.sum_factorization is not None
@@ -387,7 +381,7 @@ def test_curved_quadratic_isoparametric_hex(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
+def test_3d_hex_q3_mms_convergence_petsc_cg() -> None:
     """Verify optimal O(h^(p+1)) = O(h^4) convergence on 3D Q3 hex Poisson via PETSc MatShell."""
     PETSc = pytest.importorskip("petsc4py.PETSc")
     from cufem.petsc import MatShell
@@ -407,7 +401,7 @@ def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
     f_coeff = ufl.Coefficient(V)
     L_form = (f_coeff * v) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L_form, mode="residual", scalar_type="float64", compile_options=opts)
 
     errors: list[float] = []
@@ -464,9 +458,7 @@ def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
 @pytest.mark.parametrize("degree", [2, 3])
 @pytest.mark.parametrize("use_gll", [False, True])
 @pytest.mark.parametrize("mode", ["action", "residual", "diagonal", "block_diagonal"])
-def test_2d_quad_vector_batched_with_dg0_matches_direct(
-    tmp_path: Path,
-    degree: int,
+def test_2d_quad_vector_batched_with_dg0_matches_direct(degree: int,
     use_gll: bool,
     mode: str,
 ) -> None:
@@ -515,7 +507,7 @@ def test_2d_quad_vector_batched_with_dg0_matches_direct(
     eps_arr = rng.uniform(0.05, 0.25, size=n_cells).astype(np.float64)
     dx_arr = rng.normal(size=n_dofs).astype(np.float64)
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     ref_strat = ExecutionStrategy.WARP_PER_CELL
 
     with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, block_size=4) as mesh:
@@ -570,10 +562,10 @@ def test_2d_quad_vector_batched_with_dg0_matches_direct(
 
 
 @pytest.mark.gpu
-def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct(tmp_path: Path) -> None:
+def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct() -> None:
     """PR 1a: DG0-only 2D quad (s_coords sync edge case) and 3D hex vector + DG0 match ref."""
     rng = np.random.default_rng(77)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     # 1. 2D quad with ONLY a DG0 coefficient (forces explicit s_coords barrier before Stage 3)
     coords2, cdm2 = _unit_square_quads(3, 3)

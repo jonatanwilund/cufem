@@ -65,7 +65,7 @@ pytestmark = pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled pets
 # ---------------------------------------------------------------------------
 
 
-def test_cuda_graph_capture_and_replay(tmp_path: Path) -> None:
+def test_cuda_graph_capture_and_replay() -> None:
     """CapturedOperatorGraph reproduces multi-kernel operator (cell + ds + BC) across replays."""
     coords, cells = _unit_square_quads(6, 6)
     el = basix.ufl.element("Lagrange", "quadrilateral", 2, basix.LagrangeVariant.gll_warped)
@@ -90,7 +90,7 @@ def test_cuda_graph_capture_and_replay(tmp_path: Path) -> None:
                 ext_facets.append((c_idx, f_id))
     ext_arr = np.array(ext_facets, dtype=np.int32)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op = compile_form(a, mode="action", compile_options=opts)
     assert op.compiled.stats.local_size_bytes == 0
     assert all(sub.compiled.stats.local_size_bytes == 0 for sub in op.extra_operators)
@@ -135,7 +135,7 @@ def test_cuda_graph_capture_and_replay(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize("with_bc", [False, True])
-def test_p_transfer_exact_polynomial_and_adjoint(dim: int, with_bc: bool, tmp_path: Path) -> None:
+def test_p_transfer_exact_polynomial_and_adjoint(dim: int, with_bc: bool) -> None:
     """Verify exact polynomial reproduction and exact <P u_c, v_f> == <u_c, P^T v_f>."""
     if dim == 2:
         coords, cells = _unit_square_quads(4, 3)
@@ -158,7 +158,7 @@ def test_p_transfer_exact_polynomial_and_adjoint(dim: int, with_bc: bool, tmp_pa
     bc_c = _bdry_dofs(pts_c)
     bc_f = _bdry_dofs(pts_f)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dm_c, bc_dofs=bc_c) as mesh_c,
         MeshGPU(coords, cells, dm_f, bc_dofs=bc_f) as mesh_f,
@@ -202,7 +202,7 @@ def test_p_transfer_exact_polynomial_and_adjoint(dim: int, with_bc: bool, tmp_pa
             yc.destroy()
 
 
-def test_gpu_pmultigrid_pcmg_solve_2d_3levels(tmp_path: Path) -> None:
+def test_gpu_pmultigrid_pcmg_solve_2d_3levels() -> None:
     """3-level GPU p-multigrid (p=1 -> p=2 -> p=4) outperforms flat Jacobi CG on Q4 Poisson."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -230,7 +230,7 @@ def test_gpu_pmultigrid_pcmg_solve_2d_3levels(tmp_path: Path) -> None:
             fine_bc = bc_dofs
 
     assert fine_pts is not None and fine_bc is not None
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     try:
         with PMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
@@ -281,7 +281,7 @@ def test_gpu_pmultigrid_pcmg_solve_2d_3levels(tmp_path: Path) -> None:
             m.close()
 
 
-def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
+def test_gpu_pmultigrid_pcmg_solve_3d_hex() -> None:
     """2-level 3D hex GPU p-multigrid (p=1 -> p=3) beats flat Jacobi CG on Q3 Poisson."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -307,7 +307,7 @@ def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
             fine_bc = bc_dofs
 
     assert fine_pts is not None and fine_bc is not None
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     try:
         with PMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
@@ -358,7 +358,7 @@ def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
             m.close()
 
 
-def test_gpu_pmultigrid_options_fine_shell_and_block_jacobi(tmp_path: Path) -> None:
+def test_gpu_pmultigrid_options_fine_shell_and_block_jacobi() -> None:
     """Verify fine_shell reuse, BlockJacobiPC smoother, W-cycle, FGMRES, and options cleanup."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -391,7 +391,7 @@ def test_gpu_pmultigrid_options_fine_shell_and_block_jacobi(tmp_path: Path) -> N
             fine_bc = bc_dofs
 
     assert fine_bc is not None
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     try:
         with (
             MatShell(levels[-1][0], levels[-1][1], compile_options=opts) as shared_fine,
@@ -539,8 +539,7 @@ def test_distributed_mpi_2ranks_matshell_solve(tmp_path: Path) -> None:
                 )
                 local_g = g_global[local_orig]
 
-                cache_dir = Path(sys.argv[1]) / f"rank{rank}"
-                opts = CompileOptions(cache_dir=cache_dir)
+                opts = CompileOptions()
                 dev_id = resolve_device_id(comm)
 
                 with (

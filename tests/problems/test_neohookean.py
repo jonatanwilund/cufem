@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -44,7 +43,6 @@ def _u_exact_neohookean(pts: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize("cell_type", ["tetrahedron", "hexahedron"])
 def test_problem_3d_neohookean_hyperelasticity_snes_mms(
     cell_type: Literal["tetrahedron", "hexahedron"],
-    tmp_path: Path,
 ) -> None:
     """3D finite-strain Neo-Hookean hyperelasticity: full Newton-Krylov SNES + Block-Jacobi."""
     skip_unless_float64()
@@ -81,7 +79,7 @@ def test_problem_3d_neohookean_hyperelasticity_snes_mms(
     dx_q = ufl.dx(metadata={"quadrature_degree": 3})
     F_res = (ufl.inner(piola1(F_def), ufl.grad(v)) - ufl.inner(body_force, v)) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     hs: list[float] = []
     l2_errs: list[float] = []
 

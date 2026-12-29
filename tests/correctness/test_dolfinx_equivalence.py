@@ -6,8 +6,6 @@ environment via ``pytest -v -m dolfinx tests/correctness/test_dolfinx_equivalenc
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix.ufl
 import numpy as np
 import pytest
@@ -28,7 +26,7 @@ from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, to_device  # noqa:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs(tmp_path: Path) -> None:
+def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs() -> None:
     """Compare cufem.dolfinx.LinearProblem vs dolfinx.fem.petsc.LinearProblem to 1e-10."""
     msh = mesh.create_unit_square(MPI.COMM_SELF, 12, 12, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 2))
@@ -94,7 +92,7 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs(tmp_path: 
 
     # GPU matrix-free cufem.dolfinx solve
     u_gpu = fem.Function(V)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with cdx.LinearProblem(
         a,
         L,
@@ -119,9 +117,9 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs(tmp_path: 
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg(tmp_path: Path) -> None:
+def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
     """Compare vector elasticity with V.sub(i) BC and SIPG DG (dS) vs DOLFINx reference."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
     tdim = msh.topology.dim
     fdim = tdim - 1
@@ -213,9 +211,9 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg(tmp_path: Path) -> N
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_snes_ts_and_pmultigrid(tmp_path: Path) -> None:
+def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
     """Verify snes_problem, ts_problem (BDF2 + GPU bc_updater), and 3D Q1->Q2 p_multigrid."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 1))
     tdim = msh.topology.dim
@@ -382,9 +380,9 @@ extern "C" __global__ void test_dx_real_time_bc(
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_stokes_block(tmp_path: Path) -> None:
+def test_dolfinx_equivalence_stokes_block() -> None:
     """Verify Q2-Q1 Stokes block_mat_shell (Poiseuille) with MINRES + PCFIELDSPLIT."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
 
@@ -472,9 +470,9 @@ def test_dolfinx_equivalence_stokes_block(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_geometry_quantities_equivalence(tmp_path: Path) -> None:
+def test_dolfinx_geometry_quantities_equivalence() -> None:
     """Compare cufem.dolfinx.assemble_scalar vs DOLFINx CPU for geometric quantities."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     for cell_type in (
         mesh.CellType.triangle,
@@ -514,9 +512,9 @@ def test_dolfinx_geometry_quantities_equivalence(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_linear_problem_dynamic_updates(tmp_path: Path) -> None:
+def test_dolfinx_linear_problem_dynamic_updates() -> None:
     """Verify zero-reallocation LinearProblem updates and warm_start=True."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 10, 10, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 2))
     msh.topology.create_connectivity(1, 2)
@@ -599,9 +597,9 @@ def test_dolfinx_linear_problem_dynamic_updates(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_nonlinear_problem_continuation(tmp_path: Path) -> None:
+def test_dolfinx_nonlinear_problem_continuation() -> None:
     """Verify NonlinearProblem with RHS-only constant, updates, and zero reallocation."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 1))
     msh.topology.create_connectivity(1, 2)
@@ -666,9 +664,9 @@ def test_dolfinx_nonlinear_problem_continuation(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_nonlinear_problem_block_jacobi(tmp_path: Path) -> None:
+def test_dolfinx_nonlinear_problem_block_jacobi() -> None:
     """Verify NonlinearProblem.attach_block_jacobi() on a coupled 2D vector nonlinear PDE."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.triangle)
     V = fem.functionspace(msh, ("Lagrange", 1, (2,)))
     msh.topology.create_connectivity(1, 2)
@@ -714,12 +712,12 @@ def test_dolfinx_nonlinear_problem_block_jacobi(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_bc_dof_set_changes(tmp_path: Path) -> None:
+def test_dolfinx_bc_dof_set_changes() -> None:
     """Reassigning prob.bcs rebuilds GPU BC masks for LinearProblem and NonlinearProblem."""
     from dolfinx import fem, mesh
     from dolfinx.fem import petsc as fem_petsc
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     V = fem.functionspace(msh, ("Lagrange", 2))
@@ -795,11 +793,11 @@ def test_dolfinx_bc_dof_set_changes(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_nested_nonlinear_problem(tmp_path: Path) -> None:
+def test_dolfinx_nested_nonlinear_problem() -> None:
     """Nested NonlinearProblem (Q2 x Q1) verifies Taylor O(h^2), set_update, and BC changes."""
     from dolfinx import fem, mesh
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     V0 = fem.functionspace(msh, ("Lagrange", 2))
@@ -898,12 +896,12 @@ def test_dolfinx_nested_nonlinear_problem(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_discontinuous_geometry(tmp_path: Path) -> None:
+def test_dolfinx_discontinuous_geometry() -> None:
     """DOLFINx 0.12 discontinuous curved coordinate element matches DOLFINx LU reference."""
     from dolfinx import fem, mesh
     from dolfinx.fem import petsc as fem_petsc
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     cmap_dg = fem.coordinate_element(mesh.CellType.quadrilateral, 2, discontinuous=True)
     msh_dg = fem.interpolate_geometry(msh, cmap_dg)
@@ -958,9 +956,9 @@ def test_dolfinx_discontinuous_geometry(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_equivalence_ufl_variable_and_diff(tmp_path: Path) -> None:
+def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
     """Verify scalar and nested tensor ufl.variable/ufl.diff forms match DOLFINx LU."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     bdry = mesh.locate_entities_boundary(
@@ -1081,9 +1079,9 @@ def test_dolfinx_equivalence_ufl_variable_and_diff(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs(tmp_path: Path) -> None:
+def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs() -> None:
     """Verify assembled MATAIJCUSPARSE + PCGAMG coarse h-independence and coeff forwarding."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     # Part A: 3D Q2 Poisson h-independence (n=4 vs n=8) with variable DG0 coeff & Constant
     its_by_n: dict[int, int] = {}
@@ -1161,13 +1159,13 @@ def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_examples_pmg_mode(tmp_path: Path) -> None:
+def test_dolfinx_examples_pmg_mode() -> None:
     """Verify --pc pmg across poisson (non-SPD), linear_elasticity (BlockJacobi), and stokes."""
     import examples.linear_elasticity as ex_elast
     import examples.poisson as ex_pois
     import examples.stokes as ex_stokes
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     r_p = ex_pois.run(
         dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False

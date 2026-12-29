@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix.ufl
 import numpy as np
 import pytest
@@ -62,8 +60,7 @@ def _make_mesh_and_dofmap(
     ],
 )
 def test_qdata_caching_matches_direct_across_elements(
-    cell_name: str, degree: int, tmp_path: Path
-) -> None:
+    cell_name: str, degree: int) -> None:
     """cache_jacobian_data=True matches False to ~1e-12 with 0 B register spills."""
     coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap(cell_name, degree)
     u = ufl.Coefficient(V)
@@ -74,7 +71,7 @@ def test_qdata_caching_matches_direct_across_elements(
     ) * ufl.dx(metadata={"quadrature_degree": 2 * degree})
 
     jac_action, dx_c = prepare_jacobian_action_form(F, u)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_ref = compile_form(
         jac_action,
         mode="action",
@@ -111,7 +108,7 @@ def test_qdata_caching_matches_direct_across_elements(
 
 
 @pytest.mark.gpu
-def test_qdata_caching_subdomains_and_mixed_facets(tmp_path: Path) -> None:
+def test_qdata_caching_subdomains_and_mixed_facets() -> None:
     """Subdomain-tagged cell integrals dx(1)+dx(2) and mixed dx+ds match uncached exactly."""
     coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap("quadrilateral", 2)
     u = ufl.Coefficient(V)
@@ -122,7 +119,7 @@ def test_qdata_caching_subdomains_and_mixed_facets(tmp_path: Path) -> None:
         + (1.0 + 0.5 * u) * u * v * ufl.ds
     )
     jac_action, dx_c = prepare_jacobian_action_form(F, u)
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     op_ref = compile_form(
         jac_action,
         mode="action",
@@ -172,7 +169,7 @@ def test_qdata_caching_subdomains_and_mixed_facets(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
-def test_snes_qdata_caching_and_dirty_invalidation(tmp_path: Path) -> None:
+def test_snes_qdata_caching_and_dirty_invalidation() -> None:
     """SNESProblem qdata caching stays exact across u, coeff, and constant updates."""
     coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap("triangle", 2)
     u = ufl.Coefficient(V)
@@ -192,7 +189,7 @@ def test_snes_qdata_caching_and_dirty_invalidation(tmp_path: Path) -> None:
     u1 = 0.3 * rng.standard_normal(n_dofs)
     dx_np = rng.standard_normal(n_dofs)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dofmap) as mesh,
         SNESProblem(
@@ -264,7 +261,7 @@ def test_snes_qdata_caching_and_dirty_invalidation(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
-def test_ts_qdata_caching_shift_and_bdf_history(tmp_path: Path) -> None:
+def test_ts_qdata_caching_shift_and_bdf_history() -> None:
     """TSProblem qdata caching matches uncached across shifts and TSBDF steps."""
     coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap("quadrilateral", 2)
     u = ufl.Coefficient(V)
@@ -281,7 +278,7 @@ def test_ts_qdata_caching_shift_and_bdf_history(tmp_path: Path) -> None:
     u_init = 0.2 * np.sin(np.pi * dof_coords[:, 0]) * np.sin(np.pi * dof_coords[:, 1])
     dx_np = rng.standard_normal(n_dofs)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dofmap) as mesh,
         TSProblem(
@@ -348,7 +345,7 @@ def test_ts_qdata_caching_shift_and_bdf_history(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.dolfinx
-def test_dolfinx_qdata_caching_nonlinear_and_ts(tmp_path: Path) -> None:
+def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
     """cufem.dolfinx NonlinearProblem and ts_problem forward cache_jacobian_data cleanly."""
     dfem = pytest.importorskip("dolfinx.fem")
     dmesh = pytest.importorskip("dolfinx.mesh")
@@ -368,7 +365,7 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts(tmp_path: Path) -> None:
     v = ufl.TestFunction(V)
     F_ref = ((1.0 + u_ref * u_ref) * ufl.inner(ufl.grad(u_ref), ufl.grad(v)) - 1.0 * v) * ufl.dx
     F_qd = ((1.0 + u_qd * u_qd) * ufl.inner(ufl.grad(u_qd), ufl.grad(v)) - 1.0 * v) * ufl.dx
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
 
     with (
         cdx.NonlinearProblem(

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix
 import basix.ufl
 import numpy as np
@@ -82,7 +80,7 @@ def _check_taylor_order2(prob: SNESProblem, u0_np: np.ndarray, du_np: np.ndarray
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_nonlinear_plaplacian_taylor_and_snes_solve(tmp_path: Path) -> None:
+def test_nonlinear_plaplacian_taylor_and_snes_solve() -> None:
     """Verify exact GPU Jacobian (2nd-order Taylor) and full Newton-Krylov SNES solve."""
     coords, coord_dm = _unit_square_triangles(5, 5)
     ct = basix.CellType.triangle
@@ -100,7 +98,7 @@ def test_nonlinear_plaplacian_taylor_and_snes_solve(tmp_path: Path) -> None:
     F = ((eps + ufl.inner(grad_u, grad_u)) * ufl.inner(grad_u, ufl.grad(v)) - 2.0 * v) * ufl.dx
 
     g_bc = 0.25 * dof_coords[:, 0] + 0.1 * dof_coords[:, 1]
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
@@ -150,7 +148,7 @@ def test_nonlinear_plaplacian_taylor_and_snes_solve(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_3d_neohookean_hyperelasticity_taylor(tmp_path: Path) -> None:
+def test_3d_neohookean_hyperelasticity_taylor() -> None:
     """Verify exact GPU Jacobian on 3D finite-strain Neo-Hookean hyperelasticity."""
     coords, coord_dm = _unit_cube_tets(2, 2, 2)
     ct = basix.CellType.tetrahedron
@@ -175,7 +173,7 @@ def test_3d_neohookean_hyperelasticity_taylor(tmp_path: Path) -> None:
     psi = (mu / 2.0) * (Ic - 3.0) - mu * ufl.ln(J_det) + (lam / 2.0) * (ufl.ln(J_det) ** 2)
     F_res = ufl.derivative(psi * ufl.dx, u, v)
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_scalar, block_size=bs) as mesh,
         SNESProblem(
@@ -192,7 +190,7 @@ def test_3d_neohookean_hyperelasticity_taylor(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_taylor_hood_stokes_matnest(tmp_path: Path) -> None:
+def test_taylor_hood_stokes_matnest() -> None:
     """Verify mixed P2-P1 Taylor-Hood Stokes compiled into a GPU-resident PETSc MatNest."""
     # Use exact unit-square triangulation so _boundary_dofs_box selects 100% of dOmega
     xs = np.linspace(0.0, 1.0, 5)
@@ -216,7 +214,7 @@ def test_taylor_hood_stokes_matnest(tmp_path: Path) -> None:
     v, q = ufl.TestFunctions(W)
     a = (ufl.inner(ufl.grad(u), ufl.grad(v)) - p * ufl.div(v) - q * ufl.div(u)) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with (
         MeshGPU(coords, coord_dm, dm_u, num_dofs=n_u_scalar, block_size=2, bc_dofs=bc_u) as mesh_u,
         MeshGPU(coords, coord_dm, dm_p, num_dofs=n_p, block_size=1) as mesh_p,
@@ -259,7 +257,7 @@ def test_taylor_hood_stokes_matnest(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_robin_exterior_facet_and_sipg_dg_poisson(tmp_path: Path) -> None:
+def test_robin_exterior_facet_and_sipg_dg_poisson() -> None:
     """Verify ds (Robin BC) and dS + ds + dx (SIPG DG Poisson) on GPU."""
     # 1. Exact exterior facet Robin integral check: int_{dOmega} 3.0 * u * v ds on unit square
     coords_sq = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=np.float64)
@@ -271,7 +269,7 @@ def test_robin_exterior_facet_and_sipg_dg_poisson(tmp_path: Path) -> None:
     V1 = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 1))
     u1, v1 = ufl.TrialFunction(V1), ufl.TestFunction(V1)
     a_robin = (3.0 * u1 * v1) * ufl.ds
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_robin = compile_form(a_robin, mode="action", compile_options=opts)
 
     with MeshGPU(coords_sq, dm_sq, dm_sq, num_dofs=4) as mesh_sq:
