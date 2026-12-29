@@ -4,6 +4,11 @@ Demonstrates pure-UFL Streamline-Upwind Petrov-Galerkin (SUPG) stabilization usi
 ``CellDiameter`` and ``min_value``, non-symmetric ``GMRES`` solves, reusable
 ``cufem.dolfinx.CompiledScalar`` evaluation for the L2 norm, and optional VTX output.
 
+Note: ``cufem.cufc`` currently lowers first-order spatial derivatives only, so the
+strong-form diffusion term ``-nu * div(grad(u))`` is omitted from the SUPG residual.
+This formulation is exact for affine P1/Q1 elements; for ``--degree >= 2`` or curved
+meshes the strong-form Laplacian stabilization term is omitted.
+
 Examples:
     # 2D Q1 SUPG boundary-layer solve on GPU (default)
     python examples/supg_convection_diffusion.py --n 32
@@ -75,6 +80,8 @@ def build_problem(
     dx_q = ufl.Measure("dx", domain=msh, metadata={"quadrature_degree": q_deg})
     conv_u = ufl.dot(beta, ufl.grad(u))
     conv_v = ufl.dot(beta, ufl.grad(v))
+    # Note: cufc lowers first-order spatial derivatives only, so -nu * div(grad(u)) is omitted
+    # here (exact for affine P1/Q1; higher degrees omit the strong-form Laplacian term).
     a = (nu_c * ufl.inner(ufl.grad(u), ufl.grad(v)) + conv_u * v + tau * conv_u * conv_v) * dx_q
     L = (f_rhs * v + tau * f_rhs * conv_v) * dx_q
 
@@ -258,7 +265,12 @@ def main() -> None:
         description="2D SUPG convection-diffusion (cufem vs. DOLFINx)"
     )
     parser.add_argument("--n", type=int, default=32, help="Mesh subdivisions per axis")
-    parser.add_argument("--degree", type=int, default=1, help="Lagrange polynomial degree")
+    parser.add_argument(
+        "--degree",
+        type=int,
+        default=1,
+        help="Lagrange polynomial degree (strong-form -nu*div(grad(u)) omitted; exact for P1/Q1)",
+    )
     parser.add_argument("--nu", type=float, default=1e-3, help="Diffusivity coefficient")
     parser.add_argument(
         "--cell-type",

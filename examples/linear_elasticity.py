@@ -120,7 +120,7 @@ def _energy_form(u_sol: Any, mu: float, lam: float) -> ufl.Form:
     return 0.5 * ufl.inner(_stress(u_sol, mu, lam), ufl.grad(u_sol)) * ufl.dx
 
 
-def _rigid_body_modes_3d(V: Any) -> list[Any]:
+def _rigid_body_modes_3d(V: Any, bcs: list[Any] | None = None) -> list[Any]:
     modes = []
     for k in range(3):
         fn = fem.Function(V)
@@ -141,6 +141,13 @@ def _rigid_body_modes_3d(V: Any) -> list[Any]:
         fn = fem.Function(V)
         fn.interpolate(fn_expr)
         modes.append(fn)
+    if bcs:
+        for bc in bcs:
+            dofs_raw, _ = bc.dof_indices()
+            for fn in modes:
+                fn.x.array[dofs_raw] = 0.0
+        for fn in modes:
+            fn.x.scatter_forward()
     return modes
 
 
@@ -210,7 +217,7 @@ def solve_cufem(
                 spaces.append(V_l)
                 a_levels.append(a_l)
                 bcs_levels.append(bcs_l)
-            rbm = _rigid_body_modes_3d(spaces[0])
+            rbm = _rigid_body_modes_3d(spaces[0], bcs=bcs_levels[0])
             pmg = stack.enter_context(
                 cdx.p_multigrid(
                     a_levels,

@@ -1186,3 +1186,74 @@ def test_dolfinx_examples_pmg_mode() -> None:
     assert r_s["cufem"]["converged_reason"] > 0
     assert r_s["u_rel_err"] < 1e-8
     assert r_s["p_rel_err"] < 1e-7
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
+    """Verify clamped BC DOFs are zeroed in near-nullspace modes and matrix-free PMG keeps them."""
+    import examples.linear_elasticity as ex_elast
+
+    opts = CompileOptions()
+    prob = ex_elast.build_problem(n=2, degree=2)
+    msh = prob["msh"]
+    V2 = prob["V"]
+    mu, lam = prob["mu"], prob["lam"]
+    clamp_facets, fdim = prob["clamp_facets"], prob["fdim"]
+    V1 = fem.functionspace(msh, ("Lagrange", 1, (3,)))
+    u1, v1 = ufl.TrialFunction(V1), ufl.TestFunction(V1)
+    a1 = ufl.inner(ex_elast._stress(u1, mu, lam), ufl.grad(v1)) * ufl.dx
+    clamp_dofs = fem.locate_dofs_topological(V1, fdim, clamp_facets)
+    bcs1 = [fem.dirichletbc(np.zeros(3, dtype=np.float64), clamp_dofs, V1)]
+    a_levels = [a1, prob["a"]]
+    bcs_levels = [bcs1, prob["bcs"]]
+
+    n_owned = int(V1.dofmap.index_map.size_local) * int(V1.dofmap.bs)
+    owned_bc = cdx.extract_bcs(V1, bcs1, dtype=np.float64).owned_dofs
+    assert owned_bc.size > 0
+
+    rbm = ex_elast._rigid_body_modes_3d(V1)
+    assert any(np.any(fn.x.array[owned_bc] != 0.0) for fn in rbm)
+    rbm_orig = [np.array(fn.x.array[:n_owned], copy=True) for fn in rbm]
+
+    # 1. Matrix-free coarse PMG attaches near-nullspace with zeroed clamped BC DOFs
+    with cdx.p_multigrid(
+        a_levels,
+        [V1, V2],
+        bcs=bcs_levels,
+        assemble_coarse=False,
+        coarse_near_nullspace=rbm,
+        compile_options=opts,
+        warn_on_spills=False,
+    ) as pmg:
+        ns_mf = pmg.coarse_mat.getNearNullSpace()
+        assert ns_mf is not None
+        vecs_mf = ns_mf.getVecs()
+        assert len(vecs_mf) == 6
+        for v in vecs_mf:
+            arr = v.getArray(readonly=True)
+            assert np.all(arr[owned_bc] == 0.0)
+
+    # Caller's input modes must not be mutated
+    for fn, orig in zip(rbm, rbm_orig, strict=True):
+        np.testing.assert_array_equal(fn.x.array[:n_owned], orig)
+
+    # 2. Assembled coarse matrix zeroes clamped BC DOFs on near-nullspace
+    A_c = cdx.assemble_coarse_matrix(a1, bcs=bcs1, near_nullspace=rbm)
+    try:
+        ns_asm = A_c.getNearNullSpace()
+        assert ns_asm is not None
+        vecs_asm = ns_asm.getVecs()
+        assert len(vecs_asm) == 6
+        for v in vecs_asm:
+            arr = v.getArray(readonly=True)
+            assert np.all(arr[owned_bc] == 0.0)
+    finally:
+        A_c.destroy()
+
+    # 3. Example helper zeroes clamped BC DOFs when bcs are passed
+    rbm_clamped = ex_elast._rigid_body_modes_3d(V1, bcs=bcs1)
+    assert len(rbm_clamped) == 6
+    for fn in rbm_clamped:
+        assert np.all(fn.x.array[owned_bc] == 0.0)

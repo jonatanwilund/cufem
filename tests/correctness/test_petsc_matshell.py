@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -251,6 +252,34 @@ def test_nonsymmetric_gmres_and_transpose() -> None:
         z_gpu.destroy()
 
 
+def _run_petsc_log_view_stage(script: str, stage_name: str) -> str:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    out = res.stdout
+    marker = f"Event Stage 1: {stage_name}"
+    assert marker in out, out
+    return out.split(marker, 1)[1]
+
+
+def _assert_zero_log_view_transfers(stage_text: str, *event_names: str) -> None:
+    # Trailing -log_view columns: CpuToGpu_Count, CpuToGpu_Size, GpuToCpu_Count, GpuToCpu_Size, %F
+    for ev_name in event_names:
+        lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith(f"{ev_name} ")]
+        assert lines, f"Missing {ev_name} in stage:\n{stage_text}"
+        tokens = lines[0].split()
+        c2g_count = int(tokens[-5])
+        g2c_count = int(tokens[-3])
+        assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
+        assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"
+
+
 @pytest.mark.gpu
 @pytest.mark.petsc
 def test_zero_host_device_transfers_during_kspsolve() -> None:
@@ -299,39 +328,14 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
     assert ksp.getConvergedReason() > 0
     ksp.destroy(); x.destroy(); b.destroy()
 """
-    import os
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-    res = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-    )
-    out = res.stdout
-    # Locate the GPU_SOLVE_ONLY stage section and verify MatMult has 0 CpuToGpu and 0 GpuToCpu
-    marker = "Event Stage 1: GPU_SOLVE_ONLY"
-    assert marker in out, out
-    stage_text = out.split(marker, 1)[1]
-    matmult_lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith("MatMult ")]
-    assert matmult_lines, stage_text
-    # Trailing -log_view columns: CpuToGpu_Count, CpuToGpu_Size, GpuToCpu_Count, GpuToCpu_Size, %F
-    tokens = matmult_lines[0].split()
-    # Columns near the end: count_c2g, size_c2g, count_g2c, size_g2c, pct_gpu
-    c2g_count = int(tokens[-5])
-    g2c_count = int(tokens[-3])
-    assert c2g_count == 0, f"Unexpected CpuToGpu copies in MatMult: {matmult_lines[0]}"
-    assert g2c_count == 0, f"Unexpected GpuToCpu copies in MatMult: {matmult_lines[0]}"
+    stage_text = _run_petsc_log_view_stage(script, "GPU_SOLVE_ONLY")
+    _assert_zero_log_view_transfers(stage_text, "MatMult")
 
 
 @pytest.mark.gpu
 @pytest.mark.petsc
 def test_zero_host_device_transfers_pc_jacobi_setup() -> None:
     """Verify PCJACOBI setup/apply has 0 host-device copies with fixdiagonal=False."""
-    import os
-
     script = """
 import basix, basix.ufl, numpy as np, ufl
 import petsc4py
@@ -378,27 +382,8 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
     assert ksp.getConvergedReason() > 0
     ksp.destroy(); x.destroy(); b.destroy()
 """
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-    res = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-    )
-    out = res.stdout
-    marker = "Event Stage 1: GPU_SOLVE_ONLY"
-    assert marker in out, out
-    stage_text = out.split(marker, 1)[1]
-    for ev_name in ("PCSetUp", "PCApply"):
-        lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith(f"{ev_name} ")]
-        assert lines, f"Missing {ev_name} in stage:\n{stage_text}"
-        tokens = lines[0].split()
-        c2g_count = int(tokens[-5])
-        g2c_count = int(tokens[-3])
-        assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
-        assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"
+    stage_text = _run_petsc_log_view_stage(script, "GPU_SOLVE_ONLY")
+    _assert_zero_log_view_transfers(stage_text, "PCSetUp", "PCApply")
 
 
 @pytest.mark.gpu
@@ -463,8 +448,6 @@ def test_vec_stride_minmax_parity() -> None:
 @pytest.mark.petsc
 def test_vec_stride_minmax_zero_petsc_d2h_transfers() -> None:
     """Verify vec_stride_minmax performs zero PETSc VecCUDACopyFrom transfers."""
-    import os
-
     script = """
 import numpy as np
 import petsc4py
@@ -489,19 +472,7 @@ np.testing.assert_allclose(mins[0], data[0::bs].min(), rtol=1e-6, atol=1e-6)
 np.testing.assert_allclose(maxs[-1], data[bs-1::bs].max(), rtol=1e-6, atol=1e-6)
 vec.destroy()
 """
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-    res = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-    )
-    out = res.stdout
-    marker = "Event Stage 1: STRIDE_MINMAX_ONLY"
-    assert marker in out, out
-    stage_text = out.split(marker, 1)[1]
+    stage_text = _run_petsc_log_view_stage(script, "STRIDE_MINMAX_ONLY")
     assert "VecCUDACopyFrom" not in stage_text, (
         f"Unexpected VecCUDACopyFrom in STRIDE_MINMAX_ONLY:\n{stage_text}"
     )

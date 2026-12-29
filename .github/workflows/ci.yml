@@ -54,5 +54,17 @@ jobs:
           print('Acyclic layering check passed.')
           "
 
+      - name: Check Python syntax (src, tests, benchmarks, examples)
+        run: |
+          uv run python -c "
+          import ast, pathlib
+          count = 0
+          for root in ('src', 'tests', 'benchmarks', 'examples'):
+              for p in sorted(pathlib.Path(root).rglob('*.py')):
+                  ast.parse(p.read_text(), filename=str(p))
+                  count += 1
+          print(f'Syntax check passed for {count} files.')
+          "
+
       - name: Run CPU-only unit tests
         run: uv run pytest -q --tb=short tests/unit/ -m "not gpu and not petsc and not dolfinx"
