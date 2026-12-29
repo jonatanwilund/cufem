@@ -2030,6 +2030,29 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
                     J.mult(dx_v, ys_v)
                     np.testing.assert_array_equal(ys_v.getArray(readonly=True), 0.0)
 
+                    # Guard against custom-space dynamic coefficients under overlap
+                    from cufem.petsc import create_cuda_vec
+
+                    bad_vec = create_cuda_vec(
+                        n_owned + 1, global_size=None, comm=comm, block_size=1
+                    )
+                    try:
+                        b_int, b_bnd = tsp._get_bound_ijac_overlap()
+                        try:
+                            tsp._halo.execute_overlapped(
+                                b_int,
+                                b_bnd,
+                                ys_v,
+                                dyn_global_vecs={0: bad_vec},
+                            )
+                            raise AssertionError(
+                                "Expected ValueError for mismatched dyn_global_vecs"
+                            )
+                        except ValueError as exc:
+                            assert "dyn_global_vecs" in str(exc), str(exc)
+                    finally:
+                        bad_vec.destroy()
+
                     dx_v.destroy()
                     y0_v.destroy()
                     ys_v.destroy()

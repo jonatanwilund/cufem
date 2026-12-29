@@ -17,16 +17,8 @@ from cufem.cufc.codegen.cuda_emitter import (
 )
 from cufem.cufc.frontend.basix_tables import ElementTable
 from cufem.cufc.ir.gpu_ir import CoeffEvalSpec, KernelIR
+from cufem.cufc.ir.sum_factorization import is_cell_constant_coeff
 from cufem.cufc.optimize.strategy import DofmapLayout, ExecutionStrategy, LaunchPlan
-
-
-def _is_cell_constant_coeff(ce: CoeffEvalSpec) -> bool:
-    return (
-        ce.table.scalar_num_dofs == 1
-        and ce.needs_value
-        and not ce.needs_grad
-        and bool(np.allclose(ce.table.values, 1.0, atol=1e-14))
-    )
 
 
 def _tables_equal(a: ElementTable, b: ElementTable) -> bool:
@@ -89,6 +81,9 @@ def _emit_constant_tables(
 
     coeff_names: dict[int, tuple[str, str]] = {}
     for ce in ir.coeff_evals:
+        if is_cell_constant_coeff(ce):
+            coeff_names[ce.coeff_index] = ("", "")
+            continue
         v_name: str | None = None
         g_name: str | None = None
         for idx_em, (prev_tab, pv, pg) in enumerate(emitted_tables):
@@ -222,6 +217,21 @@ def _emit_one_thread_per_cell(
         ci = ce.coeff_index
         n_c = ce.table.scalar_num_dofs
         bs_c = ce.num_components
+        if is_cell_constant_coeff(ce):
+            lines.append(f"{b}const int c_dof_{ci} = coeff_dofmap_{ci}[cell];")
+            for comp in range(bs_c):
+                idx_expr = f"c_dof_{ci} * {bs_c} + {comp}" if bs_c > 1 else f"c_dof_{ci}"
+                if ce.is_action_coeff and not is_scalar:
+                    lines.append(
+                        f"{b}const {ctype} w{ci}_val_{comp} = "
+                        f"(has_x_bc && x_bc_mask[{idx_expr}]) "
+                        f"? {zero} : coeff_vec_{ci}[{idx_expr}];"
+                    )
+                else:
+                    lines.append(
+                        f"{b}const {ctype} w{ci}_val_{comp} = coeff_vec_{ci}[{idx_expr}];"
+                    )
+            continue
         for i in range(n_c):
             lines.append(
                 f"{b}const int cdof_{ci}_{i} = coeff_dofmap_{ci}[{i} * num_cells + cell];"
@@ -267,6 +277,8 @@ def _emit_one_thread_per_cell(
 
     # Stage 2 (B): Evaluate coefficients at quadrature point q
     for ce in ir.coeff_evals:
+        if is_cell_constant_coeff(ce):
+            continue
         ci = ce.coeff_index
         n_c = ce.table.scalar_num_dofs
         bs_c = ce.num_components
@@ -475,7 +487,7 @@ def _emit_cooperative_cell_kernel(
     coeff_offs: dict[int, int] = {}
     cell_const_coeffs: list[CoeffEvalSpec] = []
     for ce in ir.coeff_evals:
-        if _is_cell_constant_coeff(ce):
+        if is_cell_constant_coeff(ce):
             cell_const_coeffs.append(ce)
             continue
         coeff_offs[ce.coeff_index] = offset

@@ -173,7 +173,8 @@ class ScalarNode:
 class ScalarGraph:
     """Deduplicated scalar expression DAG with algebraic simplification and differentiation."""
 
-    def __init__(self) -> None:
+    def __init__(self, scalar_bytes: int = 8) -> None:
+        self.scalar_bytes = scalar_bytes
         self._nodes: list[ScalarNode] = []
         self._lookup: dict[tuple[Any, ...], int] = {}
 
@@ -205,7 +206,13 @@ class ScalarGraph:
         return self._intern(op, (), None, meta, dep, side)
 
     def op(self, kind: OpKind, *arg_ids: int) -> int:
-        """Create (or reuse) an operation node with constant folding and algebraic identities."""
+        """Create (or reuse) an operation node with constant folding and algebraic identities.
+
+        Note: For ``OpKind.DIV``, the reciprocal CSE rewrite ``a / b -> a * (1 / b)`` assumes
+        runtime denominators ``b`` lie within the normal floating-point range where ``1 / b``
+        neither overflows to ``±Inf`` nor underflows to ``0.0``. Literal denominators outside
+        the normal finite range of ``self.scalar_bytes`` are kept as ``DIV`` without folding.
+        """
         if kind == OpKind.NEG:
             (a,) = arg_ids
             na = self._nodes[a]
@@ -274,7 +281,16 @@ class ScalarGraph:
                 assert na.value is not None and nb.value is not None
                 return self.literal(na.value / nb.value)
             if nb.op == OpKind.LITERAL and nb.value is not None and nb.value != 0.0:
-                return self.op(OpKind.MUL, a, self.literal(1.0 / nb.value))
+                if self.scalar_bytes == 4:
+                    min_normal, max_finite = 1.1754943508222875e-38, 3.4028234663852886e38
+                else:
+                    min_normal, max_finite = 2.2250738585072014e-308, 1.7976931348623157e308
+                abs_b = abs(nb.value)
+                if min_normal <= abs_b <= max_finite:
+                    inv = 1.0 / nb.value
+                    if math.isfinite(inv) and min_normal <= abs(inv) <= max_finite:
+                        return self.op(OpKind.MUL, a, self.literal(inv))
+                return self._intern(OpKind.DIV, (a, b), None, (), max(na.dep, nb.dep))
             if na.op == OpKind.LITERAL and na.value == 1.0:
                 return self._intern(OpKind.DIV, (a, b), None, (), max(na.dep, nb.dep))
             if na.op == OpKind.LITERAL and na.value == -1.0:
@@ -895,9 +911,11 @@ class _UFLScalarLowerer:
         )
 
 
-def build_scalar_graph(integrand: Any, form_spec: FormSpec) -> tuple[ScalarGraph, int]:
+def build_scalar_graph(
+    integrand: Any, form_spec: FormSpec, *, scalar_bytes: int = 8
+) -> tuple[ScalarGraph, int]:
     """Lower a preprocessed UFL integrand into a deduplicated ``ScalarGraph`` and root ID."""
-    graph = ScalarGraph()
+    graph = ScalarGraph(scalar_bytes=scalar_bytes)
     lowerer = _UFLScalarLowerer(graph, form_spec)
     root_id = lowerer.lower(integrand)
     return graph, root_id
@@ -966,7 +984,7 @@ def differentiate_wrt_terminal(graph: ScalarGraph, root_id: int, terminal_id: in
 
 def prune_graph(graph: ScalarGraph, roots: tuple[int, ...]) -> tuple[ScalarGraph, tuple[int, ...]]:
     """Copy only nodes reachable from ``roots`` into a compact, topologically ordered graph."""
-    new_graph = ScalarGraph()
+    new_graph = ScalarGraph(scalar_bytes=graph.scalar_bytes)
     old_to_new: dict[int, int] = {}
 
     def _copy(old_id: int) -> int:

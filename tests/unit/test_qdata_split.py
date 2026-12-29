@@ -310,3 +310,41 @@ def test_reciprocal_cse_and_constant_divisor_folding() -> None:
     r_neg = g.op(OpKind.DIV, g.literal(-1.0), b)
     assert abs(_eval(r_neg) - (-1.0 / 3.25)) < 1e-15
     assert sum(n.op == OpKind.DIV for n in g.nodes) == 1
+
+
+def test_scalar_bytes_propagation_and_reciprocal_cse_safe_range() -> None:
+    """KernelIR.scalar_bytes propagates to split IRs and subnormal literals are not folded."""
+    from cufem.cufc.ir.graph import DependencyKind, ScalarGraph
+
+    dom = _domain("triangle")
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 2))
+    u = ufl.Coefficient(V)
+    v = ufl.TestFunction(V)
+    F = (ufl.exp(u) * ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+    jac_action, dx_c = prepare_jacobian_action_form(F, u)
+    spec = analyze_form(jac_action, mode="action", action_coefficient=dx_c)
+
+    ir32 = lower_integral_to_ir(spec, scalar_bytes=4)
+    assert ir32.scalar_bytes == 4
+    split32 = split_jacobian_qdata(ir32)
+    assert split32 is not None
+    assert split32.setup_ir.scalar_bytes == 4
+    assert split32.action_ir.scalar_bytes == 4
+    assert split32.setup_ir.qpoint_graph.scalar_bytes == 4
+    assert split32.action_ir.qpoint_graph.scalar_bytes == 4
+
+    # FP64 subnormal denominator must NOT fold to MUL(..., Inf)
+    g64 = ScalarGraph(scalar_bytes=8)
+    x64 = g64.terminal(OpKind.COEFF_VAL, (0, 0), DependencyKind.VARYING)
+    sub64 = g64.op(OpKind.DIV, x64, g64.literal(1e-315))
+    assert g64.node(sub64).op == OpKind.DIV
+    norm64 = g64.op(OpKind.DIV, x64, g64.literal(2.0))
+    assert g64.node(norm64).op == OpKind.MUL
+
+    # FP32 subnormal denominator must NOT fold to MUL(..., Inf)
+    g32 = ScalarGraph(scalar_bytes=4)
+    x32 = g32.terminal(OpKind.COEFF_VAL, (0, 0), DependencyKind.VARYING)
+    sub32 = g32.op(OpKind.DIV, x32, g32.literal(1e-40))
+    assert g32.node(sub32).op == OpKind.DIV
+    norm32 = g32.op(OpKind.DIV, x32, g32.literal(4.0))
+    assert g32.node(norm32).op == OpKind.MUL

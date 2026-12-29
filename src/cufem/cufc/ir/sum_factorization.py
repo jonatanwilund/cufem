@@ -8,7 +8,62 @@ import numpy as np
 import numpy.typing as npt
 
 from cufem.cufc.frontend.basix_tables import TensorProductTable
-from cufem.cufc.ir.gpu_ir import KernelIR
+from cufem.cufc.ir.gpu_ir import CoeffEvalSpec, KernelIR
+
+STATIC_SMEM_LIMIT_BYTES: int = 49152
+DEFAULT_SMEM_TARGET_BYTES: int = 24576
+
+
+def is_cell_constant_coeff(ce: CoeffEvalSpec) -> bool:
+    """Return True if ``ce`` is a unit-valued DG0 cell-constant coefficient (value only)."""
+    return (
+        ce.table.scalar_num_dofs == 1
+        and ce.needs_value
+        and not ce.needs_grad
+        and bool(np.allclose(ce.table.values, 1.0, atol=1e-14))
+    )
+
+
+def needs_geometry(ir: KernelIR) -> bool:
+    """Return True if ``ir`` requires cell coordinate nodes in shared memory / registers."""
+    g = ir.geometry
+    return (
+        g.needs_jacobian
+        or g.needs_jacobian_inv
+        or g.needs_jacobian_det
+        or g.needs_spatial_coord
+        or g.needs_cell_vertices
+    )
+
+
+def diag_table_for_axis(test_ax: int | None, trial_ax: int | None, axis: int) -> str:
+    """Return the 1D diagonal product table name (``c_test_BB``/``BD``/``DD``) for ``axis``."""
+    count = (1 if test_ax == axis else 0) + (1 if trial_ax == axis else 0)
+    if count == 0:
+        return "c_test_BB"
+    if count == 1:
+        return "c_test_BD"
+    return "c_test_DD"
+
+
+@dataclass(frozen=True, slots=True)
+class SumFactSmemLayout:
+    """Shared-memory footprint and batching plan shared by cost model and tensor emitter."""
+
+    coord_scalars: int
+    slice_scalars: int
+    slab_scalars: int
+    n_coeff_slabs: int
+    n_out_slabs: int
+    n_extra_utmp_slabs: int
+    fixed_scalars: int
+    base_cell_scalars: int
+    cells_per_block: int
+    batch_size: int
+    cell_scalars: int
+    total_smem_scalars: int
+    total_smem_bytes: int
+    min_cell_smem_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,12 +174,7 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
         ctp = ce.table.tensor_product
         assert ctp is not None
         max_p1d = max(max_p1d, ctp.num_dofs_1d[0])
-        is_cell_const = (
-            all(p == 1 for p in ctp.num_dofs_1d)
-            and ce.needs_value
-            and not ce.needs_grad
-            and bool(np.allclose(ctp.basis_1d[0], 1.0, atol=1e-14))
-        )
+        is_cell_const = is_cell_constant_coeff(ce)
         coeff_plans.append(
             CoeffSumFactPlan(
                 coeff_index=ce.coeff_index,
@@ -175,6 +225,133 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
         test_needs_grad=test_needs_grad,
         test_is_collocated_identity=test_collocated,
         is_diagonal=is_diag,
+    )
+
+
+def count_3d_sumfact_slabs(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int]:
+    """Return ``(n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs)`` for a 3D hex kernel."""
+    n_coeff_slabs = sum(
+        ce.num_components * (2 if (not ce.is_collocated_identity and ce.needs_grad) else 1)
+        for ce in sf.coeff_plans
+        if not ce.is_cell_constant
+    )
+    needs_u_tmp = any(
+        (not ce.is_cell_constant) and (not ce.is_collocated_identity) for ce in sf.coeff_plans
+    )
+    if ir.mode in ("scalar", "qdata_setup"):
+        n_out_slabs = 0
+    elif sf.is_diagonal:
+        assert ir.test_table is not None
+        bs_test = ir.test_table.block_size
+        out_bs = (bs_test * bs_test) if ir.mode == "block_diagonal" else bs_test
+        n_out_slabs = sum(
+            len(
+                {
+                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 2)
+                    for t in ir.diagonal_terms
+                    if t.component == comp
+                }
+            )
+            for comp in range(out_bs)
+        )
+    else:
+        assert ir.test_table is not None
+        bs_test = ir.test_table.block_size
+        n_out_slabs = 0
+        for comp in range(bs_test):
+            if any(f.component == comp and f.deriv_axis in (None, 0, 1) for f in ir.fluxes):
+                n_out_slabs += 1
+            if any(f.component == comp and f.deriv_axis == 2 for f in ir.fluxes):
+                n_out_slabs += 1
+    n_extra_utmp_slabs = 1 if (n_out_slabs == 0 and needs_u_tmp) else 0
+    return n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs
+
+
+def compute_sumfact_smem(
+    ir: KernelIR,
+    sf: SumFactPlan,
+    *,
+    scalar_bytes: int,
+    max_smem_target: int = DEFAULT_SMEM_TARGET_BYTES,
+    cells_per_block_override: int | None = None,
+) -> SumFactSmemLayout:
+    """Compute exact per-cell/per-block shared memory layout shared by strategy & emitter."""
+    m1 = sf.m1d
+    pad_m1 = sf.pad_m1d
+    pc = sf.coord_tp.num_dofs_1d[0]
+    gdim = ir.gdim
+    is_no_test = ir.mode in ("scalar", "qdata_setup")
+    bs_test = 1 if ir.test_table is None else ir.test_table.block_size
+
+    coord_scalars = ((pc**sf.dim) * gdim) if needs_geometry(ir) else 0
+    slice_scalars = m1 * pad_m1
+    if sf.dim == 2:
+        slab_scalars = 0
+        n_coeff_slabs = 0
+        n_out_slabs = 0
+        n_extra_utmp_slabs = 0
+        fixed_scalars = coord_scalars
+        max_fwd_bs = max(
+            (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
+            default=1,
+        )
+    else:
+        slab_scalars = m1 * m1 * pad_m1
+        n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs = count_3d_sumfact_slabs(ir, sf)
+        fixed_scalars = (
+            coord_scalars + (n_coeff_slabs + n_out_slabs + n_extra_utmp_slabs) * slab_scalars
+        )
+        max_fwd_bs = max(
+            (
+                cp.num_components
+                for cp in sf.coeff_plans
+                if not cp.is_cell_constant and not cp.is_collocated_identity
+            ),
+            default=1,
+        )
+
+    base_cell_scalars = max(1, fixed_scalars + 3 * slice_scalars)
+    base_cell_smem_bytes = base_cell_scalars * scalar_bytes
+
+    tpc = m1 * m1
+    if cells_per_block_override is not None:
+        cells_per_block = max(1, cells_per_block_override)
+    else:
+        max_by_threads = max(1, 256 // max(1, tpc))
+        max_by_smem = (
+            max(1, max_smem_target // max(1, base_cell_smem_bytes))
+            if base_cell_smem_bytes > 0
+            else 32
+        )
+        target = max(1, min(32, 128 // max(1, tpc)))
+        cells_per_block = max(1, min(target, max_by_threads, max_by_smem, 64))
+
+    max_adj_bs = bs_test if (not is_no_test and not sf.is_diagonal) else 1
+    max_bs = max(1, max_fwd_bs, max_adj_bs)
+    if max_bs <= 1 or slice_scalars <= 0:
+        batch_size = 1
+    else:
+        budget_scalars = max_smem_target // max(1, cells_per_block * scalar_bytes)
+        avail_scalars = max(0, budget_scalars - fixed_scalars)
+        batch_size = max(1, min(max_bs, avail_scalars // (3 * slice_scalars)))
+
+    cell_scalars = max(1, fixed_scalars + 3 * batch_size * slice_scalars)
+    total_smem_scalars = cells_per_block * cell_scalars
+    return SumFactSmemLayout(
+        coord_scalars=coord_scalars,
+        slice_scalars=slice_scalars,
+        slab_scalars=slab_scalars,
+        n_coeff_slabs=n_coeff_slabs,
+        n_out_slabs=n_out_slabs,
+        n_extra_utmp_slabs=n_extra_utmp_slabs,
+        fixed_scalars=fixed_scalars,
+        base_cell_scalars=base_cell_scalars,
+        cells_per_block=cells_per_block,
+        batch_size=batch_size,
+        cell_scalars=cell_scalars,
+        total_smem_scalars=total_smem_scalars,
+        total_smem_bytes=total_smem_scalars * scalar_bytes,
+        min_cell_smem_bytes=base_cell_smem_bytes,
     )
 
 

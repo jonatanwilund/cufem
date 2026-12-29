@@ -121,6 +121,7 @@ class KernelIR:
     qdata_roots: tuple[int, ...] = ()
     qdata_layout: QDataLayout = QDataLayout.QPOINT_SOA
     use_active_cells: bool = False
+    scalar_bytes: int = 8
 
     @property
     def uses_active_cells(self) -> bool:
@@ -254,7 +255,9 @@ def lower_integral_to_ir(
             )
         facet_coord_table = tabulate_element_on_facets(form_spec.coordinate_element, facet_quad)
 
-    raw_graph, root_id = build_scalar_graph(integral.integrand, form_spec)
+    raw_graph, root_id = build_scalar_graph(
+        integral.integrand, form_spec, scalar_bytes=scalar_bytes
+    )
 
     scalar_root: int | None = None
     if is_scalar:
@@ -418,4 +421,5 @@ def lower_integral_to_ir(
         facet_test_table=facet_test_table,
         facet_coord_table=facet_coord_table,
         facet_coeff_tables=tuple(facet_coeff_tables_list),
+        scalar_bytes=scalar_bytes,
     )
