@@ -45,6 +45,38 @@ def format_literal(value: float, scalar_type: ScalarTypeName) -> str:
     return repr(float(value))
 
 
+def emit_kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
+    """Return the ordered CUDA kernel parameter declarations for ``ir``."""
+    ctype = cpp_scalar_type(scalar_type)
+    params: list[str] = []
+    if ir.uses_active_cells:
+        params.extend(
+            [
+                "int num_active_cells",
+                "const int* __restrict__ active_cells",
+            ]
+        )
+    params.extend(
+        [
+            "int num_cells",
+            "const int* __restrict__ test_dofmap",
+            "const int* __restrict__ coord_dofmap",
+            f"const {ctype}* __restrict__ coords",
+            f"{ctype}* __restrict__ y",
+            "const unsigned char* __restrict__ y_bc_mask",
+            "const unsigned char* __restrict__ x_bc_mask",
+        ]
+    )
+    for ce in ir.coeff_evals:
+        params.append(f"const int* __restrict__ coeff_dofmap_{ce.coeff_index}")
+        params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
+    if ir.num_constants > 0:
+        params.append(f"const {ctype}* __restrict__ constants")
+    if ir.num_qdata_slots > 0 and ir.mode != "qdata_setup":
+        params.append(f"const {ctype}* __restrict__ qdata")
+    return params
+
+
 def emit_constant_array(
     name: str,
     array: npt.NDArray[np.float64],

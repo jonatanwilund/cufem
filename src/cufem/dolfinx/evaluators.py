@@ -13,16 +13,13 @@ import ufl
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, from_device, to_device
 from cufem.dolfinx.forms import (
-    ExtractedFormData,
     extract_form_data,
-    merge_mesh_requirements,
+    mesh_for_extracted_forms,
     pack_form_constants,
 )
-from cufem.dolfinx.mesh import mesh_from_dolfinx
 from cufem.dolfinx.vectors import cuda_vec_to_function, sync_function_to_device
-from cufem.petsc._halo import HaloExchange
+from cufem.petsc._halo import ForwardScatter, HaloExchange
 from cufem.petsc.vec_interop import (
-    _import_petsc,
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
@@ -30,7 +27,6 @@ from cufem.petsc.vec_interop import (
     petsc_scalar_type,
     petsc_vec_buffer,
     validate_cuda_vec,
-    verify_cuda_vec_device,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import MatrixFreeOperator, compile_form
@@ -46,94 +42,6 @@ def _is_dolfinx_function(obj: Any) -> bool:
 
 def _is_cuda_buffer(obj: Any) -> bool:
     return hasattr(obj, "handle") and hasattr(obj, "size")
-
-
-def _mesh_for_extracted_form(
-    V: Any,
-    info: ExtractedFormData,
-    *,
-    bcs: Sequence[Any] | None = None,
-    scalar_type: str | None = None,
-    device_id: int | None = None,
-) -> MeshGPU:
-    (
-        cell_tags,
-        facet_tags,
-        needs_ext,
-        needs_int,
-        cell_sd,
-        ext_sd,
-        int_sd,
-    ) = merge_mesh_requirements(info)
-    st = scalar_type if scalar_type is not None else petsc_scalar_type()
-    return mesh_from_dolfinx(
-        V,
-        bcs=bcs,
-        cell_tags=cell_tags,
-        facet_tags=facet_tags,
-        include_exterior_facets=needs_ext,
-        include_interior_facets=needs_int,
-        required_cell_tags=cell_sd,
-        required_exterior_facet_tags=ext_sd,
-        required_interior_facet_tags=int_sd,
-        scalar_type=st,  # type: ignore[arg-type]
-        device_id=device_id,
-    )
-
-
-class _CoeffScatter:
-    """Lazy GPU-resident PETSc ``VecScatter`` for a distributed coefficient space."""
-
-    def __init__(self, V_c: Any, comm: Any, device: Any, device_id: int, stream: Any) -> None:
-        PETSc = _import_petsc()
-        imap = V_c.dofmap.index_map
-        bs = int(V_c.dofmap.bs)
-        n_owned_sc = int(imap.size_local)
-        n_local_sc = n_owned_sc + int(imap.num_ghosts)
-        self.n_owned = n_owned_sc * bs
-        self.n_local = n_local_sc * bs
-        self.stream = stream
-
-        r_start, r_end = imap.local_range
-        owned_g = np.arange(int(r_start), int(r_end), dtype=np.int64)
-        ghost_g = np.asarray(imap.ghosts, dtype=np.int64)
-        scalar_g = np.concatenate([owned_g, ghost_g])
-        if bs == 1:
-            g_idx = np.ascontiguousarray(scalar_g, dtype=PETSc.IntType)
-        else:
-            g_idx = np.empty(scalar_g.size * bs, dtype=PETSc.IntType)
-            for comp in range(bs):
-                g_idx[comp::bs] = scalar_g * bs + comp
-
-        device.set_current()
-        self.global_template = create_cuda_vec(
-            self.n_owned, global_size=None, comm=comm, block_size=bs
-        )
-        self.local_vec = create_cuda_vec(self.n_local, comm=PETSc.COMM_SELF, block_size=bs)
-        verify_cuda_vec_device(self.global_template, device_id, label="_CoeffScatter.global")
-        verify_cuda_vec_device(self.local_vec, device_id, label="_CoeffScatter.local")
-
-        is_from = PETSc.IS().createGeneral(g_idx, comm=PETSc.COMM_SELF)
-        is_to = PETSc.IS().createStride(self.n_local, 0, 1, comm=PETSc.COMM_SELF)
-        self.scatter = PETSc.Scatter().create(self.global_template, is_from, self.local_vec, is_to)
-        is_from.destroy()
-        is_to.destroy()
-        self._destroyed = False
-
-    def global_to_local(self, x_global: Any) -> Any:
-        PETSc = _import_petsc()
-        self.scatter.scatter(
-            x_global, self.local_vec, PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
-        )
-        return self.local_vec
-
-    def destroy(self) -> None:
-        if self._destroyed:
-            return
-        self.scatter.destroy()
-        self.global_template.destroy()
-        self.local_vec.destroy()
-        self._destroyed = True
 
 
 class _CompiledFormBase:
@@ -179,13 +87,13 @@ class _CompiledFormBase:
 
         self._owns_mesh = mesh_gpu is None
         if mesh_gpu is None:
-            mesh_gpu = _mesh_for_extracted_form(
+            mesh_gpu = mesh_for_extracted_forms(
                 self.V, info, bcs=bcs, scalar_type=st, device_id=device_id
             )
         self.mesh_gpu: MeshGPU = mesh_gpu
 
         self._owned_bufs: list[Any] = []
-        self._coeff_scatters: dict[int, _CoeffScatter] = {}
+        self._coeff_scatters: dict[int, ForwardScatter] = {}
         try:
             self.op: MatrixFreeOperator = mpi_compile_guard(
                 self.comm,
@@ -331,12 +239,19 @@ class _CompiledFormBase:
                         if v_size == n_owned and n_local != n_owned:
                             scatter = self._coeff_scatters.get(idx)
                             if scatter is None:
-                                scatter = _CoeffScatter(
-                                    V_c,
+                                r_start, r_end = imap.local_range
+                                scalar_g = np.concatenate(
+                                    [
+                                        np.arange(int(r_start), int(r_end), dtype=np.int64),
+                                        np.asarray(imap.ghosts, dtype=np.int64),
+                                    ]
+                                )
+                                scatter = ForwardScatter(
+                                    scalar_g,
+                                    int(imap.size_local),
+                                    bs,
                                     self.comm,
-                                    self.mesh_gpu.device,
                                     self.mesh_gpu.device_id,
-                                    self._stream,
                                 )
                                 self._coeff_scatters[idx] = scatter
                             vec_src = scatter.global_to_local(val)

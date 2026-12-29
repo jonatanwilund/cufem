@@ -10,6 +10,7 @@ from cufem.cufc.codegen.cuda_emitter import (
     emit_block_reduce_sum_helper,
     emit_constant_array,
     emit_geometry_computation,
+    emit_kernel_signature_params,
     emit_scheduled_dag,
     format_literal,
     format_qdata_index,
@@ -116,37 +117,6 @@ def _emit_constant_tables(
     return [d for d in decls if d], coeff_names
 
 
-def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
-    ctype = cpp_scalar_type(scalar_type)
-    params: list[str] = []
-    if ir.uses_active_cells:
-        params.extend(
-            [
-                "int num_active_cells",
-                "const int* __restrict__ active_cells",
-            ]
-        )
-    params.extend(
-        [
-            "int num_cells",
-            "const int* __restrict__ test_dofmap",
-            "const int* __restrict__ coord_dofmap",
-            f"const {ctype}* __restrict__ coords",
-            f"{ctype}* __restrict__ y",
-            "const unsigned char* __restrict__ y_bc_mask",
-            "const unsigned char* __restrict__ x_bc_mask",
-        ]
-    )
-    for ce in ir.coeff_evals:
-        params.append(f"const int* __restrict__ coeff_dofmap_{ce.coeff_index}")
-        params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
-    if ir.num_constants > 0:
-        params.append(f"const {ctype}* __restrict__ constants")
-    if ir.num_qdata_slots > 0 and ir.mode != "qdata_setup":
-        params.append(f"const {ctype}* __restrict__ qdata")
-    return params
-
-
 def _emit_one_thread_per_cell(
     ir: KernelIR,
     plan: LaunchPlan,
@@ -172,7 +142,7 @@ def _emit_one_thread_per_cell(
     threads = threads_override if threads_override is not None else plan.threads_per_block
     min_blocks = min_blocks_override if min_blocks_override is not None else plan.min_blocks_per_sm
     is_tagged = ir.uses_active_cells
-    params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
+    params = ",\n    ".join(emit_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads}, {min_blocks})',
         f"{ir.name}(",
@@ -520,7 +490,7 @@ def _emit_cooperative_cell_kernel(
 
     threads_per_block = tpc * cpb
     min_blocks = min_blocks_override if min_blocks_override is not None else plan.min_blocks_per_sm
-    params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
+    params = ",\n    ".join(emit_kernel_signature_params(ir, scalar_type))
 
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads_per_block}, {min_blocks})',

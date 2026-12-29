@@ -10,7 +10,9 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufem.petsc.vec_interop import comm_size
+from cufem.dolfinx.mesh import mesh_from_dolfinx
+from cufem.petsc.vec_interop import comm_size, petsc_scalar_type
+from cufem.runtime.mesh_gpu import MeshGPU
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,4 +256,37 @@ def merge_mesh_requirements(
         frozenset(cell_sd),
         frozenset(ext_sd),
         frozenset(int_sd),
+    )
+
+
+def mesh_for_extracted_forms(
+    V: Any,
+    *extracted: ExtractedFormData,
+    bcs: Sequence[Any] | None = None,
+    scalar_type: str | None = None,
+    device_id: int | None = None,
+) -> MeshGPU:
+    """Build a ``MeshGPU`` satisfying merged tag/facet requirements of extracted forms."""
+    (
+        cell_tags,
+        facet_tags,
+        needs_ext,
+        needs_int,
+        cell_sd,
+        ext_sd,
+        int_sd,
+    ) = merge_mesh_requirements(*extracted)
+    st = scalar_type if scalar_type is not None else petsc_scalar_type()
+    return mesh_from_dolfinx(
+        V,
+        bcs=bcs,
+        cell_tags=cell_tags,
+        facet_tags=facet_tags,
+        include_exterior_facets=needs_ext,
+        include_interior_facets=needs_int,
+        required_cell_tags=cell_sd,
+        required_exterior_facet_tags=ext_sd,
+        required_interior_facet_tags=int_sd,
+        scalar_type=st,  # type: ignore[arg-type]
+        device_id=device_id,
     )
