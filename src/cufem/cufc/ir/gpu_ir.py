@@ -120,6 +120,12 @@ class KernelIR:
     num_qdata_slots: int = 0
     qdata_roots: tuple[int, ...] = ()
     qdata_layout: QDataLayout = QDataLayout.QPOINT_SOA
+    use_active_cells: bool = False
+
+    @property
+    def uses_active_cells(self) -> bool:
+        """True when kernel takes ``(num_active_cells, active_cells)`` index indirection."""
+        return self.subdomain_id != "everywhere" or self.use_active_cells
 
     @property
     def output_roots(self) -> tuple[int, ...]:

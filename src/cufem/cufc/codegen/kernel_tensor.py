@@ -36,7 +36,7 @@ def _emit_int_constant_array(name: str, arr: npt.NDArray[np.int32], per_line: in
 def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
     ctype = cpp_scalar_type(scalar_type)
     params: list[str] = []
-    if ir.subdomain_id != "everywhere":
+    if ir.uses_active_cells:
         params.extend(
             [
                 "int num_active_cells",
@@ -412,7 +412,7 @@ def _emit_2d_quad_kernel(
     total_smem_scalars = cpb * cell_scalars
     threads_per_block = M * M * cpb
 
-    is_tagged = ir.subdomain_id != "everywhere"
+    is_tagged = ir.uses_active_cells
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads_per_block}, {min_blocks})',
@@ -1060,7 +1060,7 @@ def _emit_3d_hex_kernel(
     total_smem_scalars = cpb * cell_scalars
     threads_per_block = M * M * cpb
 
-    is_tagged = ir.subdomain_id != "everywhere"
+    is_tagged = ir.uses_active_cells
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads_per_block}, {min_blocks})',

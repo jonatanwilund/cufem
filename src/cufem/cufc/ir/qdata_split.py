@@ -357,6 +357,7 @@ def split_jacobian_qdata(
         num_qdata_slots=n_slots,
         qdata_roots=setup_roots,
         qdata_layout=qdata_layout,
+        use_active_cells=ir.use_active_cells,
     )
 
     # 2. Build action_ir replacing cut_nodes with QDATA_LOAD terminals
@@ -434,5 +435,6 @@ def split_jacobian_qdata(
         num_qdata_slots=n_slots,
         qdata_roots=(),
         qdata_layout=qdata_layout,
+        use_active_cells=ir.use_active_cells,
     )
     return SplitQDataIR(setup_ir=setup_ir, action_ir=action_ir, num_slots=n_slots)

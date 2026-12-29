@@ -8,6 +8,8 @@ from cufem.cufc.jit.nvrtc_backend import (
     compile_cuda_kernel,
     default_cache_dir,
     from_device,
+    preload_cubin_cache,
+    record_compiled_cubins,
     to_device,
 )
 
@@ -22,5 +24,7 @@ __all__ = [
     "from_device",
     "get_device_info",
     "inspect_kernel",
+    "preload_cubin_cache",
+    "record_compiled_cubins",
     "to_device",
 ]

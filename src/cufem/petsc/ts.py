@@ -24,6 +24,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
+    is_cell_everywhere_form,
     mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
@@ -144,6 +145,20 @@ class TSProblem:
         self._cache_jacobian_data = cache_jacobian_data
         self._qdata_dirty = True
         self._stream = get_petsc_stream()
+        mesh.bind_stream(self._stream)
+
+        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
+        self._halo: HaloExchange | None = (
+            HaloExchange(mesh, self.comm, stream=self._stream)
+            if comm_size(self.comm) > 1
+            else None
+        )
+        self._use_overlap: bool = (
+            self._halo is not None
+            and self._halo.can_overlap
+            and not autotune
+            and is_cell_everywhere_form(ifunction_form)
+        )
 
         # Construct symbolic shifted IJacobian: dF/du + shift * dF/du_dot
         domains = ifunction_form.ufl_domains()
@@ -271,6 +286,7 @@ class TSProblem:
                     max_regs_32bit=max_regs_32bit,
                     compile_options=compile_options,
                     warn_on_spills=warn_on_spills,
+                    use_active_cells=self._use_overlap,
                 ),
             )
 
@@ -305,6 +321,7 @@ class TSProblem:
                     compile_options=compile_options,
                     warn_on_spills=warn_on_spills,
                     cache_jacobian_data=cache_jacobian_data,
+                    use_active_cells=self._use_overlap,
                 ),
             )
 
@@ -407,13 +424,6 @@ class TSProblem:
             self._sync_coeff_buf_maps()
         if self._coeff_dms_by_obj:
             self._sync_coeff_dm_maps()
-
-        # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
-        self._halo: HaloExchange | None = (
-            HaloExchange(mesh, self.comm, stream=self._stream)
-            if comm_size(self.comm) > 1
-            else None
-        )
 
         # Persistent GPU state snapshots for Jacobian evaluation
         n_owned = mesh.num_owned_total_dofs
@@ -535,7 +545,11 @@ class TSProblem:
 
         # Lazy zero-allocation BoundOperators & analytical FLOP counts
         self._bound_ifunc: BoundOperator | None = None
+        self._bound_ifunc_int: BoundOperator | None = None
+        self._bound_ifunc_bnd: BoundOperator | None = None
         self._bound_ijac: BoundOperator | None = None
+        self._bound_ijac_int: BoundOperator | None = None
+        self._bound_ijac_bnd: BoundOperator | None = None
         self._bound_idiag: BoundOperator | None = None
         self._bound_rhs: BoundOperator | None = None
         self._ifunc_flops = _operator_total_flops(self.ifunction_op, mesh)
@@ -797,9 +811,21 @@ class TSProblem:
 
     def _invalidate_bindings(self) -> None:
         self._bound_ifunc = None
+        if self._bound_ifunc_int is not None:
+            self._bound_ifunc_int.close()
+        self._bound_ifunc_int = None
+        if self._bound_ifunc_bnd is not None:
+            self._bound_ifunc_bnd.close()
+        self._bound_ifunc_bnd = None
         if self._bound_ijac is not None:
             self._bound_ijac.close()
         self._bound_ijac = None
+        if self._bound_ijac_int is not None:
+            self._bound_ijac_int.close()
+        self._bound_ijac_int = None
+        if self._bound_ijac_bnd is not None:
+            self._bound_ijac_bnd.close()
+        self._bound_ijac_bnd = None
         self._qdata_dirty = True
         self._bound_idiag = None
         self._bound_rhs = None
@@ -931,6 +957,66 @@ class TSProblem:
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
 
+    def _get_bound_ifunc_overlap(self) -> tuple[BoundOperator, BoundOperator]:
+        assert self._halo is not None
+        assert self._halo.interior_subset is not None
+        assert self._halo.boundary_subset is not None
+        if self._bound_ifunc_int is None or self._bound_ifunc_bnd is None:
+            dyn = tuple(i for i in (self._ifunc_u_idx, self._ifunc_udot_idx) if i is not None)
+            owned_nbytes = self._halo.num_owned_dofs * self.ifunction_op.dtype.itemsize
+            self._bound_ifunc_int = self.ifunction_op.bind(
+                self.mesh,
+                coeff_buffers=self._ifunc_coeff_bufs,
+                coeff_dofmaps=self._ifunc_coeff_dms or None,
+                constants_buffer=self._ifunc_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                y_nbytes=owned_nbytes,
+                stream=self._stream,
+                cell_subset=self._halo.interior_subset,
+            )
+            self._bound_ifunc_bnd = self.ifunction_op.bind(
+                self.mesh,
+                coeff_buffers=self._ifunc_coeff_bufs,
+                coeff_dofmaps=self._ifunc_coeff_dms or None,
+                constants_buffer=self._ifunc_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                stream=self._stream,
+                cell_subset=self._halo.boundary_subset,
+            )
+        return self._bound_ifunc_int, self._bound_ifunc_bnd
+
+    def _get_bound_ijac_overlap(self) -> tuple[BoundOperator, BoundOperator]:
+        assert self._halo is not None
+        assert self._halo.interior_subset is not None
+        assert self._halo.boundary_subset is not None
+        if self._bound_ijac_int is None or self._bound_ijac_bnd is None:
+            dyn = tuple(i for i in (self._ijac_u_idx, self._ijac_udot_idx) if i is not None)
+            owned_nbytes = self._halo.num_owned_dofs * self.ijac_action_op.dtype.itemsize
+            self._bound_ijac_int = self.ijac_action_op.bind(
+                self.mesh,
+                coeff_buffers=self._ijac_coeff_bufs,
+                coeff_dofmaps=self._ijac_coeff_dms or None,
+                constants_buffer=self._ijac_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                y_nbytes=owned_nbytes,
+                stream=self._stream,
+                cell_subset=self._halo.interior_subset,
+            )
+            self._bound_ijac_bnd = self.ijac_action_op.bind(
+                self.mesh,
+                coeff_buffers=self._ijac_coeff_bufs,
+                coeff_dofmaps=self._ijac_coeff_dms or None,
+                constants_buffer=self._ijac_const_buf,
+                apply_bc_identity=False,
+                dynamic_coeff_indices=dyn,
+                stream=self._stream,
+                cell_subset=self._halo.boundary_subset,
+            )
+        return self._bound_ijac_int, self._bound_ijac_bnd
+
     def _eval_ifunction(self, ts: Any, t: float, u_vec: Any, udot_vec: Any, f_vec: Any) -> None:
         PETSc = _import_petsc()
         validate_cuda_vec(u_vec)
@@ -940,6 +1026,36 @@ class TSProblem:
             self._const_table.set_value(self.time_constant, float(t))
         if self.mesh.d_bc_mask is not None:
             self._refresh_time_bc(float(t))
+
+        if self._use_overlap and self._halo is not None:
+            b_int, b_bnd = self._get_bound_ifunc_overlap()
+            dyn_g: dict[int, Any] = {}
+            if self._ifunc_u_idx is not None:
+                dyn_g[self._ifunc_u_idx] = u_vec
+            if self._ifunc_udot_idx is not None:
+                dyn_g[self._ifunc_udot_idx] = udot_vec
+            self._halo.execute_overlapped(
+                b_int, b_bnd, f_vec, zero_output=True, dyn_global_vecs=dyn_g or None
+            )
+            if self._bc_res_cfg is not None:
+                hu_own = u_vec.getCUDAHandle("r")
+                hf_own = f_vec.getCUDAHandle("rw")
+                try:
+                    self._cc.launch(
+                        self._stream,
+                        self._bc_res_cfg,
+                        self._bc_res_kernel.kernel,
+                        self._bc_res_n,
+                        self.mesh.d_owned_bc_indices,
+                        np.uint64(int(hu_own)),
+                        self._bc_res_g,
+                        np.uint64(int(hf_own)),
+                    )
+                finally:
+                    f_vec.restoreCUDAHandle(hf_own, "rw")
+                    u_vec.restoreCUDAHandle(hu_own, "r")
+            PETSc.Log.logFlops(self._ifunc_flops)
+            return
 
         bound = self._get_bound_ifunc()
         if self._halo is not None:
@@ -1062,8 +1178,12 @@ class TSProblem:
         PETSc.Log.logFlops(self._rhs_flops)
 
     def _refresh_qdata(self) -> None:
-        bound = self._get_bound_ijac()
-        if not bound.has_qdata:
+        targets = (
+            self._get_bound_ijac_overlap()
+            if self._use_overlap
+            else (self._get_bound_ijac(),)
+        )
+        if not any(b.has_qdata for b in targets):
             self._qdata_dirty = False
             return
         hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
@@ -1074,7 +1194,9 @@ class TSProblem:
                 cptrs[self._ijac_u_idx] = int(hu)
             if self._ijac_udot_idx is not None and hud is not None:
                 cptrs[self._ijac_udot_idx] = int(hud)
-            bound.update_qdata(self._stream, coeff_ptrs=cptrs or None)
+            for b in targets:
+                if b.has_qdata:
+                    b.update_qdata(self._stream, coeff_ptrs=cptrs or None)
         finally:
             if hud is not None:
                 self._udot_jac_vec.restoreCUDAHandle(hud, "r")
@@ -1132,9 +1254,44 @@ class TSProblem:
         PETSc = _import_petsc()
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
-        bound = self._get_bound_ijac()
         if self._qdata_dirty:
             self._refresh_qdata()
+        if self._use_overlap and self._halo is not None:
+            b_int, b_bnd = self._get_bound_ijac_overlap()
+            st_loc: dict[int, Any] = {}
+            if self._ijac_u_idx is not None:
+                st_loc[self._ijac_u_idx] = self._u_jac_vec
+            if self._ijac_udot_idx is not None:
+                st_loc[self._ijac_udot_idx] = self._udot_jac_vec
+            self._halo.execute_overlapped(
+                b_int,
+                b_bnd,
+                y_vec,
+                zero_output=True,
+                x_global=dx_vec,
+                static_local_vecs=st_loc or None,
+            )
+            if (
+                self.mesh.d_bc_mask is not None
+                and self.mesh.d_owned_bc_indices is not None
+                and self.mesh.num_owned_bc_dofs > 0
+            ):
+                n = self.mesh.num_owned_bc_dofs
+                ker = self.ijac_action_op._get_bc_helper("set")
+                grid = (n + 255) // 256
+                with petsc_vec_buffer(dx_vec, "r") as d_dx, petsc_vec_buffer(y_vec, "rw") as d_y:
+                    ker.launch(
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(n),
+                        self.mesh.d_owned_bc_indices,
+                        d_dx,
+                        d_y,
+                    )
+            PETSc.Log.logFlops(self._ijac_flops)
+            return
+        bound = self._get_bound_ijac()
         if self._halo is not None:
             dx_loc = self._halo.global_to_local(dx_vec)
             y_loc = self._halo.y_local
@@ -1465,9 +1622,17 @@ class TSProblem:
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.destroy()
             self._block_jacobi_pc = None
-        if self._bound_ijac is not None:
-            self._bound_ijac.close()
-            self._bound_ijac = None
+        for attr in (
+            "_bound_ifunc_int",
+            "_bound_ifunc_bnd",
+            "_bound_ijac",
+            "_bound_ijac_int",
+            "_bound_ijac_bnd",
+        ):
+            bop = getattr(self, attr)
+            if bop is not None:
+                bop.close()
+                setattr(self, attr, None)
         if self._owns_prefix and self._set_option_keys:
             PETSc = _import_petsc()
             opts = PETSc.Options()

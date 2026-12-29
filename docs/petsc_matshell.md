@@ -23,7 +23,7 @@ The #1 performance trap in GPU PETSc applications is triggering hidden host–de
    - `get_petsc_stream()` aligns `cufem` kernel launches with PETSc's active CUDA stream so `MatMult` and PETSc's `VecAXPY`/`VecDot` kernels execute in order without cross-stream races.
 5. **Multi-GPU device selection & MPI compile safety**:
    - `resolve_device_id(comm)` queries PETSc's active `DeviceContext` CUDA device first (falling back to `local_rank % num_gpus` under multi-rank MPI or `cuCtxGetDevice()` in serial), and `verify_cuda_vec_device()` rejects mismatched `VECCUDA` pointers immediately.
-   - `mpi_compile_guard(comm, fn)` runs compilation on rank 0 first and broadcasts success or error messages to prevent N-rank cold-cache storms and deadlocks.
+   - `mpi_compile_guard(comm, fn)` runs compilation on rank 0 first and broadcasts compiled CUBIN bytes (or error messages) to all ranks, populating each rank's in-memory cache without N-rank cold-cache storms or requiring a shared filesystem across nodes.
 
 ---
 
@@ -38,7 +38,7 @@ The #1 performance trap in GPU PETSc applications is triggering hidden host–de
 | **`BlockJacobiPC`** | `cufem.petsc.block_jacobi` | `PC` (`PCPYTHON`) | Matrix-free coupled nodal $b \times b$ block-diagonal preconditioner (assembles & inverts $b \times b$ nodal blocks on GPU via batched Gauss–Jordan, including `dx`, `ds`, and `dS` terms; MPI block-halo assembly with zero comm in `PCApply`). |
 | **`BlockMatShell`** | `cufem.petsc.block_matshell` | `MatNest` | Mixed-space block operator (e.g., Taylor–Hood Stokes) compiled from `ufl.extract_blocks(a)` for `PCFIELDSPLIT`, with optional `P_form` (`p_shell`), `set_nullspace()`/`set_near_nullspace()`, and MPI-collective `lift_rhs()`. |
 | **`PMultigrid` / `PTransferMat`** | `cufem.petsc.pmultigrid` | `PCMG` + transfer `Mat`s | GPU $p$-multigrid hierarchy (serial & multi-GPU MPI) with GPU Basix prolongation/restriction kernels, globally exact inverse-multiplicity weighting, optional assembled `MATAIJCUSPARSE` coarse operator (`PCGAMG`/`PCHYPRE`/direct), `fine_shell` reuse, configurable smoothers (incl. `BlockJacobiPC`), non-SPD outer KSPs, and `attach_to_fieldsplit()`. |
-| **`HaloExchange`** | `cufem.petsc._halo` | `PETSc.Scatter` (`PetscSF`) | Internal zero-copy GPU global (`VECMPICUDA`) ↔ local (`VECSEQCUDA`) halo exchange shared across all wrappers when `comm.size > 1` (zero overhead in serial). |
+| **`HaloExchange`** | `cufem.petsc._halo` | `PETSc.Scatter` (`PetscSF`) | Internal zero-copy GPU global (`VECMPICUDA`) ↔ local (`VECSEQCUDA`) halo exchange shared across all wrappers when `comm.size > 1` (zero overhead in serial), with MPI-collective double-overlapped ghost-only `execute_overlapped()` using a low-priority `CU_STREAM_NON_BLOCKING` interior compute stream, a high-priority `CU_STREAM_NON_BLOCKING` boundary pack/kernel stream (so boundary work preempts interior SMs), and reusable non-timing CUDA events for cell-everywhere `MatShell`, `SNESProblem`, and `TSProblem`. |
 
 ---
 
