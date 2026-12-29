@@ -22,6 +22,7 @@ from cufem.cufc.ir.sum_factorization import (
     STATIC_SMEM_LIMIT_BYTES,
     SumFactPlan,
     build_diagonal_1d_tables,
+    compute_3d_diag_smem_scalars,
     compute_sumfact_smem,
     diag_table_for_axis,
     needs_geometry,
@@ -917,20 +918,22 @@ def _emit_3d_hex_kernel(
     is_block_diag = ir.mode == "block_diagonal"
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
     out_z_off: dict[tuple[int, str], int] = {}
+    diag_y_off = 0
+    diag_q_off = 0
+    active_out_comps: list[int] = []
+    comp_to_slot: dict[int, int] = {}
+    root_to_slot: dict[int, int] = {}
     if is_scalar or is_qdata_setup:
         pass
     elif sf.is_diagonal:
-        for comp in range(out_bs):
-            z_tabs = sorted(
-                {
-                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 2)
-                    for t in ir.diagonal_terms
-                    if t.component == comp
-                }
-            )
-            for zt in z_tabs:
-                out_z_off[(comp, zt)] = off
-                off += slab_3d
+        active_out_comps = sorted({t.component for t in ir.diagonal_terms})
+        comp_to_slot = {c: i for i, c in enumerate(active_out_comps)}
+        unique_roots = list(dict.fromkeys(ir.output_roots))
+        root_to_slot = {r: i for i, r in enumerate(unique_roots)}
+        s_y_scalars, _s_out_q_scalars, diag_region_scalars = compute_3d_diag_smem_scalars(ir, sf)
+        diag_y_off = off
+        diag_q_off = diag_y_off + s_y_scalars
+        off += diag_region_scalars
     else:
         for comp in range(bs_test):
             has_any = any(f.component == comp for f in ir.fluxes)
@@ -947,8 +950,10 @@ def _emit_3d_hex_kernel(
                 out_z_off[(comp, "D")] = off
                 off += slab_3d
 
-    # Reuse the first output slab as s_u_tmp during Pass 1 (before qz loop starts!)
-    if out_z_off:
+    # Reuse the first output slab (or diagonal staging region) as s_u_tmp during Pass 1
+    if sf.is_diagonal and needs_u_tmp:
+        u_tmp_off = diag_y_off
+    elif out_z_off:
         u_tmp_off = next(iter(out_z_off.values()))
     elif needs_u_tmp:
         u_tmp_off = off
@@ -972,6 +977,9 @@ def _emit_3d_hex_kernel(
         coeff_bz_off = {k: v + delta_2d for k, v in coeff_bz_off.items()}
         coeff_dz_off = {k: v + delta_2d for k, v in coeff_dz_off.items()}
         out_z_off = {k: v + delta_2d for k, v in out_z_off.items()}
+        if sf.is_diagonal:
+            diag_y_off += delta_2d
+            diag_q_off += delta_2d
         if u_tmp_off >= 3 * slice_2d + coord_scalars:
             u_tmp_off += delta_2d
 
@@ -1209,12 +1217,26 @@ def _emit_3d_hex_kernel(
                 lines.append("        }")
             lines.append("    }")
 
-    if needs_geom or had_stage1_sync:
+    if needs_geom or had_stage1_sync or needs_u_tmp:
         lines.append("    __syncthreads();")
 
-    # Declare output slab pointers
-    for (comp, tag), off_val in out_z_off.items():
-        lines.append(f"    {ctype}* s_out_{comp}_{tag} = s_cell + {off_val};")
+    # Declare output slab pointers (or compact diagonal staging buffers)
+    if sf.is_diagonal:
+        lines.append(f"    {ctype}* s_y = s_cell + {diag_y_off};")
+        lines.append(f"    {ctype}* s_out_q = s_cell + {diag_q_off};")
+        if active_out_comps:
+            lines.append(f"    if (active && tx < {Pt} && ty < {Pt}) {{")
+            for c_slot in range(len(active_out_comps)):
+                lines.append("        #pragma unroll")
+                lines.append(f"        for (int iz = 0; iz < {Pt}; ++iz) {{")
+                lines.append(
+                    f"            s_y[(({c_slot} * {Pt} + iz) * {Pt} + tx) * {Pt} + ty] = {zero};"
+                )
+                lines.append("        }")
+            lines.append("    }")
+    else:
+        for (comp, tag), off_val in out_z_off.items():
+            lines.append(f"    {ctype}* s_out_{comp}_{tag} = s_cell + {off_val};")
     if is_scalar:
         lines.append(f"    {ctype} scalar_acc = {zero};")
 
@@ -1375,8 +1397,9 @@ def _emit_3d_hex_kernel(
         return "\n".join(lines), (M, M, cpb), cpb
 
     roots = ir.output_roots
-    for k in range(len(roots)):
-        lines.append(f"        {ctype} out_q_{k} = {zero};")
+    if not sf.is_diagonal:
+        for k in range(len(roots)):
+            lines.append(f"        {ctype} out_q_{k} = {zero};")
 
     lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
     lines.append("            const int qx = tx;")
@@ -1397,6 +1420,12 @@ def _emit_3d_hex_kernel(
         if ir.num_qdata_slots > 0
         else None
     )
+    diag_root_sinks: dict[int, list[str]] | None = None
+    if sf.is_diagonal:
+        diag_root_sinks = {
+            rid: [f"s_out_q[{slot * Q * Q} + tx * {Q} + ty] = {{expr}};"]
+            for rid, slot in root_to_slot.items()
+        }
     dag_lines, expr_map = emit_scheduled_dag(
         ir.qpoint_graph,
         plan.scheduled_graph,
@@ -1406,10 +1435,12 @@ def _emit_3d_hex_kernel(
         vertex_expr_fn=_build_vertex_expr_fn(sf, gdim),
         qdata_load_expr=qd_load_3d,
         indent="            ",
+        root_sinks=diag_root_sinks,
     )
     lines.extend(dag_lines)
-    for k, rid in enumerate(roots):
-        lines.append(f"            out_q_{k} = {expr_map[rid]};")
+    if not sf.is_diagonal:
+        for k, rid in enumerate(roots):
+            lines.append(f"            out_q_{k} = {expr_map[rid]};")
     lines.append("        }")
 
     if is_scalar:
@@ -1424,35 +1455,29 @@ def _emit_3d_hex_kernel(
         lines.append("}")
         return "\n".join(lines), (M, M, cpb), cpb
 
-    # Stage 4 (B^T) x- and y-adjoint for this qz slice -> accumulate into s_out_{comp}_{tag}
+    # Stage 4 (B^T) x- and y-adjoint for this qz slice
     if sf.is_diagonal:
-        # Zero s_out slabs for this qz slice
-        lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
-        for comp, tag in out_z_off:
-            lines.append(
-                f"            s_out_{comp}_{tag}[(tx * {M} + ty) * {pad_M} + qz] = {zero};"
-            )
-        lines.append("        }")
-        for k, term in enumerate(ir.diagonal_terms):
-            comp = term.component
+        lines.append("        __syncthreads();")
+        diag_groups: dict[tuple[int, str, str], list[tuple[int, str]]] = {}
+        for term in ir.diagonal_terms:
             tx_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
             ty_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
             tz_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 2)
-            lines.append(
-                f"        if (active && tx < {Q} && ty < {Q}) "
-                f"s_2d_0[tx * {pad_M} + ty] = out_q_{k};"
+            diag_groups.setdefault((term.node_id, tx_tab, ty_tab), []).append(
+                (comp_to_slot[term.component], tz_tab)
             )
-            lines.append("        __syncthreads();")
+        for (nid, tx_tab, ty_tab), targets in diag_groups.items():
+            q_off = root_to_slot[nid] * Q * Q
             lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
             lines.append(f"            {ctype} acc = {zero};")
             lines.append("            #pragma unroll")
             lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
             lines.append(
                 f"                acc = fma({tx_tab}[qx * {Pt} + tx], "
-                f"s_2d_0[qx * {pad_M} + ty], acc);"
+                f"s_out_q[{q_off} + qx * {Q} + ty], acc);"
             )
             lines.append("            }")
-            lines.append(f"            s_2d_1[tx * {pad_M} + ty] = acc;")
+            lines.append(f"            s_2d_0[tx * {pad_M} + ty] = acc;")
             lines.append("        }")
             lines.append("        __syncthreads();")
             lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
@@ -1461,12 +1486,18 @@ def _emit_3d_hex_kernel(
             lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
             lines.append(
                 f"                acc_y = fma({ty_tab}[qy * {Pt} + ty], "
-                f"s_2d_1[tx * {pad_M} + qy], acc_y);"
+                f"s_2d_0[tx * {pad_M} + qy], acc_y);"
             )
             lines.append("            }")
-            lines.append(
-                f"            s_out_{comp}_{tz_tab}[(tx * {M} + ty) * {pad_M} + qz] += acc_y;"
-            )
+            for c_slot, tz_tab in targets:
+                lines.append("            #pragma unroll")
+                lines.append(f"            for (int iz = 0; iz < {Pt}; ++iz) {{")
+                s_idx = f"(({c_slot} * {Pt} + iz) * {Pt} + tx) * {Pt} + ty"
+                lines.append(
+                    f"                s_y[{s_idx}] = "
+                    f"fma({tz_tab}[qz * {Pt} + iz], acc_y, s_y[{s_idx}]);"
+                )
+                lines.append("            }")
             lines.append("        }")
             lines.append("        __syncthreads();")
     else:
@@ -1738,65 +1769,79 @@ def _emit_3d_hex_kernel(
     dst_idx = f"{test_perm_name}[{tp_idx}]" if test_perm_name else tp_idx
     lines.append(f"            const int base_dof = test_dofmap[cell * {n_pt3} + {dst_idx}];")
 
-    for comp in range(out_bs):
-        comp_tags = [tag for (c_id, tag) in out_z_off if c_id == comp]
-        if not comp_tags:
-            continue
-        lines.append(f"            {ctype} y_acc_{comp} = {zero};")
-        if sf.is_diagonal:
-            lines.append("            #pragma unroll")
-            lines.append(f"            for (int qz = 0; qz < {Q}; ++qz) {{")
-            for zt in comp_tags:
-                lines.append(
-                    f"                y_acc_{comp} = fma({zt}[qz * {Pt} + iz], "
-                    f"s_out_{comp}_{zt}[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
+    if sf.is_diagonal:
+        for c_slot, comp in enumerate(active_out_comps):
+            s_idx = f"(({c_slot} * {Pt} + iz) * {Pt} + tx) * {Pt} + ty"
+            lines.append(f"            const {ctype} y_acc_{comp} = s_y[{s_idx}];")
+            if is_block_diag:
+                row_c = comp // bs_test
+                col_c = comp % bs_test
+                y_idx = f"base_dof * {out_bs} + {comp}"
+                bc_cond = (
+                    f"has_y_bc && (y_bc_mask[base_dof * {bs_test} + {row_c}] "
+                    f"|| y_bc_mask[base_dof * {bs_test} + {col_c}])"
                 )
-            lines.append("            }")
-        elif sf.test_is_collocated_identity:
-            if "B" in comp_tags:
-                lines.append(
-                    f"            y_acc_{comp} = s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + iz];"
-                )
-            if "D" in comp_tags:
+            else:
+                y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
+                bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
+            wstmt = (
+                f"y[{y_idx}] = y_acc_{comp};"
+                if is_dg
+                else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
+            )
+            lines.append(f"            if (!({bc_cond})) {{ {wstmt} }}")
+    else:
+        for comp in range(out_bs):
+            comp_tags = [tag for (c_id, tag) in out_z_off if c_id == comp]
+            if not comp_tags:
+                continue
+            lines.append(f"            {ctype} y_acc_{comp} = {zero};")
+            if sf.test_is_collocated_identity:
+                if "B" in comp_tags:
+                    lines.append(
+                        f"            y_acc_{comp} = "
+                        f"s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + iz];"
+                    )
+                if "D" in comp_tags:
+                    lines.append("            #pragma unroll")
+                    lines.append(f"            for (int qz = 0; qz < {Q}; ++qz) {{")
+                    lines.append(
+                        f"                y_acc_{comp} = fma(c_test_D[qz * {Pt} + iz], "
+                        f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
+                    )
+                    lines.append("            }")
+            else:
                 lines.append("            #pragma unroll")
                 lines.append(f"            for (int qz = 0; qz < {Q}; ++qz) {{")
-                lines.append(
-                    f"                y_acc_{comp} = fma(c_test_D[qz * {Pt} + iz], "
-                    f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
-                )
+                if "B" in comp_tags:
+                    lines.append(
+                        f"                y_acc_{comp} = fma(c_test_B[qz * {Pt} + iz], "
+                        f"s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
+                    )
+                if "D" in comp_tags:
+                    lines.append(
+                        f"                y_acc_{comp} = fma(c_test_D[qz * {Pt} + iz], "
+                        f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
+                    )
                 lines.append("            }")
-        else:
-            lines.append("            #pragma unroll")
-            lines.append(f"            for (int qz = 0; qz < {Q}; ++qz) {{")
-            if "B" in comp_tags:
-                lines.append(
-                    f"                y_acc_{comp} = fma(c_test_B[qz * {Pt} + iz], "
-                    f"s_out_{comp}_B[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
-                )
-            if "D" in comp_tags:
-                lines.append(
-                    f"                y_acc_{comp} = fma(c_test_D[qz * {Pt} + iz], "
-                    f"s_out_{comp}_D[(tx * {M} + ty) * {pad_M} + qz], y_acc_{comp});"
-                )
-            lines.append("            }")
 
-        if is_block_diag:
-            row_c = comp // bs_test
-            col_c = comp % bs_test
-            y_idx = f"base_dof * {out_bs} + {comp}"
-            bc_cond = (
-                f"has_y_bc && (y_bc_mask[base_dof * {bs_test} + {row_c}] "
-                f"|| y_bc_mask[base_dof * {bs_test} + {col_c}])"
+            if is_block_diag:
+                row_c = comp // bs_test
+                col_c = comp % bs_test
+                y_idx = f"base_dof * {out_bs} + {comp}"
+                bc_cond = (
+                    f"has_y_bc && (y_bc_mask[base_dof * {bs_test} + {row_c}] "
+                    f"|| y_bc_mask[base_dof * {bs_test} + {col_c}])"
+                )
+            else:
+                y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
+                bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
+            wstmt = (
+                f"y[{y_idx}] = y_acc_{comp};"
+                if is_dg
+                else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
             )
-        else:
-            y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
-            bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
-        wstmt = (
-            f"y[{y_idx}] = y_acc_{comp};"
-            if is_dg
-            else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
-        )
-        lines.append(f"            if (!({bc_cond})) {{ {wstmt} }}")
+            lines.append(f"            if (!({bc_cond})) {{ {wstmt} }}")
 
     lines.append("        }")
     lines.append("    }")

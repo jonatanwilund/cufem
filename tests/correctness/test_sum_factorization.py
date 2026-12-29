@@ -631,3 +631,133 @@ def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct() -> None:
         y_sf3 = op_sf3.apply_numpy(mesh3, x=x3_arr, coeff_arrays={e3_idx: eps3_arr})
         y_ref3 = op_ref3.apply_numpy(mesh3, x=x3_arr, coeff_arrays={e3_idx: eps3_arr})
     np.testing.assert_allclose(y_sf3, y_ref3, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("degree", "block_size", "scalar_type", "form_kind"),
+    [
+        (2, 3, "float64", "elasticity"),
+        (2, 3, "float32", "elasticity"),
+        (3, 3, "float64", "elasticity"),
+        (3, 3, "float32", "elasticity"),
+        (2, 5, "float64", "coupled"),
+        (3, 5, "float64", "coupled"),
+        (3, 5, "float32", "coupled"),
+        (3, 3, "float64", "neohookean"),
+    ],
+)
+def test_3d_hex_high_order_block_diagonal_zero_spills_and_parity(
+    degree: int,
+    block_size: int,
+    scalar_type: str,
+    form_kind: str,
+) -> None:
+    """Verify 3D Q2/Q3 vector block_diagonal has 0 B spills and matches exact action probing."""
+    coords, cdm = _unit_cube_hexes(2, 2, 2, distort=True)
+    el = basix.ufl.element("Lagrange", "hexahedron", degree, shape=(block_size,))
+    be = basix.ufl.element("Lagrange", "hexahedron", degree).basix_element
+    dofmap, pts = _build_element_dofmap(coords, cdm, be, coord_degree=1)
+    n_nodes = pts.shape[0]
+    n_dofs = n_nodes * block_size
+    dtype = np.float64 if scalar_type == "float64" else np.float32
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,)))
+    V = ufl.FunctionSpace(dom, el)
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    u_state: ufl.Coefficient | None = None
+    if form_kind == "elasticity":
+        eps = ufl.sym(ufl.grad(u))
+        sigma = 2.0 * eps + 1.25 * ufl.tr(eps) * ufl.Identity(3)
+        a = ufl.inner(sigma, ufl.grad(v)) * ufl.dx
+    elif form_kind == "coupled":
+        a = (
+            ufl.inner(ufl.grad(u), ufl.grad(v))
+            + ufl.inner(u, v)
+            + 0.1 * u[0] * v[block_size - 1]
+            + 0.1 * ufl.dot(ufl.grad(u[0]), ufl.grad(v[1]))
+        ) * ufl.dx
+    else:
+        u_state = ufl.Coefficient(V)
+        F_def = ufl.variable(ufl.Identity(3) + ufl.grad(u_state))
+        Jdet = ufl.det(F_def)
+        C = F_def.T * F_def
+        psi = 0.5 * (ufl.tr(C) - 3.0) - ufl.ln(Jdet) + 0.5 * (ufl.ln(Jdet) ** 2)
+        res = ufl.inner(ufl.diff(psi, F_def), ufl.grad(v)) * ufl.dx(
+            metadata={"quadrature_degree": 2 * degree + 2}
+        )
+        a = ufl.derivative(res, u_state, u)
+
+    opts = CompileOptions()
+    op_bd = compile_form(
+        a,
+        mode="block_diagonal",
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+        compile_options=opts,
+        warn_on_spills=True,
+    )
+    op_act = compile_form(
+        a,
+        mode="action",
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+        compile_options=opts,
+        warn_on_spills=False,
+    )
+    assert op_bd.compiled.stats.local_size_bytes == 0, (
+        f"{form_kind} Q{degree} bs={block_size} {scalar_type}: "
+        f"local_size_bytes={op_bd.compiled.stats.local_size_bytes}, "
+        f"regs={op_bd.compiled.stats.num_regs}"
+    )
+
+    coeffs: dict[int, npt.NDArray[np.floating]] | None = None
+    if u_state is not None:
+        u_idx = next(i for i, c in enumerate(op_bd.form_spec.coefficients) if c == u_state)
+        u_arr = (
+            (0.05 * np.sin(np.pi * pts[:, 0:1]) + 0.03 * pts[:, 1:2])
+            .repeat(block_size, axis=1)
+            .ravel()
+            .astype(dtype)
+        )
+        coeffs = {u_idx: u_arr}
+
+    # Sample corner, edge, face, and interior nodes
+    dist_center = np.linalg.norm(pts - 0.5, axis=1)
+    sample_nodes = sorted(
+        {
+            0,
+            n_nodes - 1,
+            int(np.argmin(dist_center)),
+            n_nodes // 4,
+            n_nodes // 2,
+            (3 * n_nodes) // 4,
+        }
+    )
+
+    with MeshGPU(
+        coords,
+        cdm,
+        dofmap,
+        num_dofs=n_nodes,
+        block_size=block_size,
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+    ) as mesh:
+        bd_all = op_bd.apply_numpy(mesh, coeff_arrays=coeffs).reshape(
+            n_nodes, block_size, block_size
+        )
+        act_coeffs = None
+        if u_state is not None:
+            act_u_idx = next(
+                i for i, c in enumerate(op_act.form_spec.coefficients) if c == u_state
+            )
+            act_coeffs = {act_u_idx: coeffs[u_idx]}  # type: ignore[index]
+
+        rtol = 1e-11 if scalar_type == "float64" else 1e-4
+        atol = 1e-11 if scalar_type == "float64" else 1e-4
+        for node in sample_nodes:
+            ref_blk = np.empty((block_size, block_size), dtype=dtype)
+            for col in range(block_size):
+                e_vec = np.zeros(n_dofs, dtype=dtype)
+                e_vec[node * block_size + col] = dtype(1.0)
+                y_col = op_act.apply_numpy(mesh, x=e_vec, coeff_arrays=act_coeffs)
+                ref_blk[:, col] = y_col[node * block_size : (node + 1) * block_size]
+            np.testing.assert_allclose(bd_all[node], ref_blk, rtol=rtol, atol=atol)
