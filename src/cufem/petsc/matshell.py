@@ -10,10 +10,15 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.jit.introspection import _import_cuda_core
-from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
+from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.petsc._bc import (
+    apply_owned_bc_identity,
+    compile_extract_bc_kernel,
+    extract_bc_for_lift,
+)
 from cufem.petsc._constants import _const_flat_size, _ConstantTable
-from cufem.petsc._halo import HaloExchange
+from cufem.petsc._halo import HaloExchange, launch_bound_op
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
     _import_petsc,
@@ -22,49 +27,13 @@ from cufem.petsc.vec_interop import (
     get_petsc_stream,
     is_cell_everywhere_form,
     mpi_compile_guard,
+    operator_total_flops,
     petsc_scalar_type,
     petsc_vec_buffer,
     validate_cuda_vec,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import BoundOperator, MatrixFreeOperator, compile_form
-
-_BC_LIFT_HELPERS = """
-extern "C" __global__ void __launch_bounds__(256)
-cufc_extract_bc_only(
-    int n,
-    const unsigned char* __restrict__ bc_mask,
-    const {ctype}* __restrict__ g,
-    {ctype}* __restrict__ g_bc
-) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {{
-        g_bc[i] = bc_mask[i] ? g[i] : static_cast<{ctype}>(0);
-    }}
-}}
-
-extern "C" __global__ void __launch_bounds__(256)
-cufc_apply_rhs_bc_lift(
-    int n,
-    const unsigned char* __restrict__ bc_mask,
-    const {ctype}* __restrict__ g,
-    const {ctype}* __restrict__ ag_bc,
-    {ctype}* __restrict__ b
-) {{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {{
-        b[i] = bc_mask[i] ? g[i] : (b[i] - ag_bc[i]);
-    }}
-}}
-""".lstrip()
-
-
-def _operator_total_flops(op: MatrixFreeOperator, mesh: MeshGPU) -> int:
-    total = 0
-    for sub in (op, *op.extra_operators):
-        n_ent = sum(n for n, _ in sub._resolve_entity_batches(mesh))
-        total += n_ent * sub.ir.flops_per_cell
-    return total
 
 
 class _MatPythonContext:
@@ -112,6 +81,7 @@ class MatShell:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
         scalar_type = petsc_scalar_type()
@@ -233,8 +203,8 @@ class MatShell:
         self._mat.setUp()
 
         self._extract_bc_kernel: Any | None = None
-        self._rhs_lift_kernel: Any | None = None
-        self._action_flops = _operator_total_flops(self.action_op, self.mesh)
+        self._action_flops = operator_total_flops(self.action_op, self.mesh)
+        self._owned_meshes: list[MeshGPU] = list(owned_meshes)
         self._destroyed = False
 
     def attach_block_jacobi(self, pc: Any) -> BlockJacobiPC:
@@ -504,47 +474,14 @@ class MatShell:
             )
         return self._bound_action
 
-    def _apply_owned_bc_identity(self, x: Any, y: Any, *, add: bool = False) -> None:
-        if (
-            self.trial_mesh is not self.mesh
-            or self.mesh.d_bc_mask is None
-            or self.mesh.d_owned_bc_indices is None
-        ):
-            return
-        n = self.mesh.num_owned_bc_dofs
-        if n == 0:
-            return
-        ker = self.action_op._get_bc_helper("add" if add else "set")
-        grid = (n + 255) // 256
-        with petsc_vec_buffer(x, "r") as d_x, petsc_vec_buffer(y, "rw") as d_y:
-            ker.launch(
-                self._stream, grid, 256, np.int32(n), self.mesh.d_owned_bc_indices, d_x, d_y
-            )
-
     def _get_bound_action_overlap(self) -> tuple[BoundOperator, BoundOperator]:
         assert self._row_halo is not None
-        assert self._row_halo.interior_subset is not None
-        assert self._row_halo.boundary_subset is not None
         if self._bound_action_int is None or self._bound_action_bnd is None:
-            owned_nbytes = self._row_halo.num_owned_dofs * self.action_op.dtype.itemsize
-            self._bound_action_int = self.action_op.bind(
-                self.mesh,
+            self._bound_action_int, self._bound_action_bnd = self._row_halo.bind_overlap_pair(
+                self.action_op,
                 coeff_buffers=self._action_coeff_buffers,
                 coeff_dofmaps=self._action_coeff_dms or None,
                 constants_buffer=self._constants_buffer,
-                apply_bc_identity=False,
-                y_nbytes=owned_nbytes,
-                stream=self._stream,
-                cell_subset=self._row_halo.interior_subset,
-            )
-            self._bound_action_bnd = self.action_op.bind(
-                self.mesh,
-                coeff_buffers=self._action_coeff_buffers,
-                coeff_dofmaps=self._action_coeff_dms or None,
-                constants_buffer=self._constants_buffer,
-                apply_bc_identity=False,
-                stream=self._stream,
-                cell_subset=self._row_halo.boundary_subset,
             )
         return self._bound_action_int, self._bound_action_bnd
 
@@ -552,32 +489,20 @@ class MatShell:
         PETSc = _import_petsc()
         validate_cuda_vec(x)
         validate_cuda_vec(y)
-        if self._use_overlap and self._row_halo is not None:
-            b_int, b_bnd = self._get_bound_action_overlap()
-            self._row_halo.execute_overlapped(b_int, b_bnd, y, zero_output=True, x_global=x)
-            self._apply_owned_bc_identity(x, y, add=False)
-        elif self._row_halo is not None and self._col_halo is not None:
-            bound = self._get_bound_action()
-            x_loc = self._col_halo.global_to_local(x)
-            y_loc = self._row_halo.y_local
-            hx = x_loc.getCUDAHandle("r")
-            hy = y_loc.getCUDAHandle("w")
-            try:
-                bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=True)
-            finally:
-                y_loc.restoreCUDAHandle(hy, "w")
-                x_loc.restoreCUDAHandle(hx, "r")
-            self._row_halo.local_to_global_add(y_loc, y, zero_output=True)
-            self._apply_owned_bc_identity(x, y, add=False)
-        else:
-            bound = self._get_bound_action()
-            hx = x.getCUDAHandle("r")
-            hy = y.getCUDAHandle("w")
-            try:
-                bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=True)
-            finally:
-                y.restoreCUDAHandle(hy, "w")
-                x.restoreCUDAHandle(hx, "r")
+        is_sq = self.trial_mesh is self.mesh
+        launch_bound_op(
+            self._stream,
+            y,
+            bound_getter=self._get_bound_action,
+            halo=self._row_halo,
+            col_halo=self._col_halo,
+            overlap_getter=self._get_bound_action_overlap if self._use_overlap else None,
+            x_vec=x,
+            zero_output=True,
+            bc_tail="identity_set" if is_sq else None,
+            mesh=self.mesh,
+            bc_op=self.action_op,
+        )
         PETSc.Log.logFlops(self._action_flops)
 
     def _mult_add(self, x: Any, v: Any, y: Any) -> None:
@@ -586,32 +511,20 @@ class MatShell:
         validate_cuda_vec(y)
         if v != y:
             v.copy(y)
-        if self._use_overlap and self._row_halo is not None:
-            b_int, b_bnd = self._get_bound_action_overlap()
-            self._row_halo.execute_overlapped(b_int, b_bnd, y, zero_output=False, x_global=x)
-            self._apply_owned_bc_identity(x, y, add=True)
-        elif self._row_halo is not None and self._col_halo is not None:
-            bound = self._get_bound_action()
-            x_loc = self._col_halo.global_to_local(x)
-            y_loc = self._row_halo.y_local
-            hx = x_loc.getCUDAHandle("r")
-            hy = y_loc.getCUDAHandle("w")
-            try:
-                bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=True)
-            finally:
-                y_loc.restoreCUDAHandle(hy, "w")
-                x_loc.restoreCUDAHandle(hx, "r")
-            self._row_halo.local_to_global_add(y_loc, y, zero_output=False)
-            self._apply_owned_bc_identity(x, y, add=True)
-        else:
-            bound = self._get_bound_action()
-            hx = x.getCUDAHandle("r")
-            hy = y.getCUDAHandle("rw")
-            try:
-                bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=False)
-            finally:
-                y.restoreCUDAHandle(hy, "rw")
-                x.restoreCUDAHandle(hx, "r")
+        is_sq = self.trial_mesh is self.mesh
+        launch_bound_op(
+            self._stream,
+            y,
+            bound_getter=self._get_bound_action,
+            halo=self._row_halo,
+            col_halo=self._col_halo,
+            overlap_getter=self._get_bound_action_overlap if self._use_overlap else None,
+            x_vec=x,
+            zero_output=False,
+            bc_tail="identity_add" if is_sq else None,
+            mesh=self.mesh,
+            bc_op=self.action_op,
+        )
         PETSc.Log.logFlops(self._action_flops)
 
     def _mult_transpose(self, x: Any, y: Any) -> None:
@@ -659,7 +572,8 @@ class MatShell:
                     apply_bc_identity=False,
                 )
             self._col_halo.local_to_global_add(y_loc, y, zero_output=True)
-            self._apply_owned_bc_identity(x, y, add=False)
+            if self.trial_mesh is self.mesh:
+                apply_owned_bc_identity(self.mesh, self.action_op, x, y, self._stream, add=False)
         else:
             with petsc_vec_buffer(x, "r") as d_x, petsc_vec_buffer(y, "w") as d_y:
                 self.adjoint_op.apply_device(
@@ -672,7 +586,19 @@ class MatShell:
                     constants_buffer=self._adj_constants_buffer,
                     zero_output=True,
                 )
-        PETSc.Log.logFlops(_operator_total_flops(self.adjoint_op, self.mesh))
+        PETSc.Log.logFlops(operator_total_flops(self.adjoint_op, self.mesh))
+
+    def _get_bound_diag(self) -> BoundOperator:
+        assert self.diagonal_op is not None
+        if self._bound_diag is None:
+            self._bound_diag = self.diagonal_op.bind(
+                self.mesh,
+                coeff_buffers=self._diag_coeff_buffers,
+                coeff_dofmaps=self._diag_coeff_dms or None,
+                constants_buffer=self._diag_constants_buffer,
+                apply_bc_identity=(self._row_halo is None),
+            )
+        return self._bound_diag
 
     def _get_diagonal(self, d: Any) -> None:
         PETSc = _import_petsc()
@@ -694,46 +620,17 @@ class MatShell:
                 self._diag_constants_buffer = self._const_table.register_operator(self.diagonal_op)
             self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
             self._bound_diag = None
-        if self._bound_diag is None:
-            self._bound_diag = self.diagonal_op.bind(
-                self.mesh,
-                coeff_buffers=self._diag_coeff_buffers,
-                coeff_dofmaps=self._diag_coeff_dms or None,
-                constants_buffer=self._diag_constants_buffer,
-                apply_bc_identity=(self._row_halo is None),
-            )
-        if self._row_halo is not None:
-            y_loc = self._row_halo.y_local
-            hd = y_loc.getCUDAHandle("w")
-            try:
-                self._bound_diag.launch(self._stream, y_ptr=int(hd), zero_output=True)
-            finally:
-                y_loc.restoreCUDAHandle(hd, "w")
-            self._row_halo.local_to_global_add(y_loc, d, zero_output=True)
-            if (
-                self.mesh.d_bc_mask is not None
-                and self.mesh.d_owned_bc_indices is not None
-                and self.mesh.num_owned_bc_dofs > 0
-            ):
-                n = self.mesh.num_owned_bc_dofs
-                ker = self.diagonal_op._get_bc_helper("diagonal")
-                grid = (n + 255) // 256
-                with petsc_vec_buffer(d, "rw") as d_owned:
-                    ker.launch(
-                        self._stream,
-                        grid,
-                        256,
-                        np.int32(n),
-                        self.mesh.d_owned_bc_indices,
-                        d_owned,
-                    )
-        else:
-            hd = d.getCUDAHandle("w")
-            try:
-                self._bound_diag.launch(self._stream, y_ptr=int(hd), zero_output=True)
-            finally:
-                d.restoreCUDAHandle(hd, "w")
-        PETSc.Log.logFlops(_operator_total_flops(self.diagonal_op, self.mesh))
+        launch_bound_op(
+            self._stream,
+            d,
+            bound_getter=self._get_bound_diag,
+            halo=self._row_halo,
+            zero_output=True,
+            bc_tail="diagonal",
+            mesh=self.mesh,
+            bc_op=self.diagonal_op,
+        )
+        PETSc.Log.logFlops(operator_total_flops(self.diagonal_op, self.mesh))
 
     def apply_bc_to_vec(self, u: Any) -> None:
         """Enforce ``u[bc] = mesh.d_bc_values[bc]`` in-place on a PETSc ``VECCUDA`` vector."""
@@ -745,144 +642,69 @@ class MatShell:
             )
 
     def _ensure_lift_kernels(self) -> None:
-        if self._extract_bc_kernel is None or self._rhs_lift_kernel is None:
-            ctype = "float" if self.scalar_type == "float32" else "double"
-            src = _BC_LIFT_HELPERS.format(ctype=ctype)
-            self._extract_bc_kernel = mpi_compile_guard(
-                self.comm,
-                lambda: compile_cuda_kernel(
-                    src,
-                    "cufc_extract_bc_only",
-                    device_id=self.mesh.device_id,
-                    block_size=256,
-                    warn_on_spills=False,
-                ),
-            )
-            self._rhs_lift_kernel = mpi_compile_guard(
-                self.comm,
-                lambda: compile_cuda_kernel(
-                    src,
-                    "cufc_apply_rhs_bc_lift",
-                    device_id=self.mesh.device_id,
-                    block_size=256,
-                    warn_on_spills=False,
-                ),
+        if self._extract_bc_kernel is None:
+            self._extract_bc_kernel = compile_extract_bc_kernel(
+                self.comm, self.mesh.device_id, self.scalar_type
             )
 
-    def _lift_rhs_with_device_g(self, b: Any, d_g: Any) -> None:
-        self._ensure_lift_kernels()
-        assert self._extract_bc_kernel is not None
-        assert self._rhs_lift_kernel is not None
+    def _subtract_raw_bc_action(
+        self, g_bc_input: Any, b_vec: Any, *, tmp_out: Any | None = None
+    ) -> None:
+        """Compute ``b_vec -= A_raw * g_bc_input`` with row and column BC masks disabled."""
+        is_sq = self.trial_mesh is self.mesh
+        is_petsc_in = hasattr(g_bc_input, "getCUDAHandle")
+        owns_tmp = tmp_out is None
+        if self._row_halo is not None:
+            ag_vec = self._row_halo.create_global_vec() if owns_tmp else tmp_out
+            out_vec = self._row_halo.y_local
+        else:
+            ag_vec = b_vec.duplicate() if owns_tmp else tmp_out
+            out_vec = ag_vec
+        assert ag_vec is not None
 
-        n = self.mesh.total_dofs
-        grid = (n + 255) // 256
-        nbytes = n * self.mesh.dtype.itemsize
-        d_g_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
-        d_ag_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
+        saved_row_mask = self.mesh.d_bc_mask
+        saved_col_mask = self.trial_mesh.d_bc_mask
+        self.mesh.d_bc_mask = None
+        self.trial_mesh.d_bc_mask = None
         try:
-            with petsc_vec_buffer(b, "rw") as d_b:
-                # 1. Build g_bc (zero on interior, g on BC DOFs)
-                self._extract_bc_kernel.launch(
-                    self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_g, d_g_bc
-                )
-                # 2. Compute raw A * g_bc with BC masking temporarily disabled so column
-                #    couplings from BC DOFs into interior DOFs are evaluated!
-                saved_mask = self.mesh.d_bc_mask
-                self.mesh.d_bc_mask = None
-                try:
+            with petsc_vec_buffer(out_vec, "w") as d_out:
+                if is_petsc_in:
+                    with petsc_vec_buffer(g_bc_input, "r") as d_g_in:
+                        self.action_op.apply_device(
+                            self.mesh,
+                            d_g_in,
+                            d_out,
+                            stream=self._stream,
+                            coeff_buffers=self._action_coeff_buffers,
+                            coeff_dofmaps=self._action_coeff_dms or None,
+                            constants_buffer=self._constants_buffer,
+                            zero_output=True,
+                            trial_mesh=None if is_sq else self.trial_mesh,
+                            trial_bc_mask=np.uint64(0),
+                            apply_bc_identity=False,
+                        )
+                else:
                     self.action_op.apply_device(
                         self.mesh,
-                        d_g_bc,
-                        d_ag_bc,
+                        g_bc_input,
+                        d_out,
                         stream=self._stream,
                         coeff_buffers=self._action_coeff_buffers,
                         coeff_dofmaps=self._action_coeff_dms or None,
                         constants_buffer=self._constants_buffer,
                         zero_output=True,
-                    )
-                finally:
-                    self.mesh.d_bc_mask = saved_mask
-                # 3. Update b[interior] -= (A * g_bc)[interior], b[bc] = g[bc]
-                self._rhs_lift_kernel.launch(
-                    self._stream,
-                    grid,
-                    256,
-                    np.int32(n),
-                    self.mesh.d_bc_mask,
-                    d_g,
-                    d_ag_bc,
-                    d_b,
-                )
-        finally:
-            d_g_bc.close()
-            d_ag_bc.close()
-
-    def _lift_rhs_distributed(self, b: Any, d_g: Any | None) -> None:
-        assert self._row_halo is not None and self._col_halo is not None
-        self._ensure_lift_kernels()
-        assert self._extract_bc_kernel is not None
-        assert self._rhs_lift_kernel is not None
-
-        n_owned = self.mesh.num_owned_total_dofs
-        grid = (n_owned + 255) // 256
-        g_bc_owned = self._col_halo.create_global_vec()
-        ag_bc_owned = self._row_halo.create_global_vec()
-        try:
-            if self.mesh.d_bc_mask is not None and d_g is not None and n_owned > 0:
-                with petsc_vec_buffer(g_bc_owned, "w") as d_g_bc:
-                    self._extract_bc_kernel.launch(
-                        self._stream,
-                        grid,
-                        256,
-                        np.int32(n_owned),
-                        self.mesh.d_bc_mask,
-                        d_g,
-                        d_g_bc,
-                    )
-            else:
-                g_bc_owned.zeroEntries()
-
-            # Forward-scatter owned BC values so ghost BC DOFs match across all MPI ranks
-            g_bc_local = self._col_halo.global_to_local(g_bc_owned)
-            y_loc = self._row_halo.y_local
-            saved_mask = self.mesh.d_bc_mask
-            self.mesh.d_bc_mask = None
-            try:
-                with petsc_vec_buffer(g_bc_local, "r") as d_gl, petsc_vec_buffer(
-                    y_loc, "w"
-                ) as d_yl:
-                    self.action_op.apply_device(
-                        self.mesh,
-                        d_gl,
-                        d_yl,
-                        stream=self._stream,
-                        coeff_buffers=self._action_coeff_buffers,
-                        coeff_dofmaps=self._action_coeff_dms or None,
-                        constants_buffer=self._constants_buffer,
-                        zero_output=True,
+                        trial_mesh=None if is_sq else self.trial_mesh,
+                        trial_bc_mask=np.uint64(0),
                         apply_bc_identity=False,
                     )
-            finally:
-                self.mesh.d_bc_mask = saved_mask
-
-            self._row_halo.local_to_global_add(y_loc, ag_bc_owned, zero_output=True)
-            if self.mesh.d_bc_mask is not None and d_g is not None and n_owned > 0:
-                with petsc_vec_buffer(ag_bc_owned, "r") as d_ag, petsc_vec_buffer(b, "rw") as d_b:
-                    self._rhs_lift_kernel.launch(
-                        self._stream,
-                        grid,
-                        256,
-                        np.int32(n_owned),
-                        self.mesh.d_bc_mask,
-                        d_g,
-                        d_ag,
-                        d_b,
-                    )
-            else:
-                b.axpy(-1.0, ag_bc_owned)
+            if self._row_halo is not None:
+                self._row_halo.local_to_global_add(out_vec, ag_vec, zero_output=True)
+            b_vec.axpy(-1.0, ag_vec)
         finally:
-            g_bc_owned.destroy()
-            ag_bc_owned.destroy()
+            self.mesh.d_bc_mask = saved_row_mask
+            self.trial_mesh.d_bc_mask = saved_col_mask
+            if owns_tmp:
+                ag_vec.destroy()
 
     def lift_rhs(self, b: Any, g: Any | None = None) -> None:
         """Apply inhomogeneous Dirichlet lifting ``b <- b - A_raw * g_bc; b[bc] = g[bc]`` on GPU.
@@ -893,75 +715,87 @@ class MatShell:
             or ``mesh.total_dofs``,
           - a PETSc ``VECCUDA`` vector compatible with this operator.
         """
+        if self.trial_mesh is not self.mesh:
+            raise ValueError(
+                "MatShell.lift_rhs requires a square operator (trial_mesh is mesh); "
+                "use BlockMatShell.lift_rhs for mixed/rectangular block operators."
+            )
         is_dist = self._row_halo is not None
         if not is_dist and self.mesh.d_bc_mask is None:
             return
         if is_dist and not self._has_any_bc and g is None:
             return
 
-        if g is None:
-            if self.mesh.d_bc_mask is not None and self.mesh.d_bc_values is None:
-                raise ValueError(
-                    "lift_rhs(b) with g=None requires mesh.d_bc_values; "
-                    "pass `bc_values` to MeshGPU or call mesh.set_bc_values()."
-                )
-            if is_dist:
-                self._lift_rhs_distributed(b, self.mesh.d_bc_values)
-            else:
-                self._lift_rhs_with_device_g(b, self.mesh.d_bc_values)
-            return
-
-        if isinstance(g, np.ndarray):
-            arr = np.ascontiguousarray(g, dtype=self.mesh.dtype).ravel()
-            if arr.size in (self.mesh.total_dofs, self.mesh.num_owned_total_dofs):
-                if is_dist and arr.size == self.mesh.total_dofs:
-                    arr = arr[: self.mesh.num_owned_total_dofs]
-                d_g_tmp = to_device(arr, device=self.mesh.device, stream=self._stream)
-                try:
-                    if is_dist:
-                        self._lift_rhs_distributed(b, d_g_tmp)
-                    else:
-                        self._lift_rhs_with_device_g(b, d_g_tmp)
-                finally:
-                    d_g_tmp.close()
-                return
-            if arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
-                d_c = to_device(arr, device=self.mesh.device, stream=self._stream)
-                d_g_tmp = self.mesh.device.allocate(
-                    self.mesh.total_dofs * self.mesh.dtype.itemsize, stream=self._stream
-                )
-                try:
-                    d_g_tmp.fill(0, stream=self._stream)
+        tmp_bufs: list[Any] = []
+        tmp_vecs: list[Any] = []
+        try:
+            g_source: Any | None
+            if g is None:
+                if self.mesh.d_bc_mask is not None and self.mesh.d_bc_values is None:
+                    raise ValueError(
+                        "lift_rhs(b) with g=None requires mesh.d_bc_values; "
+                        "pass `bc_values` to MeshGPU or call mesh.set_bc_values()."
+                    )
+                g_source = self.mesh.d_bc_values
+            elif isinstance(g, np.ndarray):
+                arr = np.ascontiguousarray(g, dtype=self.mesh.dtype).ravel()
+                if arr.size in (self.mesh.total_dofs, self.mesh.num_owned_total_dofs):
+                    if is_dist and arr.size == self.mesh.total_dofs:
+                        arr = arr[: self.mesh.num_owned_total_dofs]
+                    g_source = to_device(arr, device=self.mesh.device, stream=self._stream)
+                    tmp_bufs.append(g_source)
+                elif arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
+                    d_c = to_device(arr, device=self.mesh.device, stream=self._stream)
+                    tmp_bufs.append(d_c)
+                    g_source = self.mesh.device.allocate(
+                        self.mesh.total_dofs * self.mesh.dtype.itemsize, stream=self._stream
+                    )
+                    tmp_bufs.append(g_source)
+                    g_source.fill(0, stream=self._stream)
                     ker = self.mesh._get_bc_value_kernel("scatter")
-                    grid = (self.mesh.num_bc_dofs + 255) // 256
                     ker.launch(
                         self._stream,
-                        grid,
+                        (self.mesh.num_bc_dofs + 255) // 256,
                         256,
                         np.int32(self.mesh.num_bc_dofs),
                         self.mesh.d_bc_indices,
                         d_c,
-                        d_g_tmp,
+                        g_source,
                     )
-                    if is_dist:
-                        self._lift_rhs_distributed(b, d_g_tmp)
-                    else:
-                        self._lift_rhs_with_device_g(b, d_g_tmp)
-                finally:
-                    d_c.close()
-                    d_g_tmp.close()
-                return
-            raise ValueError(
-                f"g array length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs}, "
-                f"num_owned_total_dofs={self.mesh.num_owned_total_dofs}, "
-                f"or total_dofs={self.mesh.total_dofs}."
-            )
-
-        with petsc_vec_buffer(g, "r") as d_g:
-            if is_dist:
-                self._lift_rhs_distributed(b, d_g)
+                else:
+                    raise ValueError(
+                        f"g array length {arr.size} must match "
+                        f"num_bc_dofs={self.mesh.num_bc_dofs}, "
+                        f"num_owned_total_dofs={self.mesh.num_owned_total_dofs}, "
+                        f"or total_dofs={self.mesh.total_dofs}."
+                    )
             else:
-                self._lift_rhs_with_device_g(b, d_g)
+                g_source = g
+
+            self._ensure_lift_kernels()
+            g_bc_owned, g_bc_action, lift_vecs, lift_bufs = extract_bc_for_lift(
+                self.mesh, self._col_halo, g_source, self._extract_bc_kernel, self._stream
+            )
+            tmp_vecs.extend(lift_vecs)
+            tmp_bufs.extend(lift_bufs)
+
+            self._subtract_raw_bc_action(g_bc_action, b)
+            if self.mesh.d_bc_mask is not None and g_bc_owned is not None and g_source is not None:
+                with petsc_vec_buffer(b, "rw") as d_b:
+                    if hasattr(g_bc_owned, "getCUDAHandle"):
+                        with petsc_vec_buffer(g_bc_owned, "r") as d_go:
+                            self.mesh.apply_bc_values(
+                                d_b, d_values=d_go, owned_only=is_dist, stream=self._stream
+                            )
+                    else:
+                        self.mesh.apply_bc_values(
+                            d_b, d_values=g_bc_owned, owned_only=is_dist, stream=self._stream
+                        )
+        finally:
+            for v in tmp_vecs:
+                v.destroy()
+            for buf in tmp_bufs:
+                buf.close()
 
     def destroy(self) -> None:
         """Destroy the PETSc Mat and release any owned auxiliary GPU buffers."""
@@ -992,6 +826,9 @@ class MatShell:
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()
+        for m in self._owned_meshes:
+            m.close()
+        self._owned_meshes.clear()
         self._destroyed = True
 
     def __enter__(self) -> MatShell:

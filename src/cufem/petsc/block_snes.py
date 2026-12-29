@@ -11,20 +11,24 @@ import ufl
 
 from cufem.cufc.frontend.ufl_analysis import prepare_action_form
 from cufem.cufc.jit.introspection import _import_cuda_core
-from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
+from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
+from cufem.petsc._bc import (
+    _BCResidualState,
+    apply_owned_bc_diagonal,
+    apply_owned_bc_identity,
+    compile_snes_bc_residual_kernel,
+)
 from cufem.petsc._constants import _ConstantTable
 from cufem.petsc._halo import HaloExchange
-from cufem.petsc.matshell import _operator_total_flops
-from cufem.petsc.snes import _SNES_BC_RESIDUAL_KERNEL
 from cufem.petsc.vec_interop import (
     _import_petsc,
     comm_size,
     create_cuda_vec,
     get_petsc_stream,
     mpi_compile_guard,
+    operator_total_flops,
     petsc_scalar_type,
-    petsc_vec_buffer,
     validate_cuda_vec,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
@@ -82,6 +86,7 @@ class BlockSNESProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
         n_blocks = len(residual_forms)
@@ -98,11 +103,17 @@ class BlockSNESProblem:
             raise ValueError(f"Expected {n_blocks} g_bc entries, got {len(g_bc)}.")
 
         scalar_type = petsc_scalar_type()
+        ref_dev = meshes[0].device_id
         for i, m in enumerate(meshes):
             if m.scalar_type != scalar_type:
                 raise ValueError(
                     f"meshes[{i}] scalar_type={m.scalar_type!r} does not match "
                     f"PETSc ScalarType={scalar_type!r}."
+                )
+            if m.device_id != ref_dev:
+                raise ValueError(
+                    f"All BlockSNESProblem meshes must share the same CUDA device; "
+                    f"meshes[0] is on GPU {ref_dev}, meshes[{i}] is on GPU {m.device_id}."
                 )
 
         self.residual_forms: tuple[ufl.Form, ...] = tuple(residual_forms)
@@ -114,6 +125,7 @@ class BlockSNESProblem:
         self._stream = get_petsc_stream()
         self._destroyed = False
         self._owned_buffers: list[Any] = []
+        self._owned_meshes: list[MeshGPU] = list(owned_meshes)
 
         # 1. Compile residual operators, exact Jacobian block actions, and diagonal blocks
         self.residual_ops: list[MatrixFreeOperator] = []
@@ -267,36 +279,18 @@ class BlockSNESProblem:
                 self._register_op_maps(op, row_mesh)
 
         # 5. Per-block BC residual helper buffers & launch configs
-        self._d_g_bc: list[Any | None] = [None] * n_blocks
-        self._d_g_bc_compact: list[Any | None] = [None] * n_blocks
-        self._bc_res_g: list[Any] = [
-            m.d_bc_values if m.d_bc_values is not None else np.uint64(0) for m in self.meshes
-        ]
-        if g_bc is not None:
-            for i, g_arr in enumerate(g_bc):
-                if g_arr is not None:
-                    self.update_g_bc(i, g_arr, sync=False)
-
-        ctype = "float" if scalar_type == "float32" else "double"
-        self._bc_res_kernel = mpi_compile_guard(
-            self.comm,
-            lambda: compile_cuda_kernel(
-                _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
-                "cufc_apply_snes_bc_residual",
-                device_id=self.meshes[0].device_id,
-                block_size=256,
-                warn_on_spills=False,
-            ),
+        self._bc_res_kernel = compile_snes_bc_residual_kernel(
+            self.comm, self.meshes[0].device_id, scalar_type
         )
-        self._bc_res_cfgs: list[Any | None] = [
-            self._bc_res_kernel.get_launch_config((m.num_owned_bc_dofs + 255) // 256, 256)
-            if m.d_bc_mask is not None
-            and m.d_owned_bc_indices is not None
-            and m.num_owned_bc_dofs > 0
-            else None
-            for m in self.meshes
+        self._bc_states: list[_BCResidualState] = [
+            _BCResidualState(
+                m,
+                self._stream,
+                self._bc_res_kernel,
+                g_bc=g_bc[i] if g_bc is not None else None,
+            )
+            for i, m in enumerate(self.meshes)
         ]
-        self._bc_res_ns: list[np.int32] = [np.int32(m.num_owned_bc_dofs) for m in self.meshes]
 
         # 6. Build PETSc MatNest of MATPYTHON VECCUDA Jacobian blocks
         self._jac_sub_ctxs: list[list[_BlockSNESJacSubContext | None]] = []
@@ -337,17 +331,17 @@ class BlockSNESProblem:
         ]
         self._bound_diag: list[BoundOperator | None] = [None] * n_blocks
         self._res_flops = [
-            _operator_total_flops(op, self.meshes[i]) for i, op in enumerate(self.residual_ops)
+            operator_total_flops(op, self.meshes[i]) for i, op in enumerate(self.residual_ops)
         ]
         self._jac_flops = [
             [
-                _operator_total_flops(op, self.meshes[i]) if op is not None else 0
+                operator_total_flops(op, self.meshes[i]) if op is not None else 0
                 for op in self.jac_action_ops[i]
             ]
             for i in range(n_blocks)
         ]
         self._diag_flops = [
-            _operator_total_flops(op, self.meshes[i]) if op is not None else 0
+            operator_total_flops(op, self.meshes[i]) if op is not None else 0
             for i, op in enumerate(self.jac_diag_ops)
         ]
 
@@ -492,17 +486,6 @@ class BlockSNESProblem:
         """Register a PETSc ``SNESSetUpdate`` callback invoked before each Newton iteration."""
         self._snes.setUpdate(callback)
 
-    def _ensure_owned_g_bc(self, i: int) -> Any:
-        if self._d_g_bc[i] is None:
-            buf = self.meshes[i].device.allocate(
-                self.meshes[i].total_dofs * self.meshes[i].dtype.itemsize, stream=self._stream
-            )
-            buf.fill(0, stream=self._stream)
-            self._owned_buffers.append(buf)
-            self._d_g_bc[i] = buf
-        self._bc_res_g[i] = self._d_g_bc[i]
-        return self._d_g_bc[i]
-
     def update_g_bc(
         self,
         block_idx: int,
@@ -511,84 +494,19 @@ class BlockSNESProblem:
         sync: bool = True,
     ) -> None:
         """Update Dirichlet BC values for block ``block_idx`` in-place on GPU."""
-        mesh = self.meshes[block_idx]
-        arr = np.ascontiguousarray(g_bc, dtype=mesh.dtype).ravel()
-        dst = self._ensure_owned_g_bc(block_idx)
-        cc = _import_cuda_core()
-        if arr.size == mesh.total_dofs:
-            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
-            dst.copy_from(hbuf, stream=self._stream)
-        elif arr.size == mesh.num_owned_total_dofs:
-            if arr.nbytes > 0:
-                sub = cc.Buffer.from_handle(int(dst.handle), arr.nbytes)
-                try:
-                    hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
-                    sub.copy_from(hbuf, stream=self._stream)
-                finally:
-                    sub.close()
-        elif arr.size == mesh.num_bc_dofs and mesh.d_bc_indices is not None:
-            compact = self._d_g_bc_compact[block_idx]
-            if compact is None:
-                compact = mesh.device.allocate(
-                    mesh.num_bc_dofs * mesh.dtype.itemsize, stream=self._stream
-                )
-                self._owned_buffers.append(compact)
-                self._d_g_bc_compact[block_idx] = compact
-            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
-            compact.copy_from(hbuf, stream=self._stream)
-            ker = mesh._get_bc_value_kernel("scatter")
-            grid = (mesh.num_bc_dofs + 255) // 256
-            ker.launch(
-                self._stream,
-                grid,
-                256,
-                np.int32(mesh.num_bc_dofs),
-                mesh.d_bc_indices,
-                compact,
-                dst,
-            )
-        else:
-            raise ValueError(
-                f"g_bc length {arr.size} must match num_bc_dofs={mesh.num_bc_dofs}, "
-                f"num_owned_total_dofs={mesh.num_owned_total_dofs}, "
-                f"or total_dofs={mesh.total_dofs}."
-            )
-        if sync:
-            self._stream.sync()
+        self._bc_states[block_idx].update_g_bc(g_bc, sync=sync)
 
     def refresh_bcs(self) -> None:
         """Rebuild cached BC kernel configs and bindings after ``MeshGPU.set_bcs()``."""
-        for i, m in enumerate(self.meshes):
-            n_bc = m.num_owned_bc_dofs
-            self._bc_res_ns[i] = np.int32(n_bc)
-            self._bc_res_cfgs[i] = (
-                self._bc_res_kernel.get_launch_config((n_bc + 255) // 256, 256)
-                if m.d_bc_mask is not None and m.d_owned_bc_indices is not None and n_bc > 0
-                else None
-            )
-            if self._d_g_bc[i] is None:
-                self._bc_res_g[i] = m.d_bc_values if m.d_bc_values is not None else np.uint64(0)
-            compact = self._d_g_bc_compact[i]
-            if compact is not None:
-                compact.close()
-                if compact in self._owned_buffers:
-                    self._owned_buffers.remove(compact)
-                self._d_g_bc_compact[i] = None
+        for bc_state in self._bc_states:
+            bc_state.refresh()
         self._invalidate_bindings()
 
     def apply_bc_to_vec(self, u_nest: Any) -> None:
         """Enforce ``u_i[bc_i] = g_i[bc_i]`` in-place across all ``VECNEST`` blocks."""
         sub_vecs = u_nest.getNestSubVecs()
-        for i, m in enumerate(self.meshes):
-            if m.d_bc_mask is None:
-                continue
-            vals = self._d_g_bc[i] if self._d_g_bc[i] is not None else m.d_bc_values
-            if vals is None:
-                continue
-            with petsc_vec_buffer(sub_vecs[i], "rw") as d_u:
-                m.apply_bc_values(
-                    d_u, d_values=vals, owned_only=(self._halos[i] is not None), stream=self._stream
-                )
+        for i, bc_state in enumerate(self._bc_states):
+            bc_state.apply_to_vec(sub_vecs[i], owned_only=(self._halos[i] is not None))
 
     def update_coefficient(
         self,
@@ -666,43 +584,13 @@ class BlockSNESProblem:
                     finally:
                         y_loc.restoreCUDAHandle(hy, "w")
                     halo_i.local_to_global_add(y_loc, f_subs[i], zero_output=True)
-                    cfg = self._bc_res_cfgs[i]
-                    if cfg is not None:
-                        cc = _import_cuda_core()
-                        hu_own = u_subs[i].getCUDAHandle("r")
-                        hf_own = f_subs[i].getCUDAHandle("rw")
-                        try:
-                            cc.launch(
-                                self._stream,
-                                cfg,
-                                self._bc_res_kernel.kernel,
-                                self._bc_res_ns[i],
-                                self.meshes[i].d_owned_bc_indices,
-                                np.uint64(int(hu_own)),
-                                self._bc_res_g[i],
-                                np.uint64(int(hf_own)),
-                            )
-                        finally:
-                            f_subs[i].restoreCUDAHandle(hf_own, "rw")
-                            u_subs[i].restoreCUDAHandle(hu_own, "r")
+                    self._bc_states[i].apply_residual(u_subs[i], f_subs[i])
                 else:
                     hf = f_subs[i].getCUDAHandle("w")
                     try:
                         f_ptr = int(hf)
                         bound.launch(self._stream, y_ptr=f_ptr, coeff_ptrs=cptrs, zero_output=True)
-                        cfg = self._bc_res_cfgs[i]
-                        if cfg is not None:
-                            cc = _import_cuda_core()
-                            cc.launch(
-                                self._stream,
-                                cfg,
-                                self._bc_res_kernel.kernel,
-                                self._bc_res_ns[i],
-                                self.meshes[i].d_owned_bc_indices,
-                                np.uint64(state_ptrs[i]),
-                                self._bc_res_g[i],
-                                np.uint64(f_ptr),
-                            )
+                        self._bc_states[i].apply_residual_ptrs(state_ptrs[i], f_ptr)
                     finally:
                         f_subs[i].restoreCUDAHandle(hf, "w")
                 PETSc.Log.logFlops(self._res_flops[i])
@@ -756,28 +644,10 @@ class BlockSNESProblem:
                     y_loc.restoreCUDAHandle(hy, "w")
                     dx_loc.restoreCUDAHandle(hdx, "r")
                 halo_i.local_to_global_add(y_loc, y_vec, zero_output=True)
-                if (
-                    i == j
-                    and self.meshes[i].d_bc_mask is not None
-                    and self.meshes[i].d_owned_bc_indices is not None
-                ):
-                    n = self.meshes[i].num_owned_bc_dofs
-                    if n > 0:
-                        ker = op._get_bc_helper("set")
-                        grid = (n + 255) // 256
-                        with (
-                            petsc_vec_buffer(dx_vec, "r") as d_dx,
-                            petsc_vec_buffer(y_vec, "rw") as d_y,
-                        ):
-                            ker.launch(
-                                self._stream,
-                                grid,
-                                256,
-                                np.int32(n),
-                                self.meshes[i].d_owned_bc_indices,
-                                d_dx,
-                                d_y,
-                            )
+                if i == j:
+                    apply_owned_bc_identity(
+                        self.meshes[i], op, dx_vec, y_vec, self._stream, add=False
+                    )
             else:
                 hdx = dx_vec.getCUDAHandle("r")
                 hy = y_vec.getCUDAHandle("w")
@@ -818,23 +688,7 @@ class BlockSNESProblem:
                 finally:
                     y_loc.restoreCUDAHandle(hd, "w")
                 halo_i.local_to_global_add(y_loc, d_vec, zero_output=True)
-                if (
-                    self.meshes[i].d_bc_mask is not None
-                    and self.meshes[i].d_owned_bc_indices is not None
-                ):
-                    n = self.meshes[i].num_owned_bc_dofs
-                    if n > 0:
-                        ker = op._get_bc_helper("diagonal")
-                        grid = (n + 255) // 256
-                        with petsc_vec_buffer(d_vec, "rw") as d_owned:
-                            ker.launch(
-                                self._stream,
-                                grid,
-                                256,
-                                np.int32(n),
-                                self.meshes[i].d_owned_bc_indices,
-                                d_owned,
-                            )
+                apply_owned_bc_diagonal(self.meshes[i], op, d_vec, self._stream)
             else:
                 hd = d_vec.getCUDAHandle("w")
                 try:
@@ -874,9 +728,14 @@ class BlockSNESProblem:
         if self._const_table is not None:
             self._const_table.destroy()
             self._const_table = None
+        for bc_state in self._bc_states:
+            bc_state.destroy()
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()
+        for m in self._owned_meshes:
+            m.close()
+        self._owned_meshes.clear()
 
     def __enter__(self) -> BlockSNESProblem:
         return self

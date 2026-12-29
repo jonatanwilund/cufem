@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 import numpy as np
 
 from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver
 from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, to_device
+from cufem.petsc._bc import apply_owned_bc_diagonal, apply_owned_bc_identity
 from cufem.petsc.vec_interop import (
     _import_petsc,
     create_cuda_vec,
@@ -64,6 +65,73 @@ def _expand_dofs(scalar_dofs: Any, block_size: int) -> Any:
     for comp in range(block_size):
         out[comp::block_size] = scalar_dofs * block_size + comp
     return out
+
+
+def _expand_global_indices(scalar_global_idx: Any, entries_per_node: int) -> Any:
+    PETSc = _import_petsc()
+    if entries_per_node == 1:
+        return np.ascontiguousarray(scalar_global_idx, dtype=PETSc.IntType)
+    g_exp = np.empty(scalar_global_idx.size * entries_per_node, dtype=PETSc.IntType)
+    for comp in range(entries_per_node):
+        g_exp[comp::entries_per_node] = scalar_global_idx * entries_per_node + comp
+    return g_exp
+
+
+def _create_global_to_local_scatter(g_vec: Any, l_vec: Any, g_idx: Any) -> Any:
+    PETSc = _import_petsc()
+    is_from = PETSc.IS().createGeneral(g_idx, comm=PETSc.COMM_SELF)
+    is_to = PETSc.IS().createStride(int(g_idx.size), 0, 1, comm=PETSc.COMM_SELF)
+    try:
+        return PETSc.Scatter().create(g_vec, is_from, l_vec, is_to)
+    finally:
+        is_from.destroy()
+        is_to.destroy()
+
+
+class ForwardScatter:
+    """Lightweight GPU-resident forward PETSc ``VecScatter`` for auxiliary coefficient spaces."""
+
+    def __init__(
+        self,
+        scalar_global_indices: Any,
+        num_owned_scalar: int,
+        block_size: int,
+        comm: Any,
+        device_id: int,
+    ) -> None:
+        PETSc = _import_petsc()
+        cc = _import_cuda_core()
+        self.n_owned = int(num_owned_scalar) * int(block_size)
+        self.n_local = int(scalar_global_indices.size) * int(block_size)
+        g_idx = _expand_global_indices(scalar_global_indices, int(block_size))
+        cc.Device(device_id).set_current()
+        self.global_template = create_cuda_vec(
+            self.n_owned, global_size=None, comm=comm, block_size=int(block_size)
+        )
+        self.local_vec = create_cuda_vec(
+            self.n_local, comm=PETSc.COMM_SELF, block_size=int(block_size)
+        )
+        verify_cuda_vec_device(self.global_template, device_id, label="ForwardScatter.global")
+        verify_cuda_vec_device(self.local_vec, device_id, label="ForwardScatter.local")
+        self.scatter = _create_global_to_local_scatter(
+            self.global_template, self.local_vec, g_idx
+        )
+        self._destroyed = False
+
+    def global_to_local(self, x_global: Any) -> Any:
+        PETSc = _import_petsc()
+        self.scatter.scatter(
+            x_global, self.local_vec, PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
+        )
+        return self.local_vec
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self.scatter.destroy()
+        self.global_template.destroy()
+        self.local_vec.destroy()
+        self._destroyed = True
 
 
 class HaloExchange:
@@ -130,11 +198,7 @@ class HaloExchange:
         verify_cuda_vec_device(self.x_local, mesh.device_id, label="HaloExchange.x_local")
         verify_cuda_vec_device(self.y_local, mesh.device_id, label="HaloExchange.y_local")
 
-        is_from = PETSc.IS().createGeneral(g_idx, comm=PETSc.COMM_SELF)
-        is_to = PETSc.IS().createStride(self.num_local_dofs, 0, 1, comm=PETSc.COMM_SELF)
-        self.scatter = PETSc.Scatter().create(self.global_template, is_from, self.x_local, is_to)
-        is_from.destroy()
-        is_to.destroy()
+        self.scatter = _create_global_to_local_scatter(self.global_template, self.x_local, g_idx)
 
         # Setup double-overlapped ghost-only path (MPI-collective decision!)
         self._n_ghost = self.num_local_dofs - self.num_owned_dofs
@@ -286,13 +350,48 @@ class HaloExchange:
         self._destroyed = False
 
     def _expand_global_indices(self, entries_per_node: int) -> Any:
-        PETSc = _import_petsc()
-        if entries_per_node == 1:
-            return self._scalar_global_idx
-        g_exp = np.empty(self._scalar_global_idx.size * entries_per_node, dtype=PETSc.IntType)
-        for comp in range(entries_per_node):
-            g_exp[comp::entries_per_node] = self._scalar_global_idx * entries_per_node + comp
-        return g_exp
+        return _expand_global_indices(self._scalar_global_idx, entries_per_node)
+
+    def _get_extra_local(self, idx: int) -> Any:
+        while len(self._extra_x_locals) <= idx:
+            self._extra_x_locals.append(self.x_local.duplicate())
+        return self._extra_x_locals[idx]
+
+    def bind_overlap_pair(
+        self,
+        op: Any,
+        *,
+        coeff_buffers: Mapping[int, Any] | None = None,
+        coeff_dofmaps: Mapping[int, Any] | None = None,
+        constants_buffer: Any | None = None,
+        dynamic_coeff_indices: tuple[int, ...] = (),
+    ) -> tuple[Any, Any]:
+        """Bind interior/boundary ``BoundOperator`` pair for overlapped halo execution."""
+        assert self.interior_subset is not None
+        assert self.boundary_subset is not None
+        owned_nbytes = self.num_owned_dofs * op.dtype.itemsize
+        b_int = op.bind(
+            self.mesh,
+            coeff_buffers=coeff_buffers,
+            coeff_dofmaps=coeff_dofmaps,
+            constants_buffer=constants_buffer,
+            apply_bc_identity=False,
+            dynamic_coeff_indices=dynamic_coeff_indices,
+            y_nbytes=owned_nbytes,
+            stream=self.stream,
+            cell_subset=self.interior_subset,
+        )
+        b_bnd = op.bind(
+            self.mesh,
+            coeff_buffers=coeff_buffers,
+            coeff_dofmaps=coeff_dofmaps,
+            constants_buffer=constants_buffer,
+            apply_bc_identity=False,
+            dynamic_coeff_indices=dynamic_coeff_indices,
+            stream=self.stream,
+            cell_subset=self.boundary_subset,
+        )
+        return b_int, b_bnd
 
     def create_global_vec(self) -> Any:
         """Allocate a distributed owned ``VECMPICUDA`` vector compatible with this halo."""
@@ -612,11 +711,7 @@ class HaloExchange:
         g_vec = create_cuda_vec(n_owned, global_size=None, comm=self.comm, block_size=block_entries)
         l_vec = create_cuda_vec(n_local, comm=PETSc.COMM_SELF, block_size=block_entries)
         g_idx = self._expand_global_indices(block_entries)
-        is_from = PETSc.IS().createGeneral(g_idx, comm=PETSc.COMM_SELF)
-        is_to = PETSc.IS().createStride(n_local, 0, 1, comm=PETSc.COMM_SELF)
-        scatter = PETSc.Scatter().create(g_vec, is_from, l_vec, is_to)
-        is_from.destroy()
-        is_to.destroy()
+        scatter = _create_global_to_local_scatter(g_vec, l_vec, g_idx)
         return g_vec, l_vec, scatter
 
     def allreduce_any(self, flag: bool) -> bool:
@@ -685,3 +780,120 @@ class HaloExchange:
         self._destroyed = True
         if destroy_errors:
             raise RuntimeError("; ".join(destroy_errors))
+
+
+def _apply_bc_tail(
+    bc_tail: Literal["identity_set", "identity_add", "diagonal"] | None,
+    mesh: MeshGPU | None,
+    bc_op: Any | None,
+    x_vec: Any | None,
+    y_vec: Any,
+    stream: Any,
+) -> None:
+    if bc_tail is None or mesh is None or bc_op is None:
+        return
+    if bc_tail == "diagonal":
+        apply_owned_bc_diagonal(mesh, bc_op, y_vec, stream)
+    else:
+        assert x_vec is not None
+        apply_owned_bc_identity(mesh, bc_op, x_vec, y_vec, stream, add=(bc_tail == "identity_add"))
+
+
+def launch_bound_op(
+    stream: Any,
+    y_vec: Any,
+    *,
+    bound_getter: Callable[[], Any],
+    halo: HaloExchange | None = None,
+    col_halo: HaloExchange | None = None,
+    overlap_getter: Callable[[], tuple[Any, Any]] | None = None,
+    x_vec: Any | None = None,
+    dyn_global_vecs: Mapping[int, Any] | None = None,
+    static_local_vecs: Mapping[int, Any] | None = None,
+    zero_output: bool = True,
+    bc_tail: Literal["identity_set", "identity_add", "diagonal"] | None = None,
+    mesh: MeshGPU | None = None,
+    bc_op: Any | None = None,
+) -> None:
+    """Dispatch a bound operator across overlapped MPI, standard MPI, or serial paths."""
+    if overlap_getter is not None and halo is not None:
+        b_int, b_bnd = overlap_getter()
+        halo.execute_overlapped(
+            b_int,
+            b_bnd,
+            y_vec,
+            zero_output=zero_output,
+            x_global=x_vec,
+            dyn_global_vecs=dyn_global_vecs,
+            static_local_vecs=static_local_vecs,
+        )
+        _apply_bc_tail(bc_tail, mesh, bc_op, x_vec, y_vec, stream)
+        return
+
+    bound = bound_getter()
+    held_reads: list[tuple[Any, Any]] = []
+    if halo is not None:
+        x_loc = (col_halo or halo).global_to_local(x_vec) if x_vec is not None else None
+        slot_idx = 1 if x_vec is not None else 0
+        scattered_dyn: list[tuple[int, Any]] = []
+        if dyn_global_vecs:
+            for cidx, gvec in dyn_global_vecs.items():
+                loc_target = halo.x_local if slot_idx == 0 else halo._get_extra_local(slot_idx - 1)
+                halo.global_to_local(gvec, loc_target)
+                scattered_dyn.append((cidx, loc_target))
+                slot_idx += 1
+        y_loc = halo.y_local
+        hy = y_loc.getCUDAHandle("w")
+        try:
+            x_ptr: int | None = None
+            if x_loc is not None:
+                hx = x_loc.getCUDAHandle("r")
+                held_reads.append((x_loc, hx))
+                x_ptr = int(hx)
+            cptrs: dict[int, int] = {}
+            for cidx, lvec in scattered_dyn:
+                hc = lvec.getCUDAHandle("r")
+                held_reads.append((lvec, hc))
+                cptrs[cidx] = int(hc)
+            if static_local_vecs:
+                for cidx, lvec in static_local_vecs.items():
+                    hs = lvec.getCUDAHandle("r")
+                    held_reads.append((lvec, hs))
+                    cptrs[cidx] = int(hs)
+            bound.launch(
+                stream, x_ptr=x_ptr, y_ptr=int(hy), coeff_ptrs=cptrs or None, zero_output=True
+            )
+        finally:
+            for v_r, h_r in reversed(held_reads):
+                v_r.restoreCUDAHandle(h_r, "r")
+            y_loc.restoreCUDAHandle(hy, "w")
+        halo.local_to_global_add(y_loc, y_vec, zero_output=zero_output)
+        _apply_bc_tail(bc_tail, mesh, bc_op, x_vec, y_vec, stream)
+        return
+
+    y_mode = "w" if zero_output else "rw"
+    hy = y_vec.getCUDAHandle(y_mode)
+    try:
+        x_ptr = None
+        if x_vec is not None:
+            hx = x_vec.getCUDAHandle("r")
+            held_reads.append((x_vec, hx))
+            x_ptr = int(hx)
+        cptrs = {}
+        if dyn_global_vecs:
+            for cidx, gvec in dyn_global_vecs.items():
+                hc = gvec.getCUDAHandle("r")
+                held_reads.append((gvec, hc))
+                cptrs[cidx] = int(hc)
+        if static_local_vecs:
+            for cidx, lvec in static_local_vecs.items():
+                hs = lvec.getCUDAHandle("r")
+                held_reads.append((lvec, hs))
+                cptrs[cidx] = int(hs)
+        bound.launch(
+            stream, x_ptr=x_ptr, y_ptr=int(hy), coeff_ptrs=cptrs or None, zero_output=zero_output
+        )
+    finally:
+        for v_r, h_r in reversed(held_reads):
+            v_r.restoreCUDAHandle(h_r, "r")
+        y_vec.restoreCUDAHandle(hy, y_mode)

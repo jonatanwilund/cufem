@@ -721,3 +721,154 @@ def test_mesh_gpu_set_bcs_bounds_validation() -> None:
         mesh.set_bcs([])
         assert mesh.num_bc_dofs == 0
         assert mesh.d_bc_mask is None
+
+
+@pytest.mark.gpu
+def test_matshell_rectangular_lift_rhs_raises() -> None:
+    """Verify MatShell.lift_rhs rejects rectangular operators (trial_mesh is not mesh)."""
+    coords, coord_dm = _unit_square_triangles(2, 2)
+    dm2, c2 = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 2)
+    dm1, c1 = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
+    cell = "triangle"
+    msh_ufl = ufl.Mesh(basix.ufl.element("Lagrange", cell, 1, shape=(2,)))
+    V2 = ufl.FunctionSpace(msh_ufl, basix.ufl.element("Lagrange", cell, 2))
+    V1 = ufl.FunctionSpace(msh_ufl, basix.ufl.element("Lagrange", cell, 1))
+    u1, v2 = ufl.TrialFunction(V1), ufl.TestFunction(V2)
+    a_rect = u1 * v2 * ufl.dx
+
+    opts = CompileOptions(use_cache=True)
+    with (
+        MeshGPU(coords, coord_dm, dm2, num_dofs=c2.shape[0]) as m2,
+        MeshGPU(coords, coord_dm, dm1, num_dofs=c1.shape[0]) as m1,
+        MatShell(a_rect, m2, trial_mesh=m1, compile_diagonal=False, compile_options=opts) as sh,
+    ):
+        _, b = sh.create_vecs()
+        try:
+            with pytest.raises(ValueError, match="square operator"):
+                sh.lift_rhs(b)
+        finally:
+            b.destroy()
+
+
+@pytest.mark.gpu
+def test_block_snes_mismatched_device_id_raises() -> None:
+    """Verify BlockSNESProblem rejects meshes residing on different CUDA devices."""
+    from types import SimpleNamespace
+
+    from cufem.petsc.block_snes import BlockSNESProblem
+    from cufem.petsc.vec_interop import petsc_scalar_type
+
+    st = petsc_scalar_type()
+    cell = "triangle"
+    msh_ufl = ufl.Mesh(basix.ufl.element("Lagrange", cell, 1, shape=(2,)))
+    V = ufl.FunctionSpace(msh_ufl, basix.ufl.element("Lagrange", cell, 1))
+    u0, u1 = ufl.Coefficient(V), ufl.Coefficient(V)
+    v0, v1 = ufl.TestFunction(V), ufl.TestFunction(V)
+    m0 = SimpleNamespace(scalar_type=st, device_id=0)
+    m1 = SimpleNamespace(scalar_type=st, device_id=1)
+
+    with pytest.raises(ValueError, match="same CUDA device"):
+        BlockSNESProblem([u0 * v0 * ufl.dx, u1 * v1 * ufl.dx], [u0, u1], [m0, m1])  # type: ignore[list-item]
+
+
+@pytest.mark.gpu
+def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
+    """Verify pre-bound P_form matches Jacobian action/diag with coeff, const, and owned_meshes."""
+    from cufem.petsc.snes import SNESProblem
+    from cufem.petsc.ts import TSProblem
+
+    coords, coord_dm = _unit_square_triangles(3, 3)
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
+    n_sc = dof_coords.shape[0]
+    bc = np.flatnonzero(np.isclose(dof_coords[:, 0], 0.0)).astype(np.int32)
+    g_vals = np.zeros(n_sc, dtype=np.float64)
+
+    cell = "triangle"
+    msh_ufl = ufl.Mesh(basix.ufl.element("Lagrange", cell, 1, shape=(2,)))
+    V = ufl.FunctionSpace(msh_ufl, basix.ufl.element("Lagrange", cell, 1))
+    u, udot, kappa = ufl.Coefficient(V), ufl.Coefficient(V), ufl.Coefficient(V)
+    ut, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    alpha = ufl.Constant(msh_ufl)
+    shift_c = ufl.Constant(msh_ufl)
+
+    rng = np.random.default_rng(42)
+    kappa_np = 1.0 + 0.5 * rng.random(n_sc)
+    u_np = rng.standard_normal(n_sc)
+    ud_np = rng.standard_normal(n_sc)
+    dx_np = rng.standard_normal(n_sc)
+    opts = CompileOptions(use_cache=True)
+
+    F_snes = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
+    P_snes = (kappa * ufl.inner(ufl.grad(ut), ufl.grad(v)) + alpha * ut * v) * ufl.dx
+    mesh_s = MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=bc, bc_values=g_vals)
+    with SNESProblem(
+        F_snes,
+        u,
+        mesh_s,
+        P_form=P_snes,
+        coeff_arrays={kappa: kappa_np},
+        constants={alpha: 2.0},
+        compile_options=opts,
+        warn_on_spills=False,
+        owned_meshes=(mesh_s,),
+    ) as prob:
+        uv, dxv, yj, yp, dj, dp = (prob.create_vec() for _ in range(6))
+        try:
+            uv.setArray(u_np)
+            dxv.setArray(dx_np)
+            prob._update_jacobian(prob.snes, uv, prob.jac_mat, prob.p_mat)
+            prob.jac_mat.mult(dxv, yj)
+            prob.p_mat.mult(dxv, yp)
+            prob.jac_mat.getDiagonal(dj)
+            prob.p_mat.getDiagonal(dp)
+            np.testing.assert_allclose(yp.getArray(readonly=True), yj.getArray(readonly=True))
+            np.testing.assert_allclose(dp.getArray(readonly=True), dj.getArray(readonly=True))
+            assert prob._bound_p is not None and prob._bound_p_diag is not None
+            # Update coeff + constant and verify pre-bound P_form stays synchronized.
+            prob.update_coefficient(kappa, kappa_np * 1.7)
+            prob.update_constants({alpha: 3.5})
+            prob.jac_mat.mult(dxv, yj)
+            prob.p_mat.mult(dxv, yp)
+            np.testing.assert_allclose(yp.getArray(readonly=True), yj.getArray(readonly=True))
+        finally:
+            for vec in (uv, dxv, yj, yp, dj, dp):
+                vec.destroy()
+    assert mesh_s._closed
+
+    F_ts = (
+        udot * v + kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v
+    ) * ufl.dx
+    P_ts = (
+        shift_c * ut * v + kappa * ufl.inner(ufl.grad(ut), ufl.grad(v)) + alpha * ut * v
+    ) * ufl.dx
+    mesh_t = MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=bc, bc_values=g_vals)
+    with TSProblem(
+        F_ts,
+        u,
+        udot,
+        mesh_t,
+        P_form=P_ts,
+        shift_constant=shift_c,
+        coeff_arrays={kappa: kappa_np},
+        constants={alpha: 2.0},
+        compile_options=opts,
+        warn_on_spills=False,
+        owned_meshes=(mesh_t,),
+    ) as prob:
+        uv, udv, dxv, yj, yp, dj, dp = (prob.create_vec() for _ in range(7))
+        try:
+            uv.setArray(u_np)
+            udv.setArray(ud_np)
+            dxv.setArray(dx_np)
+            prob._update_ijacobian(prob.ts, 0.0, uv, udv, 4.0, prob.jac_mat, prob.p_mat)
+            prob.jac_mat.mult(dxv, yj)
+            prob.p_mat.mult(dxv, yp)
+            prob.jac_mat.getDiagonal(dj)
+            prob.p_mat.getDiagonal(dp)
+            np.testing.assert_allclose(yp.getArray(readonly=True), yj.getArray(readonly=True))
+            np.testing.assert_allclose(dp.getArray(readonly=True), dj.getArray(readonly=True))
+            assert prob._bound_p is not None and prob._bound_p_diag is not None
+        finally:
+            for vec in (uv, udv, dxv, yj, yp, dj, dp):
+                vec.destroy()
+    assert mesh_t._closed

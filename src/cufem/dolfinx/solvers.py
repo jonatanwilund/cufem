@@ -17,6 +17,7 @@ from cufem.dolfinx.forms import (
     ExtractedFormData,
     extract_form_data,
     merge_mesh_requirements,
+    mesh_for_extracted_forms,
     pack_form_constants,
 )
 from cufem.dolfinx.mesh import extract_bcs, mesh_from_dolfinx
@@ -28,7 +29,7 @@ from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
 from cufem.petsc.block_snes import BlockSNESProblem
 from cufem.petsc.matshell import MatShell
-from cufem.petsc.pmultigrid import PMultigrid, _orthonormalize_cuda_vecs
+from cufem.petsc.pmultigrid import PMultigrid
 from cufem.petsc.snes import SNESProblem
 from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
@@ -36,6 +37,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     get_petsc_stream,
     mpi_compile_guard,
+    orthonormalize_cuda_vecs,
     petsc_scalar_type,
     petsc_vec_buffer,
 )
@@ -44,54 +46,6 @@ from cufem.runtime.operator import MatrixFreeOperator, compile_form
 
 _LP_PREFIX_COUNTER = itertools.count(1)
 _NLP_PREFIX_COUNTER = itertools.count(1)
-
-
-def _attach_owned_meshes(wrapper: Any, owned_meshes: list[MeshGPU]) -> None:
-    if not owned_meshes:
-        return
-    orig_destroy = wrapper.destroy
-
-    def _destroy_with_meshes() -> None:
-        try:
-            orig_destroy()
-        finally:
-            for m in owned_meshes:
-                m.close()
-
-    wrapper.destroy = _destroy_with_meshes
-    wrapper._cufem_owned_meshes = owned_meshes
-
-
-def _mesh_for_extracted(
-    V: Any,
-    *extracted: ExtractedFormData,
-    bcs: Sequence[Any] | None = None,
-    scalar_type: str | None = None,
-    device_id: int | None = None,
-) -> MeshGPU:
-    (
-        cell_tags,
-        facet_tags,
-        needs_ext,
-        needs_int,
-        cell_sd,
-        ext_sd,
-        int_sd,
-    ) = merge_mesh_requirements(*extracted)
-    st = scalar_type if scalar_type is not None else petsc_scalar_type()
-    return mesh_from_dolfinx(
-        V,
-        bcs=bcs,
-        cell_tags=cell_tags,
-        facet_tags=facet_tags,
-        include_exterior_facets=needs_ext,
-        include_interior_facets=needs_int,
-        required_cell_tags=cell_sd,
-        required_exterior_facet_tags=ext_sd,
-        required_interior_facet_tags=int_sd,
-        scalar_type=st,  # type: ignore[arg-type]
-        device_id=device_id,
-    )
 
 
 def _upload_op_bindings(
@@ -154,7 +108,7 @@ def mat_shell(
 
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(V, info, bcs=bcs, scalar_type=st, device_id=device_id)
+        mesh_gpu = mesh_for_extracted_forms(V, info, bcs=bcs, scalar_type=st, device_id=device_id)
         owned_meshes.append(mesh_gpu)
 
     if trial_mesh_gpu is None and info.trial_space is not None and info.trial_space is not V:
@@ -178,13 +132,13 @@ def mat_shell(
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
+            owned_meshes=owned_meshes,
         )
     except Exception:
         for m in owned_meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(shell, owned_meshes)
     return shell
 
 
@@ -300,7 +254,7 @@ class LinearProblem:
 
         self._owns_mesh = mesh_gpu is None
         if mesh_gpu is None:
-            self.mesh_gpu = _mesh_for_extracted(
+            self.mesh_gpu = mesh_for_extracted_forms(
                 self.V,
                 self._info_a,
                 self._info_L,
@@ -731,7 +685,7 @@ class NonlinearProblem:
 
             try:
                 for i, V_i in enumerate(spaces):
-                    m_i = _mesh_for_extracted(
+                    m_i = mesh_for_extracted_forms(
                         V_i,
                         *infos,
                         bcs=self._bcs_per_block[i],
@@ -822,7 +776,7 @@ class NonlinearProblem:
         self._owns_mesh = mesh_gpu is None
         self._meshes = []
         if mesh_gpu is None:
-            self.mesh_gpu = _mesh_for_extracted(
+            self.mesh_gpu = mesh_for_extracted_forms(
                 self.V,
                 *extracted_single,
                 bcs=self._bcs,
@@ -949,18 +903,16 @@ class NonlinearProblem:
                         bc_data.values,
                         stream=self._stream,
                     )
-                    if self.problem._d_g_bc[i] is not None and bc_data.values is not None:
-                        self.problem.update_g_bc(i, bc_data.values, sync=False)
                 self.problem.refresh_bcs()
+                for i, bc_data in enumerate(bc_datas):
+                    if bc_data.values is not None:
+                        self.problem._bc_states[i].sync_mesh_values(bc_data.values)
                 self._stream.sync()
                 return
             for i, bc_data in enumerate(bc_datas):
                 if bc_data.values is not None and self._meshes[i].num_bc_dofs > 0:
                     self._meshes[i].set_bc_values(bc_data.values, stream=self._stream)
-                    if self.problem._d_g_bc[i] is not None:
-                        self.problem.update_g_bc(i, bc_data.values, sync=False)
-                    else:
-                        self.problem._bc_res_g[i] = self._meshes[i].d_bc_values
+                    self.problem._bc_states[i].sync_mesh_values(bc_data.values)
             self._stream.sync()
             return
 
@@ -978,16 +930,13 @@ class NonlinearProblem:
                 stream=self._stream,
             )
             self.problem.refresh_bcs()
-            if self.problem._d_g_bc is not None and bc_data.values is not None:
-                self.problem.update_g_bc(bc_data.values, sync=False)
+            if bc_data.values is not None:
+                self.problem._bc_state.sync_mesh_values(bc_data.values)
             self._stream.sync()
             return
         if bc_data.values is not None and self.mesh_gpu.num_bc_dofs > 0:
             self.mesh_gpu.set_bc_values(bc_data.values, stream=self._stream)
-            if self.problem._d_g_bc is not None:
-                self.problem.update_g_bc(bc_data.values, sync=False)
-            else:
-                self.problem._bc_res_g = self.mesh_gpu.d_bc_values
+            self.problem._bc_state.sync_mesh_values(bc_data.values)
             self._stream.sync()
 
     def solve(self) -> Any:
@@ -1082,7 +1031,7 @@ def block_snes_problem(
     meshes: list[MeshGPU] = []
     try:
         for i, V_i in enumerate(spaces):
-            m_i = _mesh_for_extracted(
+            m_i = mesh_for_extracted_forms(
                 V_i, *infos, bcs=bcs_per_block[i], scalar_type=st, device_id=device_id
             )
             meshes.append(m_i)
@@ -1098,13 +1047,13 @@ def block_snes_problem(
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
+            owned_meshes=meshes,
         )
     except Exception:
         for m in meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(prob, meshes)
     return prob
 
 def block_mat_shell(
@@ -1168,7 +1117,9 @@ def block_mat_shell(
     try:
         for i, V_i in enumerate(spaces):
             bcs_i = bcs[i] if bcs is not None else None
-            m_i = _mesh_for_extracted(V_i, *infos, bcs=bcs_i, scalar_type=st, device_id=device_id)
+            m_i = mesh_for_extracted_forms(
+                V_i, *infos, bcs=bcs_i, scalar_type=st, device_id=device_id
+            )
             meshes.append(m_i)
 
         bshell = BlockMatShell(
@@ -1182,13 +1133,13 @@ def block_mat_shell(
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
+            owned_meshes=meshes,
         )
     except Exception:
         for m in meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(bshell, meshes)
     return bshell
 
 
@@ -1237,7 +1188,7 @@ def snes_problem(
 
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(
+        mesh_gpu = mesh_for_extracted_forms(
             V, *extracted_list, bcs=bcs, scalar_type=st, device_id=device_id
         )
         owned_meshes.append(mesh_gpu)
@@ -1265,13 +1216,13 @@ def snes_problem(
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
             cache_jacobian_data=cache_jacobian_data,
+            owned_meshes=owned_meshes,
         )
     except Exception:
         for m in owned_meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(prob, owned_meshes)
     return prob
 
 
@@ -1350,7 +1301,7 @@ def ts_problem(
 
     owned_meshes: list[MeshGPU] = []
     if mesh_gpu is None:
-        mesh_gpu = _mesh_for_extracted(
+        mesh_gpu = mesh_for_extracted_forms(
             V, *extracted_list, bcs=bcs, scalar_type=st, device_id=device_id
         )
         owned_meshes.append(mesh_gpu)
@@ -1380,13 +1331,13 @@ def ts_problem(
             warn_on_spills=warn_on_spills,
             autotune=autotune,
             cache_jacobian_data=cache_jacobian_data,
+            owned_meshes=owned_meshes,
         )
     except Exception:
         for m in owned_meshes:
             m.close()
         raise
 
-    _attach_owned_meshes(prob, owned_meshes)
     return prob
 
 
@@ -1423,7 +1374,7 @@ def assemble_coarse_matrix(
         ortho: list[Any] = []
         ns: Any | None = None
         try:
-            ortho = _orthonormalize_cuda_vecs(raw_vecs)
+            ortho = orthonormalize_cuda_vecs(raw_vecs)
             comm = A.getComm()
             ns = PETSc.NullSpace().create(constant=False, vectors=ortho, comm=comm)
             A.setNearNullSpace(ns)
@@ -1490,6 +1441,7 @@ def p_multigrid(
     level_coeff_dofmaps: list[dict[Any, npt.NDArray[np.int32]] | None] = []
     level_constants: list[dict[Any, Any] | None] = []
     assembled_coarse: Any | None = None
+    pmg: PMultigrid | None = None
 
     try:
         for lvl, (a_l, V_l) in enumerate(zip(a_levels, spaces, strict=True)):
@@ -1503,7 +1455,7 @@ def p_multigrid(
                 info_l = extract_form_data(
                     a_l, V=V_l, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
                 )
-                m_l = _mesh_for_extracted(
+                m_l = mesh_for_extracted_forms(
                     V_l, info_l, bcs=bcs_l, scalar_type=st, device_id=device_id
                 )
                 owned_meshes.append(m_l)
@@ -1548,8 +1500,9 @@ def p_multigrid(
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
             warn_on_spills=warn_on_spills,
+            owned_meshes=owned_meshes,
         )
-        # Ownership of assembled_coarse transferred to pmg
+        # Ownership of assembled_coarse and owned_meshes transferred to pmg
         assembled_coarse = None
 
         if coarse_near_nullspace and coarse_mat is not None:
@@ -1560,11 +1513,13 @@ def p_multigrid(
                 for v in raw_vecs:
                     v.destroy()
     except Exception:
-        if assembled_coarse is not None:
-            assembled_coarse.destroy()
-        for m in owned_meshes:
-            m.close()
+        if pmg is not None:
+            pmg.destroy()
+        else:
+            if assembled_coarse is not None:
+                assembled_coarse.destroy()
+            for m in owned_meshes:
+                m.close()
         raise
 
-    _attach_owned_meshes(pmg, owned_meshes)
     return pmg

@@ -22,6 +22,7 @@ from cufem.petsc.vec_interop import (
     comm_size,
     get_petsc_stream,
     mpi_compile_guard,
+    orthonormalize_cuda_vecs,
     petsc_scalar_type,
     petsc_vec_buffer,
     set_pc_jacobi_fix_diagonal,
@@ -32,25 +33,6 @@ _PMG_PREFIX_COUNTER = itertools.count(1)
 _CPU_ONLY_MAT_TYPES = frozenset(
     {"seqaij", "mpiaij", "aij", "seqbaij", "mpibaij", "baij", "seqsbaij", "mpisbaij", "sbaij"}
 )
-
-
-def _orthonormalize_cuda_vecs(vecs: Sequence[Any], *, tol: float = 1e-12) -> list[Any]:
-    """Return a Gram-Schmidt orthonormalized list of duplicated PETSc ``VECCUDA`` vectors."""
-    ortho: list[Any] = []
-    for raw in vecs:
-        v = raw.duplicate()
-        raw.copy(v)
-        for q in ortho:
-            alpha = v.dot(q)
-            if alpha != 0.0:
-                v.axpy(-alpha, q)
-        nrm = float(v.norm())
-        if nrm > tol:
-            v.scale(1.0 / nrm)
-            ortho.append(v)
-        else:
-            v.destroy()
-    return ortho
 
 
 def _generate_p_transfer_source(
@@ -385,6 +367,7 @@ class PMultigrid:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
         n_levels = len(levels)
@@ -449,6 +432,7 @@ class PMultigrid:
         self._nullspaces: list[Any] = []
         self.level_shells: list[MatShell | None] = []
         self._owned_shells: list[MatShell] = []
+        self._owned_meshes: list[MeshGPU] = list(owned_meshes)
         self.transfers: list[PTransferMat] = []
         self._destroyed = False
 
@@ -520,7 +504,7 @@ class PMultigrid:
     ) -> Any:
         """Attach an orthonormalized near-nullspace (e.g., rigid-body modes) to the coarse mat."""
         PETSc = _import_petsc()
-        ortho = _orthonormalize_cuda_vecs(vecs)
+        ortho = orthonormalize_cuda_vecs(vecs)
         try:
             ns = PETSc.NullSpace().create(constant=constant, vectors=ortho, comm=self.comm)
         finally:
@@ -686,6 +670,9 @@ class PMultigrid:
         if self._owns_coarse_mat and self._coarse_mat is not None:
             self._coarse_mat.destroy()
             self._coarse_mat = None
+        for m in self._owned_meshes:
+            m.close()
+        self._owned_meshes.clear()
 
     def __enter__(self) -> PMultigrid:
         return self

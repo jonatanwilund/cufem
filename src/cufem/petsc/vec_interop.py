@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -262,6 +262,34 @@ def is_cell_everywhere_form(form: Any) -> bool:
     return bool(integrals) and all(
         ig.integral_type() == "cell" and ig.subdomain_id() == "everywhere" for ig in integrals
     )
+
+
+def operator_total_flops(op: Any, mesh: Any) -> int:
+    """Return analytical FLOP count across ``op`` and its extra sub-operators on ``mesh``."""
+    total = 0
+    for sub in (op, *op.extra_operators):
+        n_ent = sum(n for n, _ in sub._resolve_entity_batches(mesh))
+        total += n_ent * sub.ir.flops_per_cell
+    return total
+
+
+def orthonormalize_cuda_vecs(vecs: Sequence[Any], *, tol: float = 1e-12) -> list[Any]:
+    """Return a Gram-Schmidt orthonormalized list of duplicated PETSc ``VECCUDA`` vectors."""
+    ortho: list[Any] = []
+    for raw in vecs:
+        v = raw.duplicate()
+        raw.copy(v)
+        for q in ortho:
+            alpha = v.dot(q)
+            if alpha != 0.0:
+                v.axpy(-alpha, q)
+        nrm = float(v.norm())
+        if nrm > tol:
+            v.scale(1.0 / nrm)
+            ortho.append(v)
+        else:
+            v.destroy()
+    return ortho
 
 
 def mpi_compile_guard[T](comm: Any | None, fn: Callable[[], T]) -> T:
