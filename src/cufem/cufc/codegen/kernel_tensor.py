@@ -18,7 +18,14 @@ from cufem.cufc.codegen.cuda_emitter import (
     format_qdata_index,
 )
 from cufem.cufc.ir.gpu_ir import KernelIR
-from cufem.cufc.ir.sum_factorization import SumFactPlan, build_diagonal_1d_tables
+from cufem.cufc.ir.sum_factorization import (
+    STATIC_SMEM_LIMIT_BYTES,
+    SumFactPlan,
+    build_diagonal_1d_tables,
+    compute_sumfact_smem,
+    diag_table_for_axis,
+    needs_geometry,
+)
 from cufem.cufc.optimize.strategy import DofmapLayout, LaunchPlan
 
 
@@ -32,17 +39,6 @@ def _emit_int_constant_array(name: str, arr: npt.NDArray[np.int32], per_line: in
         lines.append(f"    {chunk}{comma}")
     lines.append("};")
     return "\n".join(lines)
-
-
-def _needs_geometry(ir: KernelIR) -> bool:
-    g = ir.geometry
-    return (
-        g.needs_jacobian
-        or g.needs_jacobian_inv
-        or g.needs_jacobian_det
-        or g.needs_spatial_coord
-        or g.needs_cell_vertices
-    )
 
 
 def _build_vertex_expr_fn(sf: SumFactPlan, gdim: int) -> Callable[[int, int, int], str]:
@@ -69,7 +65,7 @@ def _emit_1d_tables(
     decls.append(emit_constant_array("c_quad_w1d", ir.quadrature.weights_1d[0], scalar_type))
 
     coord_perm_name: str | None = None
-    if _needs_geometry(ir):
+    if needs_geometry(ir):
         decls.append(emit_constant_array("c_coord_B", sf.coord_tp.basis_1d[0], scalar_type))
         decls.append(emit_constant_array("c_coord_D", sf.coord_tp.deriv_1d[0], scalar_type))
         if sf.coord_tp.dof_permutation is not None:
@@ -282,43 +278,25 @@ def _emit_tp_geometry_at_qpoint(
     return lines
 
 
-def _diag_table_for_axis(test_ax: int | None, trial_ax: int | None, axis: int) -> str:
-    count = (1 if test_ax == axis else 0) + (1 if trial_ax == axis else 0)
-    if count == 0:
-        return "c_test_BB"
-    if count == 1:
-        return "c_test_BD"
-    return "c_test_DD"
-
-
-def _choose_cells_per_block(tpc: int, cell_smem_bytes: int, max_smem: int = 24576) -> int:
-    # Target ~128 threads/block (up to 32 cells/block, respecting CUDA blockDim.z <= 64)
-    # while staying <= max_smem to allow >=2 blocks/SM.
-    max_by_threads = max(1, 256 // max(1, tpc))
-    max_by_smem = max(1, max_smem // max(1, cell_smem_bytes)) if cell_smem_bytes > 0 else 32
-    target = max(1, min(32, 128 // max(1, tpc)))
-    cpb = min(target, max_by_threads, max_by_smem, 64)
-    return max(1, cpb)
-
-
-def _choose_component_batch_size(
-    cpb: int,
-    base_fixed_scalars: int,
-    scratch_per_batch_scalars: int,
-    max_bs: int,
-    scalar_bytes: int,
-    max_smem: int = 24576,
-) -> int:
-    """Choose component batch width fitting in ``max_smem`` without shrinking ``cpb``."""
-    if max_bs <= 1 or scratch_per_batch_scalars <= 0:
-        return 1
-    budget_scalars = max_smem // max(1, max(1, cpb) * scalar_bytes)
-    avail_scalars = max(0, budget_scalars - base_fixed_scalars)
-    return max(1, min(max_bs, avail_scalars // scratch_per_batch_scalars))
-
-
 def _batch_offset_prefix(b: int, slice_scalars: int) -> str:
     return f"{b * slice_scalars} + " if b > 0 else ""
+
+
+def _check_static_smem_limit(
+    kernel_name: str,
+    total_smem_scalars: int,
+    scalar_bytes: int,
+    cpb: int,
+    cell_scalars: int,
+    extra_red_scalars: int = 0,
+) -> None:
+    total_bytes = (total_smem_scalars + extra_red_scalars) * scalar_bytes
+    if total_bytes > STATIC_SMEM_LIMIT_BYTES:
+        raise ValueError(
+            f"Kernel {kernel_name!r} requires {total_bytes} B of static __shared__ memory "
+            f"(cpb={cpb}, cell_scalars={cell_scalars}, red_scalars={extra_red_scalars}, "
+            f"scalar_bytes={scalar_bytes}), exceeding CUDA's {STATIC_SMEM_LIMIT_BYTES} B limit."
+        )
 
 
 def _emit_2d_quad_kernel(
@@ -349,38 +327,32 @@ def _emit_2d_quad_kernel(
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
-    needs_geom = _needs_geometry(ir)
-    coord_scalars = (Pc * Pc * gdim) if needs_geom else 0
-    slice_scalars = M * pad_M
-    # Choose cpb first from unbatched (B=1) footprint so component batching never shrinks cpb.
-    base_cell_scalars = coord_scalars + 3 * slice_scalars
-    cpb = (
-        cells_per_block_override
-        if cells_per_block_override is not None
-        else _choose_cells_per_block(M * M, base_cell_scalars * scalar_bytes)
+    needs_geom = needs_geometry(ir)
+    smem_layout = compute_sumfact_smem(
+        ir,
+        sf,
+        scalar_bytes=scalar_bytes,
+        cells_per_block_override=cells_per_block_override,
     )
-    max_fwd_bs = max(
-        (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
-        default=1,
-    )
-    max_adj_bs = bs_test if (not is_no_test and not sf.is_diagonal) else 1
-    batch_size = _choose_component_batch_size(
-        cpb,
-        coord_scalars,
-        3 * slice_scalars,
-        max(1, max_fwd_bs, max_adj_bs),
-        scalar_bytes,
-    )
+    coord_scalars = smem_layout.coord_scalars
+    slice_scalars = smem_layout.slice_scalars
+    cpb = smem_layout.cells_per_block
+    batch_size = smem_layout.batch_size
     batch_slice = batch_size * slice_scalars
-    # Three reusable batched 2D scratch slabs s_w0, s_w1, s_w2 per cell
-    cell_scalars = coord_scalars + 3 * batch_slice
+    cell_scalars = smem_layout.cell_scalars
     min_blocks = (
         min_blocks_per_sm_override
         if min_blocks_per_sm_override is not None
         else plan.min_blocks_per_sm
     )
-    total_smem_scalars = cpb * cell_scalars
+    total_smem_scalars = smem_layout.total_smem_scalars
     threads_per_block = M * M * cpb
+    smem_red_scalars = (
+        emit_block_reduce_sum_helper(scalar_type, threads_per_block)[1] if is_scalar else 0
+    )
+    _check_static_smem_limit(
+        ir.name, total_smem_scalars, scalar_bytes, cpb, cell_scalars, smem_red_scalars
+    )
 
     is_tagged = ir.uses_active_cells
     params = ",\n    ".join(emit_kernel_signature_params(ir, scalar_type))
@@ -679,8 +651,8 @@ def _emit_2d_quad_kernel(
                 continue
             lines.append(f"    {ctype} y_loc_{comp} = {zero};")
             for k, term in comp_terms:
-                tx_tab = _diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
-                ty_tab = _diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
+                tx_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
+                ty_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
                 lines.append(
                     f"    if (active && tx < {Q} && ty < {Q}) "
                     f"s_w0[tx * {pad_M} + ty] = out_q_{k};"
@@ -907,7 +879,7 @@ def _emit_3d_hex_kernel(
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
     is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
-    needs_geom = _needs_geometry(ir)
+    needs_geom = needs_geometry(ir)
     coord_scalars = (Pc * Pc * Pc * gdim) if needs_geom else 0
     slice_2d = M * pad_M
     slab_3d = M * M * pad_M
@@ -951,7 +923,7 @@ def _emit_3d_hex_kernel(
         for comp in range(out_bs):
             z_tabs = sorted(
                 {
-                    _diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 2)
+                    diag_table_for_axis(t.test_deriv_axis, t.trial_deriv_axis, 2)
                     for t in ir.diagonal_terms
                     if t.component == comp
                 }
@@ -984,32 +956,14 @@ def _emit_3d_hex_kernel(
     else:
         u_tmp_off = s2d_0_off
 
-    base_cell_scalars = max(1, off)
-    base_cell_smem_bytes = base_cell_scalars * scalar_bytes
-    # Choose cpb first from unbatched (B=1) footprint so 2D scratch batching never shrinks cpb.
-    cpb = (
-        cells_per_block_override
-        if cells_per_block_override is not None
-        else _choose_cells_per_block(M * M, base_cell_smem_bytes, max_smem=24576)
+    smem_layout = compute_sumfact_smem(
+        ir,
+        sf,
+        scalar_bytes=scalar_bytes,
+        cells_per_block_override=cells_per_block_override,
     )
-    fixed_3d_scalars = off - 3 * slice_2d
-    max_fwd_bs_3d = max(
-        (
-            cp.num_components
-            for cp in sf.coeff_plans
-            if not cp.is_cell_constant and not cp.is_collocated_identity
-        ),
-        default=1,
-    )
-    max_adj_bs_3d = bs_test if (not is_scalar and not sf.is_diagonal) else 1
-    batch_size_3d = _choose_component_batch_size(
-        cpb,
-        fixed_3d_scalars,
-        3 * slice_2d,
-        max(1, max_fwd_bs_3d, max_adj_bs_3d),
-        scalar_bytes,
-        max_smem=24576,
-    )
+    cpb = smem_layout.cells_per_block
+    batch_size_3d = smem_layout.batch_size
     batch_2d = batch_size_3d * slice_2d
     delta_2d = 3 * (batch_size_3d - 1) * slice_2d
     s2d_1_off = s2d_0_off + batch_2d
@@ -1022,13 +976,23 @@ def _emit_3d_hex_kernel(
             u_tmp_off += delta_2d
 
     cell_scalars = max(1, off + delta_2d)
+    assert cell_scalars == smem_layout.cell_scalars, (
+        f"3D sum-fact smem layout drift for {ir.name}: "
+        f"emitter={cell_scalars} != model={smem_layout.cell_scalars}"
+    )
     min_blocks = (
         min_blocks_per_sm_override
         if min_blocks_per_sm_override is not None
         else plan.min_blocks_per_sm
     )
-    total_smem_scalars = cpb * cell_scalars
+    total_smem_scalars = smem_layout.total_smem_scalars
     threads_per_block = M * M * cpb
+    smem_red_scalars = (
+        emit_block_reduce_sum_helper(scalar_type, threads_per_block)[1] if is_scalar else 0
+    )
+    _check_static_smem_limit(
+        ir.name, total_smem_scalars, scalar_bytes, cpb, cell_scalars, smem_red_scalars
+    )
 
     is_tagged = ir.uses_active_cells
     params = ",\n    ".join(emit_kernel_signature_params(ir, scalar_type))
@@ -1136,6 +1100,58 @@ def _emit_3d_hex_kernel(
                         f"            s_c{ci}_{comp}_bz[{s_idx}] = coeff_vec_{ci}[{gdof_ref}];"
                     )
             lines.append("        }")
+            lines.append("    }")
+            continue
+
+        if not cp.is_collocated_identity and bs_c > 1 and P <= 6:
+            # Fuse coeff_dofmap loads once per node and keep z-column in registers (no s_u_tmp).
+            for comp in range(bs_c):
+                bz_ptr = f"s_c{ci}_{comp}_bz"
+                lines.append(f"    {ctype}* {bz_ptr} = s_cell + {coeff_bz_off[(ci, comp)]};")
+                if (ci, comp) in coeff_dz_off:
+                    dz_ptr = f"s_c{ci}_{comp}_dz"
+                    lines.append(f"    {ctype}* {dz_ptr} = s_cell + {coeff_dz_off[(ci, comp)]};")
+            lines.append(f"    if (active && tx < {P} && ty < {P}) {{")
+            for iz in range(P):
+                tp_idx = f"(tx * {P} + ty) * {P} + {iz}"
+                src_idx = f"{perm_tab}[{tp_idx}]" if perm_tab else tp_idx
+                lines.append(
+                    f"        const int bdof_{iz} = coeff_dofmap_{ci}[cell * {n_p3} + {src_idx}];"
+                )
+            for comp in range(bs_c):
+                bz_ptr = f"s_c{ci}_{comp}_bz"
+                dz_ptr = f"s_c{ci}_{comp}_dz" if (ci, comp) in coeff_dz_off else ""
+                lines.append("        {")
+                for iz in range(P):
+                    gdof_expr = f"bdof_{iz} * {bs_c} + {comp}"
+                    if cp.is_action_coeff:
+                        lines.append(f"            const int gdof_{iz} = {gdof_expr};")
+                        lines.append(
+                            f"            const {ctype} u_{iz} = "
+                            f"(has_x_bc && x_bc_mask[gdof_{iz}]) ? {zero} : "
+                            f"coeff_vec_{ci}[gdof_{iz}];"
+                        )
+                    else:
+                        lines.append(
+                            f"            const {ctype} u_{iz} = coeff_vec_{ci}[{gdof_expr}];"
+                        )
+                lines.append(f"            for (int qz = 0; qz < {Q}; ++qz) {{")
+                lines.append(f"                {ctype} sb = {zero};")
+                if cp.needs_grad:
+                    lines.append(f"                {ctype} sd = {zero};")
+                for iz in range(P):
+                    lines.append(
+                        f"                sb = fma({b_tab}[qz * {P} + {iz}], u_{iz}, sb);"
+                    )
+                    if cp.needs_grad:
+                        lines.append(
+                            f"                sd = fma({d_tab}[qz * {P} + {iz}], u_{iz}, sd);"
+                        )
+                lines.append(f"                {bz_ptr}[(tx * {M} + ty) * {pad_M} + qz] = sb;")
+                if cp.needs_grad:
+                    lines.append(f"                {dz_ptr}[(tx * {M} + ty) * {pad_M} + qz] = sd;")
+                lines.append("            }")
+                lines.append("        }")
             lines.append("    }")
             continue
 
@@ -1419,9 +1435,9 @@ def _emit_3d_hex_kernel(
         lines.append("        }")
         for k, term in enumerate(ir.diagonal_terms):
             comp = term.component
-            tx_tab = _diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
-            ty_tab = _diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
-            tz_tab = _diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 2)
+            tx_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
+            ty_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
+            tz_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 2)
             lines.append(
                 f"        if (active && tx < {Q} && ty < {Q}) "
                 f"s_2d_0[tx * {pad_M} + ty] = out_q_{k};"

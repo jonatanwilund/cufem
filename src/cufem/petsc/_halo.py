@@ -484,6 +484,16 @@ class HaloExchange:
         dyn_items: list[tuple[int, Any]] = (
             list(dyn_global_vecs.items()) if dyn_global_vecs else []
         )
+        if dyn_items:
+            expected_global = self.global_template.getSize()
+            for cidx, gvec in dyn_items:
+                if gvec.getLocalSize() != self.num_owned_dofs or gvec.getSize() != expected_global:
+                    raise ValueError(
+                        f"execute_overlapped() requires every dyn_global_vecs entry to match the "
+                        f"halo DOF space (coeff {cidx}: local_size={gvec.getLocalSize()}, "
+                        f"global_size={gvec.getSize()}, expected local_size={self.num_owned_dofs}, "
+                        f"global_size={expected_global}, mesh.total_dofs={self.mesh.total_dofs})."
+                    )
         static_items: list[tuple[int, Any]] = (
             list(static_local_vecs.items()) if static_local_vecs else []
         )

@@ -23,42 +23,79 @@ from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import BoundOperator, MatrixFreeOperator, compile_form
 
 
+def _invert_block_size(block_size: int, scalar_type: ScalarTypeName) -> int:
+    """Choose threads/block for zero-spill SoA ``__shared__`` Gauss-Jordan block inversion."""
+    if block_size <= 1:
+        return 256
+    scalar_bytes = 4 if scalar_type == "float32" else 8
+    bytes_per_thread = 2 * block_size * block_size * scalar_bytes
+    for tpb in (128, 64, 32):
+        if bytes_per_thread * tpb <= 32768:
+            return tpb
+    tpb = 49152 // bytes_per_thread
+    if tpb < 1:
+        raise ValueError(
+            f"BlockJacobiPC block_size={block_size} ({scalar_type}) requires "
+            f"{bytes_per_thread} B/thread of __shared__ memory, exceeding CUDA's 49152 B limit."
+        )
+    return tpb
+
+
 def _generate_block_jacobi_kernels(block_size: int, scalar_type: ScalarTypeName) -> str:
-    """Emit batched GPU Gauss-Jordan inversion and matvec kernels for ``B x B`` nodal blocks."""
+    """Emit batched zero-spill GPU Gauss-Jordan invert and matvec kernels for ``B x B`` blocks."""
     ctype = cpp_scalar_type(scalar_type)
     zero = "0.0f" if scalar_type == "float32" else "0.0"
     one = "1.0f" if scalar_type == "float32" else "1.0"
     eps = "1e-20f" if scalar_type == "float32" else "1e-30"
     fabs_fn = "fabsf" if scalar_type == "float32" else "fabs"
     B = block_size
+    inv_tpb = _invert_block_size(B, scalar_type)
 
-    return f"""
-extern "C" __global__ void __launch_bounds__(128)
-cufc_invert_nodal_blocks_b{B}(
+    if B == 1:
+        inv_kernel = f"""
+extern "C" __global__ void __launch_bounds__({inv_tpb})
+cufc_invert_nodal_blocks_b1(
     int n_scalar,
     {ctype}* __restrict__ blocks
 ) {{
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_scalar) return;
+    const {ctype} d = blocks[i];
+    blocks[i] = ({fabs_fn}(d) > {eps}) ? ({one} / d) : {one};
+}}
+"""
+    else:
+        smem_elems = B * B * inv_tpb
+        inv_kernel = f"""
+extern "C" __global__ void __launch_bounds__({inv_tpb})
+cufc_invert_nodal_blocks_b{B}(
+    int n_scalar,
+    {ctype}* __restrict__ blocks
+) {{
+    const int tid = threadIdx.x;
+    const int i = blockIdx.x * {inv_tpb} + tid;
+    if (i >= n_scalar) return;
     {ctype}* blk = blocks + i * {B * B};
 
-    {ctype} A[{B}][{B}];
-    {ctype} Inv[{B}][{B}];
+    // Bank-conflict-free SoA shared layout: each thread owns lane `tid` exclusively (no syncs).
+    __shared__ {ctype} s_A[{smem_elems}];
+    __shared__ {ctype} s_Inv[{smem_elems}];
     #pragma unroll
     for (int r = 0; r < {B}; ++r) {{
         #pragma unroll
         for (int c = 0; c < {B}; ++c) {{
-            A[r][c] = blk[r * {B} + c];
-            Inv[r][c] = (r == c) ? {one} : {zero};
+            const int idx = (r * {B} + c) * {inv_tpb} + tid;
+            s_A[idx] = blk[r * {B} + c];
+            s_Inv[idx] = (r == c) ? {one} : {zero};
         }}
     }}
 
     // Gauss-Jordan elimination with partial pivoting (handles non-symmetric / indefinite blocks)
     for (int k = 0; k < {B}; ++k) {{
         int piv = k;
-        {ctype} max_val = {fabs_fn}(A[k][k]);
+        {ctype} max_val = {fabs_fn}(s_A[(k * {B} + k) * {inv_tpb} + tid]);
         for (int r = k + 1; r < {B}; ++r) {{
-            const {ctype} v = {fabs_fn}(A[r][k]);
+            const {ctype} v = {fabs_fn}(s_A[(r * {B} + k) * {inv_tpb} + tid]);
             if (v > max_val) {{
                 max_val = v;
                 piv = r;
@@ -80,23 +117,28 @@ cufc_invert_nodal_blocks_b{B}(
         if (piv != k) {{
             #pragma unroll
             for (int c = 0; c < {B}; ++c) {{
-                const {ctype} ta = A[k][c]; A[k][c] = A[piv][c]; A[piv][c] = ta;
-                const {ctype} ti = Inv[k][c]; Inv[k][c] = Inv[piv][c]; Inv[piv][c] = ti;
+                const int ik = (k * {B} + c) * {inv_tpb} + tid;
+                const int ip = (piv * {B} + c) * {inv_tpb} + tid;
+                const {ctype} ta = s_A[ik]; s_A[ik] = s_A[ip]; s_A[ip] = ta;
+                const {ctype} ti = s_Inv[ik]; s_Inv[ik] = s_Inv[ip]; s_Inv[ip] = ti;
             }}
         }}
-        const {ctype} inv_p = {one} / A[k][k];
+        const {ctype} inv_p = {one} / s_A[(k * {B} + k) * {inv_tpb} + tid];
         #pragma unroll
         for (int c = 0; c < {B}; ++c) {{
-            A[k][c] *= inv_p;
-            Inv[k][c] *= inv_p;
+            const int ik = (k * {B} + c) * {inv_tpb} + tid;
+            s_A[ik] *= inv_p;
+            s_Inv[ik] *= inv_p;
         }}
         for (int r = 0; r < {B}; ++r) {{
             if (r == k) continue;
-            const {ctype} factor = A[r][k];
+            const {ctype} factor = s_A[(r * {B} + k) * {inv_tpb} + tid];
             #pragma unroll
             for (int c = 0; c < {B}; ++c) {{
-                A[r][c] = fma(-factor, A[k][c], A[r][c]);
-                Inv[r][c] = fma(-factor, Inv[k][c], Inv[r][c]);
+                const int ir = (r * {B} + c) * {inv_tpb} + tid;
+                const int ik = (k * {B} + c) * {inv_tpb} + tid;
+                s_A[ir] = fma(-factor, s_A[ik], s_A[ir]);
+                s_Inv[ir] = fma(-factor, s_Inv[ik], s_Inv[ir]);
             }}
         }}
     }}
@@ -105,11 +147,13 @@ cufc_invert_nodal_blocks_b{B}(
     for (int r = 0; r < {B}; ++r) {{
         #pragma unroll
         for (int c = 0; c < {B}; ++c) {{
-            blk[r * {B} + c] = Inv[r][c];
+            blk[r * {B} + c] = s_Inv[(r * {B} + c) * {inv_tpb} + tid];
         }}
     }}
 }}
+"""
 
+    return f"""{inv_kernel}
 extern "C" __global__ void __launch_bounds__(256)
 cufc_apply_nodal_blocks_b{B}(
     int n_scalar,
@@ -236,6 +280,7 @@ class BlockJacobiPC:
             )
 
         # Compile batched invert & apply kernels
+        inv_tpb = _invert_block_size(b, scalar_type)
         src = _generate_block_jacobi_kernels(b, scalar_type)
 
         def _compile_inv() -> Any:
@@ -244,8 +289,8 @@ class BlockJacobiPC:
                 f"cufc_invert_nodal_blocks_b{b}",
                 options=compile_options,
                 device_id=mesh.device_id,
-                block_size=128,
-                warn_on_spills=False,
+                block_size=inv_tpb,
+                warn_on_spills=True,
             )
 
         def _compile_app() -> Any:
@@ -255,7 +300,7 @@ class BlockJacobiPC:
                 options=compile_options,
                 device_id=mesh.device_id,
                 block_size=256,
-                warn_on_spills=False,
+                warn_on_spills=True,
             )
 
         self._invert_ker = (
@@ -264,7 +309,9 @@ class BlockJacobiPC:
         self._apply_ker = (
             mpi_compile_guard(self.comm, _compile_app) if self.comm is not None else _compile_app()
         )
-        self._inv_cfg = self._invert_ker.get_launch_config((n_sc_owned + 127) // 128, 128)
+        self._inv_cfg = self._invert_ker.get_launch_config(
+            (n_sc_owned + inv_tpb - 1) // inv_tpb, inv_tpb
+        )
         self._app_cfg = self._apply_ker.get_launch_config((n_sc_owned + 255) // 256, 256)
         self._n_sc_arg = np.int32(n_sc_owned)
         self._cc = _import_cuda_core()

@@ -392,27 +392,220 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
         p_qd.solve()
         np.testing.assert_allclose(u_qd.x.array, u_ref.x.array, rtol=1e-9, atol=1e-10)
 
-    u_t, udot_t = dfem.Function(V), dfem.Function(V)
-    F_ts = (udot_t * v + (1.0 + u_t * u_t) * ufl.inner(ufl.grad(u_t), ufl.grad(v)) - v) * ufl.dx
-    with cdx.ts_problem(
-        F_ts,
-        u_t,
-        udot_t,
-        bcs=bcs,
+    u_t_ref, udot_t_ref = dfem.Function(V), dfem.Function(V)
+    u_t_qd, udot_t_qd = dfem.Function(V), dfem.Function(V)
+    F_ts_ref = (
+        udot_t_ref * v + (1.0 + u_t_ref * u_t_ref) * ufl.inner(ufl.grad(u_t_ref), ufl.grad(v)) - v
+    ) * ufl.dx
+    F_ts_qd = (
+        udot_t_qd * v + (1.0 + u_t_qd * u_t_qd) * ufl.inner(ufl.grad(u_t_qd), ufl.grad(v)) - v
+    ) * ufl.dx
+    with (
+        cdx.ts_problem(
+            F_ts_ref,
+            u_t_ref,
+            udot_t_ref,
+            bcs=bcs,
+            compile_options=opts,
+            cache_jacobian_data=False,
+            warn_on_spills=False,
+        ) as tsp_ref,
+        cdx.ts_problem(
+            F_ts_qd,
+            u_t_qd,
+            udot_t_qd,
+            bcs=bcs,
+            compile_options=opts,
+            cache_jacobian_data=True,
+            warn_on_spills=False,
+        ) as tsp_qd,
+    ):
+        assert tsp_qd.ijac_action_op.qdata_setup_op is not None
+        uv_r = tsp_ref.create_vec()
+        uv_q = tsp_qd.create_vec()
+        try:
+            for tsp, uv in ((tsp_ref, uv_r), (tsp_qd, uv_q)):
+                uv.set(0.0)
+                tsp.ksp.setType("gmres")
+                tsp.ksp.getPC().setType("jacobi")
+                tsp.ksp.setTolerances(rtol=1e-11, atol=1e-13)
+                tsp.snes.setTolerances(rtol=1e-10, atol=1e-12)
+                tsp.ts.setTimeStep(0.05)
+                tsp.ts.setMaxSteps(2)
+                tsp.ts.solve(uv)
+            assert tsp_qd.ts.getStepNumber() == 2
+            np.testing.assert_allclose(
+                uv_q.getArray(readonly=True),
+                uv_r.getArray(readonly=True),
+                rtol=1e-9,
+                atol=1e-10,
+            )
+        finally:
+            uv_r.destroy()
+            uv_q.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("cell_name", "degree"),
+    [
+        ("triangle", 2),
+        ("quadrilateral", 2),
+    ],
+)
+def test_qdata_caching_float32(cell_name: str, degree: int) -> None:
+    """cache_jacobian_data=True matches False in float32 with scalar_bytes==4 and 0 B spills."""
+    coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap(cell_name, degree)
+    u = ufl.Coefficient(V)
+    v = ufl.TestFunction(V)
+    F = (
+        ufl.exp(0.25 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
+        + (u + 0.3 * u * u * u) * v
+    ) * ufl.dx(metadata={"quadrature_degree": 2 * degree})
+    jac_action, dx_c = prepare_jacobian_action_form(F, u)
+    opts = CompileOptions()
+    op_ref = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        scalar_type="float32",
+        compile_options=opts,
+        cache_jacobian_data=False,
+        warn_on_spills=False,
+    )
+    op_qd = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        scalar_type="float32",
         compile_options=opts,
         cache_jacobian_data=True,
         warn_on_spills=False,
-    ) as tsp:
-        assert tsp.ijac_action_op.qdata_setup_op is not None
-        uv = tsp.create_vec()
-        try:
-            uv.set(0.0)
-            tsp.ksp.setType("gmres")
-            tsp.ksp.getPC().setType("jacobi")
-            tsp.snes.setTolerances(rtol=1e-8)
-            tsp.ts.setTimeStep(0.05)
-            tsp.ts.setMaxSteps(2)
-            tsp.ts.solve(uv)
-            assert tsp.ts.getStepNumber() == 2
-        finally:
-            uv.destroy()
+    )
+    assert op_qd.qdata_setup_op is not None
+    assert op_qd.ir.scalar_bytes == 4
+    assert op_qd.qdata_setup_op.ir.scalar_bytes == 4
+    assert op_qd.compiled.stats.local_size_bytes == 0
+    assert op_qd.qdata_setup_op.compiled.stats.local_size_bytes == 0
+
+    n_dofs = dof_coords.shape[0]
+    rng = np.random.default_rng(101)
+    u_arr = (0.2 * rng.standard_normal(n_dofs)).astype(np.float32)
+    dx_arr = rng.standard_normal(n_dofs).astype(np.float32)
+    with MeshGPU(coords, cells, dofmap, scalar_type="float32") as mesh:
+        y_ref = op_ref.apply_numpy(mesh, x=dx_arr, coeff_arrays={0: u_arr})
+        y_qd = op_qd.apply_numpy(mesh, x=dx_arr, coeff_arrays={0: u_arr})
+        np.testing.assert_allclose(y_qd, y_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("cell_name", "degree"),
+    [
+        ("tetrahedron", 1),
+        ("hexahedron", 2),
+    ],
+)
+def test_qdata_caching_vector_block_size_3(cell_name: str, degree: int) -> None:
+    """3D Neo-Hookean vector block_size=3 matches uncached to ~1e-11 with 0 B spills."""
+    coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap(cell_name, degree, block_size=3)
+    u = ufl.Coefficient(V)
+    v = ufl.TestFunction(V)
+    F_def = ufl.Identity(3) + ufl.grad(u)
+    J = ufl.det(F_def)
+    psi = 0.5 * (ufl.tr(F_def.T * F_def) - 3.0) - ufl.ln(J) + 0.5 * ufl.ln(J) ** 2
+    R = ufl.derivative(psi * ufl.dx(metadata={"quadrature_degree": 2 * degree}), u, v)
+    jac_action, dx_c = prepare_jacobian_action_form(R, u)
+
+    opts = CompileOptions()
+    op_ref = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        compile_options=opts,
+        cache_jacobian_data=False,
+        warn_on_spills=False,
+    )
+    op_qd = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        compile_options=opts,
+        cache_jacobian_data=True,
+        warn_on_spills=False,
+    )
+    assert op_qd.qdata_setup_op is not None
+    assert op_qd.num_qdata_slots > 0
+    assert op_qd.compiled.stats.local_size_bytes == 0
+    assert op_qd.qdata_setup_op.compiled.stats.local_size_bytes == 0
+
+    n_dofs = dof_coords.shape[0] * 3
+    rng = np.random.default_rng(77)
+    u_arr = 0.02 * rng.standard_normal(n_dofs)
+    dx_arr = rng.standard_normal(n_dofs)
+    with MeshGPU(coords, cells, dofmap, block_size=3) as mesh:
+        y_ref = op_ref.apply_numpy(mesh, x=dx_arr, coeff_arrays={0: u_arr})
+        y_qd = op_qd.apply_numpy(mesh, x=dx_arr, coeff_arrays={0: u_arr})
+        np.testing.assert_allclose(y_qd, y_ref, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.gpu
+def test_qdata_caching_cross_space_dg0_coeff() -> None:
+    """2D quad Q2 Jacobian caching with cross-space DG0 viscosity coeff_dofmaps matches exactly."""
+    coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap("quadrilateral", 2)
+    dom = V.ufl_domain()
+    V_dg0 = ufl.FunctionSpace(dom, basix.ufl.element("DG", "quadrilateral", 0))
+    u = ufl.Coefficient(V)
+    eps = ufl.Coefficient(V_dg0)
+    v = ufl.TestFunction(V)
+    F = (
+        (eps + ufl.exp(0.2 * u)) * ufl.inner(ufl.grad(u), ufl.grad(v))
+        + (u + 0.3 * u * u * u) * v
+    ) * ufl.dx(metadata={"quadrature_degree": 4})
+    jac_action, dx_c = prepare_jacobian_action_form(F, u)
+    opts = CompileOptions()
+    op_ref = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        compile_options=opts,
+        cache_jacobian_data=False,
+        warn_on_spills=False,
+    )
+    op_qd = compile_form(
+        jac_action,
+        mode="action",
+        action_coefficient=dx_c,
+        compile_options=opts,
+        cache_jacobian_data=True,
+        warn_on_spills=False,
+    )
+    assert op_qd.qdata_setup_op is not None
+    assert op_qd.compiled.stats.local_size_bytes == 0
+    assert op_qd.qdata_setup_op.compiled.stats.local_size_bytes == 0
+
+    n_cells = cells.shape[0]
+    n_dofs = dof_coords.shape[0]
+    rng = np.random.default_rng(55)
+    u_arr = 0.2 * rng.standard_normal(n_dofs)
+    dx_arr = rng.standard_normal(n_dofs)
+    eps_arr = 0.05 + 0.2 * rng.random(n_cells)
+    dg0_dm = np.arange(n_cells, dtype=np.int32).reshape(n_cells, 1)
+
+    assert op_ref.form_spec.coefficients == op_qd.form_spec.coefficients
+    coeff_map = {c: i for i, c in enumerate(op_qd.form_spec.coefficients)}
+    u_idx = coeff_map[u]
+    eps_idx = coeff_map[eps]
+    with MeshGPU(coords, cells, dofmap) as mesh:
+        mesh.register_coeff_dofmap(eps_idx, dg0_dm)
+        y_ref = op_ref.apply_numpy(
+            mesh,
+            x=dx_arr,
+            coeff_arrays={u_idx: u_arr, eps_idx: eps_arr},
+        )
+        y_qd = op_qd.apply_numpy(
+            mesh,
+            x=dx_arr,
+            coeff_arrays={u_idx: u_arr, eps_idx: eps_arr},
+        )
+        np.testing.assert_allclose(y_qd, y_ref, rtol=1e-12, atol=1e-12)

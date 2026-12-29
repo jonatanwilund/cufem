@@ -243,21 +243,6 @@ def _extract_coeffs_and_geom(
     return tuple(coeffs), geom
 
 
-def _scalar_bytes_from_ir(ir: KernelIR) -> int:
-    # Infer scalar byte size from original min_bytes_per_cell when available (default FP64).
-    dofmap_bytes = 0 if ir.test_table is None else (4 * ir.test_table.scalar_num_dofs)
-    scalar_elems = (
-        ir.gdim * ir.coord_table.scalar_num_dofs
-        + sum(ce.table.num_dofs for ce in ir.coeff_evals)
-        + (0 if ir.test_table is None else ir.test_table.num_dofs)
-    )
-    if scalar_elems > 0 and ir.min_bytes_per_cell >= dofmap_bytes + 4 * scalar_elems:
-        b = (ir.min_bytes_per_cell - dofmap_bytes) // scalar_elems
-        if b in (4, 8):
-            return b
-    return 8
-
-
 def split_jacobian_qdata(
     ir: KernelIR,
     *,
@@ -316,7 +301,7 @@ def split_jacobian_qdata(
         return None
 
     slot_of = {nid: slot for slot, nid in enumerate(cut_nodes)}
-    scalar_bytes = _scalar_bytes_from_ir(ir)
+    scalar_bytes = ir.scalar_bytes
     n_q = ir.quadrature.num_points
     n_slots = len(cut_nodes)
 
@@ -358,10 +343,11 @@ def split_jacobian_qdata(
         qdata_roots=setup_roots,
         qdata_layout=qdata_layout,
         use_active_cells=ir.use_active_cells,
+        scalar_bytes=scalar_bytes,
     )
 
     # 2. Build action_ir replacing cut_nodes with QDATA_LOAD terminals
-    raw_action = ScalarGraph()
+    raw_action = ScalarGraph(scalar_bytes=scalar_bytes)
     memo: dict[int, int] = {}
 
     def _rebuild(old_id: int) -> int:
@@ -436,5 +422,6 @@ def split_jacobian_qdata(
         qdata_roots=(),
         qdata_layout=qdata_layout,
         use_active_cells=ir.use_active_cells,
+        scalar_bytes=scalar_bytes,
     )
     return SplitQDataIR(setup_ir=setup_ir, action_ir=action_ir, num_slots=n_slots)

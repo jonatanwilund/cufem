@@ -272,6 +272,82 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str) -> None:
             sol.destroy()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("scalar_type", ["float64", "float32"])
+@pytest.mark.parametrize("block_size", [1, 2, 3, 4, 5])
+def test_block_jacobi_invert_zero_spills_and_accuracy(
+    scalar_type: str, block_size: int
+) -> None:
+    """BlockJacobiPC invert/apply kernels have 0 B spills and match np.linalg.inv exactly."""
+    from cufem.cufc.jit.introspection import _import_cuda_core
+    from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, from_device, to_device
+    from cufem.petsc.block_jacobi import _generate_block_jacobi_kernels, _invert_block_size
+
+    st: str = scalar_type
+    dtype = np.float64 if st == "float64" else np.float32
+    inv_tpb = _invert_block_size(block_size, st)  # type: ignore[arg-type]
+    src = _generate_block_jacobi_kernels(block_size, st)  # type: ignore[arg-type]
+    opts = CompileOptions()
+    inv_ker = compile_cuda_kernel(
+        src,
+        f"cufc_invert_nodal_blocks_b{block_size}",
+        options=opts,
+        device_id=0,
+        block_size=inv_tpb,
+        warn_on_spills=True,
+    )
+    app_ker = compile_cuda_kernel(
+        src,
+        f"cufc_apply_nodal_blocks_b{block_size}",
+        options=opts,
+        device_id=0,
+        block_size=256,
+        warn_on_spills=True,
+    )
+    assert inv_ker.stats.local_size_bytes == 0
+    assert app_ker.stats.local_size_bytes == 0
+
+    cc = _import_cuda_core()
+    dev = cc.Device(0)
+    dev.set_current()
+    stream = cc.LEGACY_DEFAULT_STREAM
+    rng = np.random.default_rng(100 + block_size)
+    n_good = 64
+    n_total = n_good + 1
+    mats = rng.standard_normal((n_total, block_size, block_size)).astype(dtype)
+    for r in range(block_size):
+        mats[:n_good, r, r] += dtype(block_size + 2.0)
+    # Last block is singular (zero column/row) to verify safe diagonal inverse fallback
+    mats[-1] = dtype(0.0)
+    if block_size >= 2:
+        mats[-1, 0, 0] = dtype(4.0)
+    else:
+        mats[-1, 0, 0] = dtype(0.0)
+
+    flat = np.ascontiguousarray(mats.reshape(-1))
+    d_blocks = to_device(flat, device=dev, stream=stream)
+    try:
+        cfg = inv_ker.get_launch_config((n_total + inv_tpb - 1) // inv_tpb, inv_tpb)
+        cc.launch(stream, cfg, inv_ker.kernel, np.int32(n_total), d_blocks)
+        got = from_device(d_blocks, flat.shape, dtype, stream=stream).reshape(
+            n_total, block_size, block_size
+        )
+    finally:
+        d_blocks.close()
+
+    ref = np.linalg.inv(mats[:n_good].astype(np.float64)).astype(dtype)
+    tol = 1e-12 if st == "float64" else 1e-5
+    np.testing.assert_allclose(got[:n_good], ref, rtol=tol, atol=tol)
+    if block_size >= 2:
+        exp_sing = np.zeros((block_size, block_size), dtype=dtype)
+        exp_sing[0, 0] = dtype(0.25)
+        for r in range(1, block_size):
+            exp_sing[r, r] = dtype(1.0)
+        np.testing.assert_allclose(got[-1], exp_sing, rtol=tol, atol=tol)
+    else:
+        np.testing.assert_allclose(got[-1], np.array([[1.0]], dtype=dtype), rtol=tol, atol=tol)
+
+
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
 def test_snes_state_invalidation_refreshes_pc_diagonal() -> None:
     """SNESProblem bumps Mat state on Newton/coeff/const updates so PCJACOBI refreshes."""

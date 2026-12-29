@@ -391,16 +391,14 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
     marker = "Event Stage 1: GPU_SOLVE_ONLY"
     assert marker in out, out
     stage_text = out.split(marker, 1)[1]
-    for ev_name, check_c2g, check_g2c in (("PCSetUp", False, True), ("PCApply", True, False)):
+    for ev_name in ("PCSetUp", "PCApply"):
         lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith(f"{ev_name} ")]
         assert lines, f"Missing {ev_name} in stage:\n{stage_text}"
         tokens = lines[0].split()
         c2g_count = int(tokens[-5])
         g2c_count = int(tokens[-3])
-        if check_c2g:
-            assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
-        if check_g2c:
-            assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"
+        assert c2g_count == 0, f"Unexpected CpuToGpu copies in {ev_name}: {lines[0]}"
+        assert g2c_count == 0, f"Unexpected GpuToCpu copies in {ev_name}: {lines[0]}"
 
 
 @pytest.mark.gpu

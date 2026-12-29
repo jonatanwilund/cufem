@@ -676,3 +676,100 @@ def test_use_active_cells_codegen_tensor_and_simplex() -> None:
         assert "const int* __restrict__ active_cells" in src_sub
         assert "active_cells[" in src_sub
 
+
+def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
+    """strategy.py matches emitted 3D smem, enforces 48 KB limit, and skips DG0 fma in 1TPC."""
+    import re
+
+    import pytest
+
+    from cufem.cufc.codegen.kernel_simplex import generate_simplex_cuda_source
+    from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+    from cufem.cufc.ir.sum_factorization import STATIC_SMEM_LIMIT_BYTES, plan_sum_factorization
+
+    # 1. 3D hex action with both grad (deriv_axis=0,1,2) and value (deriv_axis=None) -> 2 out slabs
+    dom3 = _domain("hexahedron")
+    V3 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2))
+    u3, v3 = ufl.TrialFunction(V3), ufl.TestFunction(V3)
+    a3 = (ufl.inner(ufl.grad(u3), ufl.grad(v3)) + u3 * v3) * ufl.dx(
+        metadata={"quadrature_degree": 4}
+    )
+    ir3 = lower_integral_to_ir(analyze_form(a3, mode="action"), scalar_bytes=8)
+    sf3 = plan_sum_factorization(ir3)
+    assert sf3 is not None
+    plan3 = select_launch_plan(
+        ir3, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+    )
+    src3, _, cpb3, _ = generate_tensor_cuda_source(ir3, sf3, plan3, scalar_type="float64")
+    m = re.search(r"__shared__\s+double\s+smem\[(\d+)\];", src3)
+    assert m is not None
+    assert int(m.group(1)) * 8 == plan3.shared_memory_bytes
+
+    # 2. 3D hex diagonal mode also matches plan.shared_memory_bytes exactly
+    ir3_d = lower_integral_to_ir(analyze_form(a3, mode="diagonal"), scalar_bytes=8)
+    sf3_d = plan_sum_factorization(ir3_d)
+    assert sf3_d is not None
+    plan3_d = select_launch_plan(
+        ir3_d, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+    )
+    src3_d, _, _, _ = generate_tensor_cuda_source(ir3_d, sf3_d, plan3_d, scalar_type="float64")
+    md = re.search(r"__shared__\s+double\s+smem\[(\d+)\];", src3_d)
+    assert md is not None
+    assert int(md.group(1)) * 8 == plan3_d.shared_memory_bytes
+
+    # 3. 48 KB static __shared__ guard raises on override exceeding STATIC_SMEM_LIMIT_BYTES
+    with pytest.raises(ValueError, match=str(STATIC_SMEM_LIMIT_BYTES)):
+        generate_tensor_cuda_source(
+            ir3, sf3, plan3, scalar_type="float64", cells_per_block_override=cpb3 + 100
+        )
+
+    # 4. High-order vector 3D hex (>48 KB even for 1 cell) falls back cleanly from sum-fact
+    V3_big = ufl.FunctionSpace(
+        dom3, basix.ufl.element("Lagrange", "hexahedron", 5, shape=(6,))
+    )
+    ub, vb = ufl.TrialFunction(V3_big), ufl.TestFunction(V3_big)
+    ab = (ufl.inner(ufl.grad(ub), ufl.grad(vb)) + ufl.inner(ub, vb)) * ufl.dx(
+        metadata={"quadrature_degree": 10}
+    )
+    ir_big = lower_integral_to_ir(analyze_form(ab, mode="action"), scalar_bytes=8)
+    plan_big = select_launch_plan(ir_big, scalar_bits=64)
+    assert plan_big.strategy not in (
+        ExecutionStrategy.BLOCK_3D_SUMFACT,
+        ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
+    )
+
+    # 5. 1TPC DG0 skips c_coeff{ci}_phi table and redundant fma inside the q loop
+    dom_tri = _domain("triangle")
+    Vt = ufl.FunctionSpace(dom_tri, basix.ufl.element("Lagrange", "triangle", 1))
+    Ve = ufl.FunctionSpace(dom_tri, basix.ufl.element("DG", "triangle", 0))
+    ut, vt, eps = ufl.TrialFunction(Vt), ufl.TestFunction(Vt), ufl.Coefficient(Ve)
+    ir_t = lower_integral_to_ir(
+        analyze_form(eps * ufl.inner(ufl.grad(ut), ufl.grad(vt)) * ufl.dx, mode="action")
+    )
+    eps_idx = next(ce.coeff_index for ce in ir_t.coeff_evals if ce.table.scalar_num_dofs == 1)
+    plan_t = select_launch_plan(
+        ir_t, scalar_bits=64, strategy_override=ExecutionStrategy.ONE_THREAD_PER_CELL
+    )
+    src_t, _, _, _ = generate_simplex_cuda_source(ir_t, plan_t)
+    assert f"c_coeff{eps_idx}_phi" not in src_t
+    assert f"c_dof_{eps_idx} = coeff_dofmap_{eps_idx}[cell];" in src_t
+    assert f"u_{eps_idx}_0_0" not in src_t
+
+    # 6. 3D non-collocated vector hex Stage 1 fuses coeff_dofmap loads to P=3 (once per z-layer)
+    V3_vec = ufl.FunctionSpace(
+        dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,))
+    )
+    uv3, vv3 = ufl.TrialFunction(V3_vec), ufl.TestFunction(V3_vec)
+    av3 = ufl.inner(ufl.grad(uv3), ufl.grad(vv3)) * ufl.dx(metadata={"quadrature_degree": 5})
+    ir_v3 = lower_integral_to_ir(analyze_form(av3, mode="action"), scalar_bytes=8)
+    sf_v3 = plan_sum_factorization(ir_v3)
+    assert sf_v3 is not None
+    assert not sf_v3.coeff_plans[0].is_collocated_identity
+    plan_v3 = select_launch_plan(
+        ir_v3, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+    )
+    src_v3, _, _, _ = generate_tensor_cuda_source(ir_v3, sf_v3, plan_v3, scalar_type="float64")
+    assert src_v3.count("coeff_dofmap_0[") == 3
+    for iz in range(3):
+        assert f"const int bdof_{iz} = coeff_dofmap_0[" in src_v3
+
