@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import basix.ufl
 import numpy as np
 import pytest
@@ -70,13 +68,13 @@ def _u_exact_3d(pts: np.ndarray) -> np.ndarray:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.problem
-def test_problem_3d_tet_linear_elasticity_block_jacobi_mms(tmp_path: Path) -> None:
+def test_problem_3d_tet_linear_elasticity_block_jacobi_mms() -> None:
     """3D P1 tetrahedral linear elasticity solved with CG + BlockJacobiPC."""
     skip_unless_float64()
 
     a, L, el = _elasticity_forms("tetrahedron", degree=1)
     el_scalar = basix.ufl.element("Lagrange", "tetrahedron", 1)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 
@@ -132,7 +130,7 @@ def test_problem_3d_tet_linear_elasticity_block_jacobi_mms(tmp_path: Path) -> No
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.problem
-def test_problem_3d_hex_q2_linear_elasticity_pmultigrid_mms(tmp_path: Path) -> None:
+def test_problem_3d_hex_q2_linear_elasticity_pmultigrid_mms() -> None:
     """3D Q2 hexahedral linear elasticity solved via matrix-free GPU p-multigrid (Q2 -> Q1)."""
     skip_unless_float64()
 
@@ -140,7 +138,7 @@ def test_problem_3d_hex_q2_linear_elasticity_pmultigrid_mms(tmp_path: Path) -> N
     a1, _, _ = _elasticity_forms("hexahedron", degree=1)
     el1 = basix.ufl.element("Lagrange", "hexahedron", 1)
     el2 = basix.ufl.element("Lagrange", "hexahedron", 2)
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L2, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 

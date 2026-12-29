@@ -87,7 +87,7 @@ def test_dolfinx_mpi_linear_problem_and_updates(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         msh = mesh.create_unit_square(comm, 12, 8, mesh.CellType.quadrilateral)
         tdim = msh.topology.dim
@@ -291,7 +291,7 @@ def test_dolfinx_mpi_dg_sipg_shared_facet_and_guard(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         def _build_sipg(msh):
             Vdg = fem.functionspace(msh, ("DG", 1))
@@ -390,7 +390,7 @@ def test_dolfinx_mpi_nonlinear_problem(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         msh = mesh.create_unit_square(comm, 8, 8, mesh.CellType.quadrilateral)
         msh.topology.create_connectivity(1, 2)
@@ -517,7 +517,7 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         # Part A: Transient BDF2 with 100% GPU bc_updater (exact u = t + x + 2y)
         msh = mesh.create_unit_square(comm, 6, 6, mesh.CellType.quadrilateral)
@@ -781,7 +781,7 @@ def test_dolfinx_mpi_bc_change_and_nested_nonlinear(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         msh = mesh.create_unit_square(comm, 10, 6, mesh.CellType.quadrilateral)
         msh.topology.create_connectivity(1, 2)
@@ -898,7 +898,7 @@ def test_mpi_compiled_evaluators_and_sync_device(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]) / f"r{comm.rank}")
+        opts = CompileOptions()
 
         msh = mesh.create_unit_square(comm, 8, 8, mesh.CellType.triangle)
         V = fem.functionspace(msh, ("Lagrange", 1))
@@ -985,7 +985,7 @@ def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
         comm = MPI.COMM_WORLD
         assert comm.size == 2
         # Deliberately share a single cold cache directory across both ranks.
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]), use_cache=True)
+        opts = CompileOptions()
 
         msh = mesh.create_unit_square(comm, 12, 12, mesh.CellType.triangle)
         V = fem.functionspace(msh, ("Lagrange", 1))
@@ -1079,7 +1079,7 @@ def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions(cache_dir=Path(sys.argv[1]), use_cache=True)
+        opts = CompileOptions()
 
         # Part A: 3D Q1->Q2 Poisson with assembled mpiaijcusparse + PCGAMG
         msh3 = mesh.create_unit_cube(comm, 4, 4, 4, mesh.CellType.hexahedron)
@@ -1192,7 +1192,8 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
         comm = MPI.COMM_WORLD
         assert comm.size == 2
         cache_root = Path(sys.argv[1]) / f"r{comm.rank}"
-        opts = CompileOptions(cache_dir=cache_root)
+        opts_bcast = CompileOptions(cache_dir=cache_root)
+        opts = CompileOptions()
 
         # Part A: rank-0 compiles and broadcasts CUBIN bytes to rank 1 with empty separate caches
         clear_kernel_cache()
@@ -1208,7 +1209,7 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
             lambda: compile_cuda_kernel(
                 tiny_src,
                 "cufc_bcast_probe",
-                options=opts,
+                options=opts_bcast,
                 device_id=dev_id,
                 block_size=64,
                 warn_on_spills=False,

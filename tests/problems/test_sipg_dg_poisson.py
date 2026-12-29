@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -40,7 +39,6 @@ from tests.problems._helpers import (  # noqa: E402
 def test_problem_2d_sipg_dg_poisson_mms(
     cell_type: Literal["triangle", "quadrilateral"],
     degree: int,
-    tmp_path: Path,
 ) -> None:
     """2D SIPG DG Poisson (dx + dS + ds) with non-atomic DG scatter and MMS convergence."""
     skip_unless_float64()
@@ -79,7 +77,7 @@ def test_problem_2d_sipg_dg_poisson_mms(
             + 0.3 * pts[:, 0] ** 2 * pts[:, 1]
         )
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L_sipg, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 

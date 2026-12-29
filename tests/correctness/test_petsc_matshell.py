@@ -35,7 +35,7 @@ def _boundary_dofs_box(dof_coords: np.ndarray, tol: float = 1e-6) -> np.ndarray:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_matshell_materialize_multadd_and_diagonal(tmp_path: Path) -> None:
+def test_matshell_materialize_multadd_and_diagonal() -> None:
     coords, coord_dm = _unit_square_triangles(3, 3)
     ct = basix.CellType.triangle
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
@@ -51,7 +51,7 @@ def test_matshell_materialize_multadd_and_diagonal(tmp_path: Path) -> None:
 
     kappa_vec = 1.2 + 0.3 * dof_coords[:, 0]
     alpha_val = 0.5
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
@@ -124,9 +124,7 @@ def test_matshell_materialize_multadd_and_diagonal(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.parametrize("pc_mode", ["jacobi", "chebyshev_jacobi"])
-def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
-    tmp_path: Path,
-    pc_mode: str,
+def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(pc_mode: str,
 ) -> None:
     coords, coord_dm = _unit_cube_tets(3, 3, 3)
     ct = basix.CellType.tetrahedron
@@ -139,7 +137,7 @@ def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
         MatShell(a, mesh, compile_options=opts) as shell,
@@ -198,7 +196,7 @@ def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_nonsymmetric_gmres_and_transpose(tmp_path: Path) -> None:
+def test_nonsymmetric_gmres_and_transpose() -> None:
     coords, coord_dm = _unit_square_triangles(5, 5)
     ct = basix.CellType.triangle
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
@@ -211,7 +209,7 @@ def test_nonsymmetric_gmres_and_transpose(tmp_path: Path) -> None:
     vel = ufl.as_vector([1.5, -0.8])
     a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + ufl.dot(vel, ufl.grad(u)) * v) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
         MatShell(a, mesh, compile_options=opts) as shell,
@@ -255,11 +253,10 @@ def test_nonsymmetric_gmres_and_transpose(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_zero_host_device_transfers_during_kspsolve(tmp_path: Path) -> None:
+def test_zero_host_device_transfers_during_kspsolve() -> None:
     """Run PETSc CG+Jacobi with -log_view and verify zero CpuToGpu/GpuToCpu copies in KSPSolve."""
-    script = f"""
+    script = """
 import basix, basix.ufl, numpy as np, ufl
-from pathlib import Path
 import petsc4py
 petsc4py.init(["test", "-log_view"])
 from petsc4py import PETSc
@@ -282,7 +279,7 @@ u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
 a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
 
 with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
-     MatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
+     MatShell(a, mesh, compile_options=CompileOptions()) as shell:
     x, b = shell.create_vecs()
     b.set(1.0)
     x.set(0.0)
@@ -331,13 +328,12 @@ with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_zero_host_device_transfers_pc_jacobi_setup(tmp_path: Path) -> None:
+def test_zero_host_device_transfers_pc_jacobi_setup() -> None:
     """Verify PCJACOBI setup/apply has 0 host-device copies with fixdiagonal=False."""
     import os
 
-    script = f"""
+    script = """
 import basix, basix.ufl, numpy as np, ufl
-from pathlib import Path
 import petsc4py
 petsc4py.init(["test", "-log_view"])
 from petsc4py import PETSc
@@ -360,7 +356,7 @@ u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
 a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
 
 with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
-     MatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
+     MatShell(a, mesh, compile_options=CompileOptions()) as shell:
     x, b = shell.create_vecs()
     b.set(1.0)
     x.set(0.0)
@@ -515,11 +511,11 @@ vec.destroy()
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_compact_bc_helpers_and_refresh(tmp_path: Path) -> None:
+def test_compact_bc_helpers_and_refresh() -> None:
     """Verify compact O(num_bc_dofs) BC helpers (mult, multAdd, diag, BlockJacobi, refresh_bcs)."""
     from cufem.petsc import BlockJacobiPC, SNESProblem
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     coords, coord_dm = _unit_square_triangles(4, 4)
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
     n_sc = dof_coords.shape[0]

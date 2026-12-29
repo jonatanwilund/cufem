@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -32,7 +31,6 @@ from tests.problems._helpers import (  # noqa: E402
 @pytest.mark.parametrize("cell_type", ["triangle", "quadrilateral"])
 def test_problem_2d_supg_convection_diffusion_mms_and_adjoint(
     cell_type: Literal["triangle", "quadrilateral"],
-    tmp_path: Path,
 ) -> None:
     """Advection-dominated SUPG convection-diffusion: MMS O(h^2) + transpose consistency."""
     skip_unless_float64()
@@ -63,7 +61,7 @@ def test_problem_2d_supg_convection_diffusion_mms_and_adjoint(
     def u_exact_np(pts: np.ndarray) -> np.ndarray:
         return np.sin(np.pi * pts[:, 0]) * np.sin(np.pi * pts[:, 1])
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L_supg, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs)
 
@@ -134,7 +132,7 @@ def test_problem_2d_supg_convection_diffusion_mms_and_adjoint(
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.problem
-def test_problem_2d_supg_suppresses_boundary_layer_oscillations(tmp_path: Path) -> None:
+def test_problem_2d_supg_suppresses_boundary_layer_oscillations() -> None:
     """High-Peclet outflow boundary layer: SUPG eliminates severe Galerkin oscillations."""
     skip_unless_float64()
 
@@ -165,7 +163,7 @@ def test_problem_2d_supg_suppresses_boundary_layer_oscillations(tmp_path: Path) 
         dof_coords, full_box_boundary_predicate(((0.0, 1.0), (0.0, 1.0)))
     )
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs = compile_form(L, mode="residual", compile_options=opts, warn_on_spills=False)
 
     sols: dict[str, np.ndarray] = {}

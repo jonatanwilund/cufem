@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import basix.ufl
 import numpy as np
@@ -77,9 +76,9 @@ def _assert_no_spills(op: object) -> None:
 
 
 @pytest.mark.gpu
-def test_geometry_quantities_interval(tmp_path: Path) -> None:
+def test_geometry_quantities_interval() -> None:
     """Verify CellVolume, CellDiameter, Circumradius, Min/MaxEdge, and FacetArea in 1D."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     L = 3.0
     n_cells = 6
     h = L / n_cells
@@ -114,10 +113,9 @@ def test_geometry_quantities_interval(tmp_path: Path) -> None:
     [ExecutionStrategy.ONE_THREAD_PER_CELL, ExecutionStrategy.WARP_PER_CELL],
 )
 def test_geometry_quantities_triangle_strategies(
-    strategy: ExecutionStrategy, tmp_path: Path
-) -> None:
+    strategy: ExecutionStrategy) -> None:
     """Verify all geometric quantities on stretched triangles across simplex strategies."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     lx, ly = 2.0, 1.0
     nx, ny = 4, 3
     hx, hy = lx / nx, ly / ny
@@ -202,10 +200,9 @@ def test_geometry_quantities_triangle_strategies(
     [ExecutionStrategy.BLOCK_3D_SUMFACT, ExecutionStrategy.ONE_THREAD_PER_CELL],
 )
 def test_geometry_quantities_quad_rect_and_distorted(
-    strategy: ExecutionStrategy, tmp_path: Path
-) -> None:
+    strategy: ExecutionStrategy) -> None:
     """Verify quad CellVolume, CellDiameter, Min/MaxEdge, FacetArea (incl. inv_perm)."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
 
     # 1. Stretched rectangular quad grid
@@ -314,9 +311,9 @@ def test_geometry_quantities_quad_rect_and_distorted(
 
 
 @pytest.mark.gpu
-def test_geometry_quantities_tetrahedron_and_hexahedron(tmp_path: Path) -> None:
+def test_geometry_quantities_tetrahedron_and_hexahedron() -> None:
     """Verify 3D geometric quantities on stretched tetrahedron and hexahedron meshes."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     lx, ly, lz = 2.0, 1.5, 1.0
     nx, ny, nz = 2, 2, 2
     hx, hy, lz_c = lx / nx, ly / ny, lz / nz
@@ -433,9 +430,9 @@ def test_geometry_quantities_tetrahedron_and_hexahedron(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_dg_sipg_with_cell_diameter_action_and_diagonal(cell_name: str, tmp_path: Path) -> None:
+def test_dg_sipg_with_cell_diameter_action_and_diagonal(cell_name: str) -> None:
     """Verify DG1 SIPG bilinear action and diagonal using restricted CellDiameter on dS."""
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     lx, ly, nx, ny = 2.0, 1.0, 3, 2
     hx, hy = lx / nx, ly / ny
     diag_h = math.hypot(hx, hy)

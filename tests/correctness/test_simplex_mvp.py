@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix
@@ -190,9 +189,7 @@ def _assemble_scalar_reference(
     ],
 )
 @pytest.mark.parametrize("scalar_type", ["float64", "float32"])
-def test_variable_poisson_action_and_diagonal(
-    tmp_path: Path,
-    cell_name: str,
+def test_variable_poisson_action_and_diagonal(cell_name: str,
     degree: int,
     scalar_type: Literal["float32", "float64"],
 ) -> None:
@@ -219,7 +216,7 @@ def test_variable_poisson_action_and_diagonal(
     alpha = ufl.Constant(domain)
     a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+    opts = CompileOptions()
     op_act = compile_form(a, mode="action", scalar_type=scalar_type, compile_options=opts)
     op_diag = compile_form(a, mode="diagonal", scalar_type=scalar_type, compile_options=opts)
 
@@ -270,7 +267,7 @@ def test_variable_poisson_action_and_diagonal(
 
 
 @pytest.mark.gpu
-def test_dirichlet_bc_symmetry_and_identity(tmp_path: Path) -> None:
+def test_dirichlet_bc_symmetry_and_identity() -> None:
     coords, coord_dm = _unit_square_triangles(5, 5)
     ct = basix.CellType.triangle
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
@@ -289,7 +286,7 @@ def test_dirichlet_bc_symmetry_and_identity(tmp_path: Path) -> None:
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_act = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
     op_diag = compile_form(a, mode="diagonal", scalar_type="float64", compile_options=opts)
 
@@ -325,7 +322,7 @@ def test_dirichlet_bc_symmetry_and_identity(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu
-def test_3d_vector_linear_elasticity_action_and_diagonal(tmp_path: Path) -> None:
+def test_3d_vector_linear_elasticity_action_and_diagonal() -> None:
     coords, coord_dm = _unit_cube_tets(2, 2, 2)
     ct = basix.CellType.tetrahedron
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=1)
@@ -343,7 +340,7 @@ def test_3d_vector_linear_elasticity_action_and_diagonal(tmp_path: Path) -> None
     sigma_u = 2.0 * mu * eps_u + lam * ufl.tr(eps_u) * ufl.Identity(3)
     a = ufl.inner(sigma_u, eps_v) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_act = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
     op_diag = compile_form(a, mode="diagonal", scalar_type="float64", compile_options=opts)
     assert op_act.compiled.stats.local_size_bytes == 0
@@ -390,7 +387,7 @@ def test_3d_vector_linear_elasticity_action_and_diagonal(tmp_path: Path) -> None
 
 
 @pytest.mark.gpu
-def test_nonsymmetric_adjoint_action_consistency(tmp_path: Path) -> None:
+def test_nonsymmetric_adjoint_action_consistency() -> None:
     coords, coord_dm = _unit_square_triangles(4, 4)
     ct = basix.CellType.triangle
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
@@ -402,7 +399,7 @@ def test_nonsymmetric_adjoint_action_consistency(tmp_path: Path) -> None:
     b = ufl.as_vector([1.2, -0.7])
     a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + ufl.dot(b, ufl.grad(u)) * v) * ufl.dx
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
     op_T = compile_form(a, mode="adjoint_action", scalar_type="float64", compile_options=opts)
 

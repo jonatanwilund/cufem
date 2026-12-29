@@ -7,8 +7,6 @@ Run explicitly in a DOLFINx + CUDA PETSc environment via:
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 pytest.importorskip("dolfinx")
@@ -35,8 +33,8 @@ from examples import (  # noqa: E402
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_poisson_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_poisson_equivalence() -> None:
+    opts = CompileOptions()
     res = poisson.run(
         dim=2, n=8, degree=2, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -50,8 +48,8 @@ def test_example_poisson_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_linear_elasticity_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_linear_elasticity_equivalence() -> None:
+    opts = CompileOptions()
     res = linear_elasticity.run(
         n=3, degree=1, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -65,8 +63,8 @@ def test_example_linear_elasticity_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_hyperelasticity_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_hyperelasticity_equivalence() -> None:
+    opts = CompileOptions()
     res = hyperelasticity.run(
         n=2, degree=1, steps=2, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -79,8 +77,8 @@ def test_example_hyperelasticity_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_stokes_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_stokes_equivalence() -> None:
+    opts = CompileOptions()
     res = stokes.run(
         dim=2, n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -94,8 +92,8 @@ def test_example_stokes_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_cahn_hilliard_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_cahn_hilliard_equivalence() -> None:
+    opts = CompileOptions()
     res = cahn_hilliard.run(
         n=8, steps=3, dt=5e-6, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -108,8 +106,8 @@ def test_example_cahn_hilliard_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_sipg_dg_poisson_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_sipg_dg_poisson_equivalence() -> None:
+    opts = CompileOptions()
     res = sipg_dg_poisson.run(
         n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -122,8 +120,8 @@ def test_example_sipg_dg_poisson_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_supg_convection_diffusion_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_supg_convection_diffusion_equivalence() -> None:
+    opts = CompileOptions()
     res = supg_convection_diffusion.run(
         n=8, degree=1, nu=1e-3, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -137,8 +135,8 @@ def test_example_supg_convection_diffusion_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_allen_cahn_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_allen_cahn_equivalence() -> None:
+    opts = CompileOptions()
     res = allen_cahn.run(
         n=8, steps=3, dt=0.01, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -152,8 +150,8 @@ def test_example_allen_cahn_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_mixed_biharmonic_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_mixed_biharmonic_equivalence() -> None:
+    opts = CompileOptions()
     res = mixed_biharmonic.run(
         n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -166,8 +164,8 @@ def test_example_mixed_biharmonic_equivalence(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 @pytest.mark.problem
-def test_example_helmholtz_equivalence(tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_helmholtz_equivalence() -> None:
+    opts = CompileOptions()
     res = helmholtz.run(
         n=8, degree=2, k=5.0, backend="both", compile_options=opts, warn_on_spills=False
     )
@@ -181,8 +179,8 @@ def test_example_helmholtz_equivalence(tmp_path: Path) -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 @pytest.mark.parametrize("discontinuous", [False, True])
-def test_example_curved_geometry_equivalence(discontinuous: bool, tmp_path: Path) -> None:
-    opts = CompileOptions(cache_dir=tmp_path)
+def test_example_curved_geometry_equivalence(discontinuous: bool) -> None:
+    opts = CompileOptions()
     res = curved_geometry.run(
         n=6,
         degree=2,

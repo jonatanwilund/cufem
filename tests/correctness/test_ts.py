@@ -47,7 +47,7 @@ def _rect_mesh(
     return coords, np.array(cells, dtype=np.int32)
 
 
-def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) -> None:
+def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal() -> None:
     """Exact shifted IJacobian Taylor check & multi-vector (u, u_dot) BlockJacobiPC."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -76,7 +76,7 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) ->
         + (2.0 * ufl.inner(u, v)) * ufl.ds(metadata={"quadrature_degree": 3})
     )
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with MeshGPU(coords, cells, cells, block_size=2) as mesh:
         mesh.set_exterior_facets(ext_f)
         with TSProblem(
@@ -183,8 +183,7 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) ->
     ],
 )
 def test_ts_heat_equation_integrators_and_temporal_order(
-    cell_name: str, ts_type: str, bdf_order: int, tmp_path: Path
-) -> None:
+    cell_name: str, ts_type: str, bdf_order: int) -> None:
     """2D heat equation with time_constant forcing across BDF2/CN/BEULER/ROSW/ARKIMEX."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -220,7 +219,7 @@ def test_ts_heat_equation_integrators_and_temporal_order(
     u0[bc_dofs] = 0.0
     u_exact_end = np.exp(-alpha * t_end) * u0
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, cells, bc_dofs=bc_dofs) as mesh,
         TSProblem(
@@ -294,7 +293,7 @@ def test_ts_heat_equation_integrators_and_temporal_order(
         assert rate > 1.85, f"Expected O(dt^2) for {ts_type}, got rate={rate:.2f} ({errs_t})"
 
 
-def test_ts_imex_split_arkimex(tmp_path: Path) -> None:
+def test_ts_imex_split_arkimex() -> None:
     """IMEX ARKIMEX splitting with identity mass (DG0 normalized by cell volume)."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -319,7 +318,7 @@ def test_ts_imex_split_arkimex(tmp_path: Path) -> None:
 
     u_exact_end = 17.0 / 18.0 + (1.0 / 6.0) * t_end + (1.0 / 18.0) * np.exp(-3.0 * t_end)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dg0_dm, num_dofs=n_cells) as mesh,
         TSProblem(
@@ -353,7 +352,7 @@ def test_ts_imex_split_arkimex(tmp_path: Path) -> None:
             u_vec.destroy()
 
 
-def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
+def test_ts_coupled_weak_euler_bdf2_and_bjacobi() -> None:
     """End-to-end 2D weak-BC Euler Sod shock-tube driven by TSProblem + BlockJacobiPC."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -414,7 +413,7 @@ def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
     dg0_dm = np.arange(n_cells, dtype=np.int32)[:, None]
     eps0 = np.full(n_cells, 0.5 * h_min * np.sqrt(gamma), dtype=np.float64)
 
-    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    opts = CompileOptions()
     with MeshGPU(coords, cells, cells, block_size=4) as mesh:
         mesh.set_exterior_facets(ext_f)
         with TSProblem(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -37,7 +36,6 @@ def _burgers_mms_exact(pts: np.ndarray, t: float) -> np.ndarray:
 @pytest.mark.parametrize("cell_type", ["triangle", "quadrilateral"])
 def test_problem_2d_viscous_burgers_spatial_mms(
     cell_type: Literal["triangle", "quadrilateral"],
-    tmp_path: Path,
 ) -> None:
     """2D nonlinear viscous Burgers via TSProblem(BDF2, time_constant): O(h^2) spatial MMS."""
     skip_unless_float64()
@@ -68,7 +66,7 @@ def test_problem_2d_viscous_burgers_spatial_mms(
         - ufl.inner(f_src, v)
     ) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     hs: list[float] = []
     l2_errs: list[float] = []
 
@@ -140,7 +138,6 @@ def test_problem_2d_viscous_burgers_spatial_mms(
 @pytest.mark.parametrize("ts_type", ["bdf", "cn"])
 def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
     ts_type: Literal["bdf", "cn"],
-    tmp_path: Path,
 ) -> None:
     """Verify O(dt^2) temporal convergence (BDF2 & CN) and unforced kinetic energy dissipation."""
     skip_unless_float64()
@@ -182,7 +179,7 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
     bc_dofs = select_boundary_dofs(
         dof_coords, full_box_boundary_predicate(((0.0, 1.0), (0.0, 1.0))), block_size=2
     )
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
 
     dts = [t_end / 4.0, t_end / 8.0, t_end / 16.0]
     t_errs: list[float] = []

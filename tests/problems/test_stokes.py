@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import basix.ufl
@@ -46,7 +45,6 @@ def _p_exact_stokes(pts: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize("cell_type", ["triangle", "quadrilateral"])
 def test_problem_2d_taylor_hood_stokes_mms(
     cell_type: Literal["triangle", "quadrilateral"],
-    tmp_path: Path,
 ) -> None:
     """2D Taylor-Hood (P2-P1 / Q2-Q1) Stokes on GPU with MatNest + MINRES + PCFIELDSPLIT."""
     skip_unless_float64()
@@ -78,7 +76,7 @@ def test_problem_2d_taylor_hood_stokes_mms(
     p_tr, q_te = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
     a_mp = (p_tr * q_te) * dx_q
 
-    opts = CompileOptions(cache_dir=tmp_path)
+    opts = CompileOptions()
     op_rhs_u = compile_form(L_u, mode="residual", compile_options=opts, warn_on_spills=False)
     assert_zero_spills(op_rhs_u)
 
