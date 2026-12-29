@@ -1,6 +1,6 @@
 # FFCx Compilation Pipeline: What `cufc` Can Reuse vs. Rewrite
 
-This document analyzes how modern **FFCx** (FEniCS Form Compiler X) compiles UFL variational forms into C kernels, why its CPU-oriented code generation struggles on GPUs, and how **`cufc`** should reuse FFCx/Basix components while rewriting the GPU-critical stages.
+This document analyzes how modern **FFCx** (FEniCS Form Compiler X) compiles UFL variational forms into C kernels, why its CPU-oriented code generation struggles on GPUs, and why **`cufem.cufc`** reuses `ufl` and `basix` directly while implementing its own pure-Python GPU compiler stages (with zero runtime dependency on `ffcx` or `nvcc`).
 
 ---
 
@@ -97,10 +97,10 @@ Even if you compile FFCx-generated C code as `__device__` functions (as early GP
 ### What `cufc` SHOULD Reuse Directly
 1. **UFL (`ufl`)**: Full symbolic frontend, `ufl.action`, `ufl.derivative`, `compute_form_data`, `apply_algebra_lowering`, `apply_derivatives`, `apply_function_pullbacks`, `apply_geometry_lowering`, `apply_restrictions`, and degree estimation.
 2. **Basix (`basix`)**: Reference finite element definitions, quadrature rules (especially **GLL / Gauss–Legendre tensor-product rules**), tensor-product elements (`basix.create_tp_element`) and their 1D factor representations (`get_tensor_product_representation()`), 1D/ND basis tabulations, and entity/facet DOF permutations. *(Note: if a user passes a standard non-TP Basix element on a quad/hex, `cufc` should map its DOF permutation to lexicographic tensor-product ordering during gather/scatter so sum factorization still applies seamlessly.)*
-3. **Selected FFCx Analysis & IR Utilities** (either imported directly or cleanly adapted with version pinning):
-   - `ffcx.analysis.analyze_ufl_objects` for form metadata, quadrature rule selection, and element extraction.
-   - `ffcx.ir.elementtables` (`build_optimized_tables`) for Basix table tabulation, deduplication, zero/one detection, and 1D tensor-product basis extraction.
-   - `ffcx.ir.integral` / `ffcx.ir.analysis` concepts: scalar expression graph (`build_scalar_graph`), argument factorization, `part="diagonal"` support, and `piecewise` vs. `varying` dependency classification.
+3. **Conceptual FFCx IR ideas adopted (re-implemented in pure Python, zero `ffcx` runtime dependency)**:
+   - Form metadata, quadrature rule selection, and element extraction via `ufl` + `basix` directly (`cufem.cufc.frontend`).
+   - Basix table tabulation, zero/one clamping, and 1D tensor-product basis extraction (`extract_tp_1d_factors` in `basix_tables.py`).
+   - Scalar expression graph with CSE (`graph.py`), exact rank-1 diagonal / $b \times b$ block-diagonal extraction (`diagonal.py`), and `piecewise` vs. `varying` classification.
 
 ### What `cufc` MUST Rewrite from Scratch
 1. **GPU-Oriented Intermediate Representation (GPU-IR)**:
@@ -115,7 +115,7 @@ Even if you compile FFCx-generated C code as `__device__` functions (as early GP
    - Directly emits global-to-local coalesced reads, entity permutation handling, Dirichlet DOF masking, and `atomicAdd` (or colored non-atomic) global scatter inside the CUDA kernel—eliminating the `ufcx_integral` single-cell wrapper overhead.
 5. **CUDA Backend, NVRTC JIT, & Built-in Profiler/Auto-Tuner**:
    - Emits clean CUDA C++ with `__launch_bounds__`, `#pragma unroll`, `__restrict__`, `__ldg`, and `__constant__` tables.
-   - Compiles via `cuda.core` / `NVRTC` (with `nvcc` fallback), inspects `CU_FUNC_ATTRIBUTE_NUM_REGS` and `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` immediately after compilation, and auto-tunes kernel parameters per GPU architecture.
+   - Compiles in-process via `cuda.core` / `NVRTC` (no `nvcc` required at runtime), inspects `CU_FUNC_ATTRIBUTE_NUM_REGS` and `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` immediately after compilation, caches cubins atomically under `$CUFEM_CACHE_DIR`, and auto-tunes kernel parameters per GPU architecture.
 
 ---
 
@@ -123,7 +123,7 @@ Even if you compile FFCx-generated C code as `__device__` functions (as early GP
 
 FFCx's pluggable `language` hook (`options={"language": "..."}`) is useful for generating alternative **single-cell** languages (like Numba), because FFCx's driver still assumes the `ufcx.h` ABI (`tabulate_tensor` called per cell from C/C++).
 
-For `cufc`, **building a standalone package that calls `ufl`, `basix`, and selectively reuses `ffcx.analysis` / `ffcx.ir` building blocks** is much cleaner than forcing a GPU-fused matrix-free kernel through `ufcx_integral`:
+For `cufem.cufc`, **building a standalone pure-Python package on top of `ufl`, `basix`, and `cuda.core` (NVRTC)** is much cleaner than forcing a GPU-fused matrix-free kernel through `ufcx_integral`:
 - `cufc` needs control over the **entire fused kernel signature** (global PETSc `VECCUDA` pointers, DOF maps, mesh coordinates, coefficient arrays, cell lists, BC masks, stream).
 - `cufc` needs to transform bilinear forms $a(u, v)$ automatically into:
   1. Matrix-free action kernel (`ufl.action(a, x)`),

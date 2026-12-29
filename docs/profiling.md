@@ -1,194 +1,122 @@
-# Debugging and Profiling CUDA Kernels with PETSc `MatShell`
+# External CUDA & PETSc CLI Debugging and Profiling Guide
 
-This guide summarizes the tools, compiler flags, and workflows for debugging and optimizing custom CUDA kernels integrated with PETSc's `MatShell` (e.g., `MATOP_MULT` callbacks).
+This guide covers **external NVIDIA and PETSc CLI workflows** (`compute-sanitizer`, `cuobjdump`/`nvdisasm`, `CUDA_LAUNCH_BLOCKING`, `-log_view`, `nsys`, and `ncu`) tailored to `cufem`'s pure-Python NVRTC kernels and PETSc `VECCUDA` solvers.
 
----
-
-## 1. Recommended Build Flags
-
-Keep separate configurations for **debugging** and **profiling**—never benchmark with `-G`, which disables device-code optimizations.
-
-| Purpose | Recommended `nvcc` Flags | Notes |
-| --- | --- | --- |
-| **Profiling / Optimization** | `-O3 -lineinfo -Xptxas -v` | `-lineinfo` maps SASS back to source lines with negligible overhead; `-Xptxas -v` prints register, shared memory, and spill counts at compile time. |
-| **Sanitizer Checks** | `-O2 -lineinfo` (or `-g -G`) | `-lineinfo` is usually sufficient for file/line reporting in `compute-sanitizer`. |
-| **Interactive Debugging** | `-g -G` | Required for full symbol inspection and stepping in `cuda-gdb`. |
+*(For the automated test suite, built-in Python telemetry `inspect_kernel()` / `benchmark_operator()`, CEED benchmarks, and `autotune_form()`, see [testing_and_profiling.md](./testing_and_profiling.md). For PETSc zero-copy `VECCUDA` interop, see [petsc_matshell.md](./petsc_matshell.md).)*
 
 ---
 
-## 2. Compile-Time Resource Inspection
+## 1. NVRTC Compilation Options & Inspecting Cached CUBINs
 
-### Register Usage and Spilling (`-Xptxas -v`)
-Compiling with `-Xptxas -v` (or `--ptxas-options=-v`) reports static per-kernel resource usage:
-- **Registers per thread** (`Used N registers`)
-- **Local memory (`lmem`)**: Non-zero `bytes spill stores` / `bytes spill loads` indicate register spilling to local memory (cached in L1/L2, backed by global memory).
-- **Shared memory (`smem`)** and **constant memory (`cmem`)**
+`cufem` compiles CUDA C++ kernels in-process via `cuda.core` / NVRTC (no `nvcc` required) and stores content-addressed `.cubin` files under `$CUFEM_CACHE_DIR/sm_<arch>/` (default `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`).
 
-### Controlling Register Pressure
-Prefer per-kernel launch bounds over a global `-maxrregcount=N` flag:
-```cpp
-__global__ void __launch_bounds__(256, 4)
-my_matshell_kernel(const double *__restrict__ x, double *__restrict__ y, int n) {
-  // ...
-}
-```
-Here `256` is `maxThreadsPerBlock` and `4` is `minBlocksPerMultiprocessor`. Lowering register pressure can raise occupancy, but watch `-Xptxas -v` and Nsight Compute to ensure you don't introduce harmful register spills.
+- `CompileOptions(lineinfo=True)` (default) embeds line mapping for `nsys`, `ncu`, and `compute-sanitizer` with negligible runtime overhead.
+- Never benchmark with `CompileOptions(debug=True)` (disables device optimizations).
+- Pass `warn_on_spills=True` (default) so `inspect_kernel()` prints register counts and flags any `LOCAL_SIZE_BYTES > 0`.
 
-### Inspecting Generated Assembly
-To verify SASS instructions (e.g., `LDL`/`STL` spill instructions or memory access widths):
+To inspect SASS instructions (e.g., `LDL`/`STL` spill instructions or load widths) of any compiled kernel cached in `$CUFEM_CACHE_DIR`:
+
 ```bash
-cuobjdump --dump-sass ./my_app > sass.txt
-# or for annotated assembly from a cubin:
-nvdisasm -c my_kernel.cubin
+cuobjdump --dump-sass "$CUFEM_CACHE_DIR"/sm_90/cufc_action_hexahedron_p3_*.cubin > sass.txt
+# or annotated disassembly:
+nvdisasm -c "$CUFEM_CACHE_DIR"/sm_90/cufc_block_diagonal_hexahedron_p3_*.cubin
 ```
 
 ---
 
-## 3. Correctness and Memory Debugging
+## 2. Correctness, Memory & Race Safety (`compute-sanitizer`)
 
-### Compute Sanitizer (`compute-sanitizer`)
-`compute-sanitizer` (replacement for legacy `cuda-memcheck`) catches memory and synchronization bugs before you waste time profiling broken kernels:
+Run `compute-sanitizer` whenever editing CUDA codegen (`src/cufem/cufc/codegen/`), runtime GPU buffers/launches, or PETSc CUDA interop. Always pass `--report-api-errors no` so benign UCX/MPI startup probes do not cause false positives:
 
 ```bash
 # Out-of-bounds and misaligned global/shared/local accesses
-compute-sanitizer --tool memcheck ./my_app [petsc_options]
+compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q tests/correctness/test_sum_factorization.py
 
-# Shared-memory data races
-compute-sanitizer --tool racecheck ./my_app [petsc_options]
+# Shared-memory data races (required when changing __shared__ layouts or barriers)
+compute-sanitizer --tool racecheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q tests/correctness/test_step9_mpi_pmg_graphs.py -k "p_transfer and not empty_cell_rank"
 
-# Reads of uninitialized device global memory
-compute-sanitizer --tool initcheck ./my_app [petsc_options]
-
-# Invalid __syncthreads() or warp barrier divergence
-compute-sanitizer --tool synccheck ./my_app [petsc_options]
+# Uninitialized global memory or invalid barrier synchronization
+compute-sanitizer --tool initcheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q <affected-test-file>
+compute-sanitizer --tool synccheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q <affected-test-file>
 ```
 
-With MPI, restrict sanitizer output per rank or log to separate files:
+Under MPI, run `compute-sanitizer` per rank (and optionally log separately):
+
 ```bash
-mpirun -n 2 compute-sanitizer --tool memcheck --log-file sanitizer.%q{OMPI_COMM_WORLD_RANK}.log ./my_app [petsc_options]
+mpirun -n 2 compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
+  --log-file sanitizer.%q{OMPI_COMM_WORLD_RANK}.log python3 my_mpi_script.py
 ```
-*(For MPICH/SLURM, substitute `%q{PMI_RANK}` or `%q{SLURM_PROCID}`.)*
 
-### Synchronous Error Checking
-Kernel launches are asynchronous; without checks, errors surface at a later unrelated CUDA/PETSc call.
-- Wrap CUDA runtime calls and post-launch checks (`cudaGetLastError()`) in `PetscCallCUDA(...)`.
-- During debugging, run with `CUDA_LAUNCH_BLOCKING=1` to force synchronous launches and pinpoint the exact failing kernel:
-  ```bash
-  CUDA_LAUNCH_BLOCKING=1 ./my_app [petsc_options]
-  ```
+*(For MPICH/Slurm, substitute `%q{PMI_RANK}` or `%q{SLURM_PROCID}`.)*
 
-### Interactive GPU Debugging (`cuda-gdb`)
-For stepping through device threads/warps and inspecting registers or device arrays (compile with `-g -G`):
+To pinpoint asynchronous kernel launch failures, force synchronous execution:
+
 ```bash
-cuda-gdb --args ./my_app [petsc_options]
+CUDA_LAUNCH_BLOCKING=1 uv run pytest -q <failing-test-file>
 ```
-
-### Verifying `MatShell` Operator Correctness in PETSc
-On small test problems:
-- Use `MatComputeOperator()` to materialize the `MatShell` action as an explicit matrix and inspect/compare entries against a reference matrix.
-- Use `MatMultEqual()` and `MatMultTransposeEqual()` to verify consistency with a reference CPU or explicit GPU matrix.
 
 ---
 
-## 4. PETSc `MatShell` Instrumentation and `-log_view`
+## 3. PETSc `-log_view` & Zero-Copy Verification
 
-### Instrumenting Your `MatShell` Callback
-Ensure PETSc allocates GPU vectors for the shell matrix and avoids hidden host copies:
+`MatShell`, `SNESProblem`, and `TSProblem` log exact analytical GPU FLOPs to PETSc (`PetscLogGpuFlops`). Call `petsc4py.init(["-log_view"])` **before** importing `dolfinx` or `PETSc` (or pass `-log_view` on the command line for scripts that initialize PETSc from `sys.argv`):
 
-```cpp
-// During setup: ensure MatCreateVecs() returns CUDA vectors
-PetscCall(MatShellSetVecType(A, VECCUDA));
-
-// Inside MATOP_MULT callback:
-PetscErrorCode MyMatMult(Mat A, Vec x, Vec y) {
-  const PetscScalar *d_x = nullptr;
-  PetscScalar       *d_y = nullptr;
-  PetscInt           n;
-
-  PetscFunctionBeginUser;
-  PetscCall(VecGetLocalSize(x, &n));
-  // Use VecCUDAGetArray* (NOT VecGetArray*) to keep data on the GPU
-  PetscCall(VecCUDAGetArrayRead(x, &d_x));
-  PetscCall(VecCUDAGetArrayWrite(y, &d_y));
-
-  PetscCall(PetscLogGpuTimeBegin());
-  my_matshell_kernel<<<grid, block>>>(d_x, d_y, n);
-  PetscCallCUDA(cudaGetLastError());
-  PetscCall(PetscLogGpuTimeEnd());
-
-  PetscCall(PetscLogGpuFlops(nflops));
-
-  PetscCall(VecCUDARestoreArrayRead(x, &d_x));
-  PetscCall(VecCUDARestoreArrayWrite(y, &d_y));
-  PetscFunctionReturn(PETSC_SUCCESS);
-}
-```
-
-Key pitfalls to avoid:
-- Calling `VecGetArray` / `VecGetArrayRead` triggers device-to-host copies. Always use `VecCUDAGetArrayRead` / `VecCUDAGetArrayWrite` / `VecCUDAGetArray`.
-- Avoid `cudaDeviceSynchronize()` inside `MatMult`; let PETSc manage synchronization.
-- Keep `PetscLogGpuTimeBegin()` / `PetscLogGpuTimeEnd()` tightly around kernel launches (excluding setup and host-device transfers).
-
-### Built-In PETSc Profiling Flags
-- **`-log_view`**: Prints call counts, wall times, flop rates, and **GPU↔CPU transfer counts/bytes** (`CpuToGpu`, `GpuToCpu`). This is the quickest check that `MatMult` is not accidentally copying vectors to the CPU.
-- **`-log_view_gpu_time`**: Records GPU-side event timings in `-log_view` (otherwise GPU time columns show `NaN`). Because it inserts stream events and synchronizes, use it for per-operation analysis rather than final wall-clock benchmarks—and disable it when running Nsight Compute.
+- **`-log_view`**: Prints call counts, wall times, flop rates, and **GPU↔CPU transfer counts/bytes** (`CpuToGpu`, `GpuToCpu`). Confirm both stay `0` on `KSP`/`SNES`/`TS` hot paths.
+- **`-log_view_gpu_time`**: Enables GPU-side event timings inside `-log_view`. Because it inserts stream events and synchronizes, use it only for per-stage attribution — disable it for wall-clock benchmarks and `ncu`.
 
 ---
 
-## 5. System-Wide Timeline Profiling: NVIDIA Nsight Systems (`nsys`)
+## 4. Timeline Profiling: NVIDIA Nsight Systems (`nsys`)
 
-Use Nsight Systems to inspect how your `MatShell` kernel interacts with PETSc solvers (KSP/SNES), CPU overhead, memory transfers, and MPI communication.
-
-PETSc automatically enables its NVTX log handler (`PETSCLOGHANDLERNVTX`) when run under `nsys profile` (controllable via `-log_nvtx` / `-log_nvtx 0`). Every PETSc event (`KSPSolve`, `MatMult`, `VecDot`, etc.) appears directly on the timeline.
+PETSc automatically emits NVTX ranges (`KSPSolve`, `MatMult`, `PCApply`, `VecDot`, etc.) when run under `nsys profile`:
 
 ```bash
 nsys profile \
-    --trace=cuda,nvtx,mpi,osrt \
-    --stats=true \
-    -o matshell_timeline \
-    mpirun -n 2 ./my_app [petsc_options]
+  --trace=cuda,nvtx,mpi,osrt \
+  --stats=true \
+  -o cufem_timeline \
+  mpirun -n 2 python examples/linear_elasticity.py --n 16 --degree 2 --pc pmg
 ```
 
-*(Optionally add custom NVTX sub-ranges inside your `MatShell` callback using `nvtxRangePushA("name")` / `nvtxRangePop()` from `<nvtx3/nvToolsExt.h>`.)*
+*(Add custom Python sub-ranges via `cufem.nvtx_range("name")`.)*
 
-Open `matshell_timeline.nsys-rep` in `nsys-ui` and check for:
-- **Unexpected H2D / D2H `cudaMemcpy` calls** during `MatMult` or solver iterations.
-- **GPU idle gaps** caused by CPU-side work, kernel launch overhead, or synchronous barriers.
-- **MPI stalls** (e.g., `MPI_Allreduce` from inner products/norms or halo exchanges blocking kernel launches).
+In `nsys-ui`, check for:
+- Unexpected H2D/D2H `cudaMemcpy` calls inside solver loops.
+- GPU idle gaps from Python callback overhead or synchronous barriers.
+- MPI stalls (`MPI_Allreduce`, `VecScatter`) dominating multi-GPU strong scaling.
 
 ---
 
-## 6. Kernel-Level Profiling: NVIDIA Nsight Compute (`ncu`)
+## 5. Kernel-Level Profiling: NVIDIA Nsight Compute (`ncu`)
 
-Use Nsight Compute to optimize individual kernels for utilization, memory efficiency, occupancy, and register behavior.
-
-Because PETSc launches many internal vector/reduction kernels, filter by kernel name and skip warm-up launches to keep collection fast:
+Filter by `cufc_` kernel name and skip warmup launches to keep collection fast:
 
 ```bash
 ncu --set full \
-    -k "regex:my_matshell_kernel" \
-    --launch-skip 2 \
-    --launch-count 5 \
-    -o matshell_ncu \
-    ./my_app [petsc_options]
+  -k "regex:cufc_action_" \
+  --launch-skip 2 \
+  --launch-count 5 \
+  -o cufem_ncu \
+  python examples/linear_elasticity.py --n 16 --degree 3 --pc pmg
 ```
 
-Open `matshell_ncu.ncu-rep` in `ncu-ui` (or inspect CLI output with `--print-summary per-kernel`) and focus on:
-
-| Nsight Compute Section | What to Look For |
-| --- | --- |
-| **GPU Speed of Light & Roofline** | Whether the kernel is DRAM-bandwidth bound, L1/L2 cache bound, or compute bound, and how close it is to hardware ceilings. |
-| **Memory Workload Analysis** | Memory coalescing (sectors per request), global load/store efficiency, L1/L2 hit rates, shared-memory bank conflicts, and local-memory traffic (spills). |
-| **Launch Statistics & Occupancy** | Registers/thread, shared memory/block, theoretical vs. achieved occupancy, and what limits occupancy (registers, shared memory, or block size). |
-| **Warp State Statistics** | Dominant stall reasons—e.g., *Long Scoreboard* (global memory latency), *Barrier* (`__syncthreads()`), *LG Throttle* (local/global queue pressure), *Short Scoreboard* (shared memory / math pipes). |
-| **Source / SASS View** *(needs `-lineinfo`)* | Line-by-line stall sampling, uncoalesced accesses, and exact lines causing register spills. |
+Key sections in `ncu-ui` (or `--print-summary per-kernel`):
+- **GPU Speed of Light & Roofline**: DRAM vs. L1/L2 vs. compute bottlenecks.
+- **Memory Workload Analysis**: Coalescing, shared-memory bank conflicts, and local-memory traffic (spills).
+- **Launch Statistics & Occupancy**: Registers/thread, shared memory/block, theoretical vs. achieved occupancy.
+- **Warp State Statistics**: Dominant stalls (*Long Scoreboard*, *Barrier*, *LG Throttle*, *Short Scoreboard*).
+- **Source / SASS View** (requires `lineinfo=True`): Exact lines responsible for stalls or register pressure.
 
 ---
 
-## 7. Practical Workflow Checklist
+## 6. Practical Workflow Checklist
 
-1. **Validate correctness**: Enable `PetscCallCUDA`, run `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`), and compare `MatShell` against a reference operator on a small problem.
-2. **Verify zero unintended copies**: Run with `-log_view` and confirm `VECCUDA` vectors and zero unexpected `CpuToGpu` / `GpuToCpu` transfers in `MatMult`.
-3. **Check system-level bottlenecks**: Capture an `nsys profile` timeline to make sure the GPU stays saturated across KSP/SNES iterations and MPI ranks.
-4. **Optimize the kernel**: Inspect `nvcc -Xptxas -v -lineinfo` output and run `ncu --set full` to address register spilling, coalescing, occupancy, and warp stalls.
-5. **Re-benchmark cleanly**: Measure final end-to-end solver wall time with `-O3` (no `-G`, no `CUDA_LAUNCH_BLOCKING`, no `-log_view_gpu_time`).
+1. **Validate correctness & safety**: Run `compute-sanitizer` (`memcheck` + `racecheck` when touching shared memory/barriers) with `--report-api-errors no --error-exitcode 1`.
+2. **Verify zero unintended copies**: Confirm `CpuToGpu == 0` and `GpuToCpu == 0` in `-log_view`.
+3. **Check timeline bottlenecks**: Run `nsys profile` to separate kernel time, Python overhead, and MPI halo/collective stalls.
+4. **Tune the kernel**: Inspect `op.compiled.stats` / `nvdisasm` / `ncu --set full` and keep `warn_on_spills=True` enabled.
+5. **Re-benchmark cleanly**: Measure final wall time without `debug=True`, `CUDA_LAUNCH_BLOCKING`, or `-log_view_gpu_time`.
