@@ -12,7 +12,6 @@ import ufl
 
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
-from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.dolfinx.evaluators import CompiledScalar, CompiledVector
 from cufem.dolfinx.forms import (
     ExtractedFormData,
@@ -114,12 +113,9 @@ def _upload_op_bindings(
             owned.append(buf)
             cbufs[red_idx] = buf
         if c_obj in info.coeff_dofmaps:
-            dm_aos = np.ascontiguousarray(info.coeff_dofmaps[c_obj], dtype=np.int32)
-            dm_soa = np.ascontiguousarray(dm_aos.T)
-            b_aos = to_device(dm_aos, device=mesh_gpu.device, stream=stream)
-            b_soa = to_device(dm_soa, device=mesh_gpu.device, stream=stream)
-            owned.extend((b_aos, b_soa))
-            cdms[red_idx] = {DofmapLayout.AOS: b_aos, DofmapLayout.SOA: b_soa}
+            dm_pair = mesh_gpu.upload_dofmap_pair(info.coeff_dofmaps[c_obj], stream=stream)
+            owned.extend(dm_pair.values())
+            cdms[red_idx] = dm_pair
 
     const_buf: Any | None = None
     if op.form_spec.constants:
@@ -1137,19 +1133,51 @@ def block_mat_shell(
     info = extract_form_data(
         a, V=spaces[0], cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
     )
+    infos = [info]
+    if P is not None:
+        info_p = extract_form_data(
+            P, V=spaces[0], cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+        )
+        infos.append(info_p)
+
+    coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+    coeff_dofmaps: dict[ufl.Coefficient, npt.NDArray[np.int32]] = {}
+    constants_map: dict[ufl.Constant, Any] = {}
+    for inf in infos:
+        coeff_arrays.update(inf.coeff_arrays)
+        coeff_dofmaps.update(inf.coeff_dofmaps)
+        constants_map.update(inf.constants_map)
+
+    _, _, _, needs_int, _, _, int_sd = merge_mesh_requirements(*infos)
+    topology = spaces[0].mesh.topology
+    tdim = int(topology.dim)
+    cell_imap = topology.index_map(tdim)
+    n_owned_cells = int(cell_imap.size_local)
+    n_ghost_cells = int(cell_imap.num_ghosts)
+    n_slice_cells = (n_owned_cells + n_ghost_cells) if (needs_int or int_sd) else n_owned_cells
+    for c_obj in coeff_arrays:
+        if c_obj in coeff_dofmaps:
+            continue
+        V_c = getattr(c_obj, "function_space", None)
+        if V_c is not None and any(V_c is not V_i for V_i in spaces):
+            coeff_dofmaps[c_obj] = np.ascontiguousarray(
+                V_c.dofmap.list[:n_slice_cells], dtype=np.int32
+            )
 
     meshes: list[MeshGPU] = []
     try:
         for i, V_i in enumerate(spaces):
             bcs_i = bcs[i] if bcs is not None else None
-            m_i = _mesh_for_extracted(V_i, info, bcs=bcs_i, scalar_type=st, device_id=device_id)
+            m_i = _mesh_for_extracted(V_i, *infos, bcs=bcs_i, scalar_type=st, device_id=device_id)
             meshes.append(m_i)
 
         bshell = BlockMatShell(
             a,
             meshes,
             comm=comm,
-            constants=info.constants_map or None,
+            coeff_arrays=coeff_arrays or None,
+            coeff_dofmaps=coeff_dofmaps or None,
+            constants=constants_map or None,
             P_form=P,
             max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,

@@ -174,6 +174,21 @@ class MeshGPU:
     ) -> None:
         """Replace Dirichlet BC DOF indices and optional values on GPU."""
         active_stream = stream if stream is not None else self.stream
+        bc_idx: npt.NDArray[np.int32] | None = None
+        if bc_dofs is not None:
+            raw_idx = np.asarray(bc_dofs).ravel()
+            if raw_idx.size > 0:
+                if not np.issubdtype(raw_idx.dtype, np.integer):
+                    raise ValueError(f"bc_dofs must have integer dtype, got {raw_idx.dtype}.")
+                min_idx = int(raw_idx.min())
+                max_idx = int(raw_idx.max())
+                if min_idx < 0 or max_idx >= self.total_dofs:
+                    raise ValueError(
+                        f"bc_dofs indices must lie in [0, {self.total_dofs}), "
+                        f"got range [{min_idx}, {max_idx}]."
+                    )
+                bc_idx = np.ascontiguousarray(raw_idx, dtype=np.int32)
+
         if self.d_owned_bc_indices is not None and self.d_owned_bc_indices is not self.d_bc_indices:
             self.d_owned_bc_indices.close()
         if self.d_bc_indices is not None:
@@ -194,8 +209,7 @@ class MeshGPU:
         self.d_bc_values = None
         self._d_bc_compact = None
 
-        if bc_dofs is not None and len(bc_dofs) > 0:
-            bc_idx = np.ascontiguousarray(bc_dofs, dtype=np.int32).ravel()
+        if bc_idx is not None:
             self._host_bc_dofs = bc_idx
             self.num_bc_dofs = int(bc_idx.size)
             self.d_bc_indices = to_device(bc_idx, device=self.device, stream=active_stream)
@@ -248,6 +262,25 @@ class MeshGPU:
         buf = to_device(arr, device=self.device, stream=self.stream)
         self.stream.sync()
         return buf
+
+    def upload_dofmap_pair(
+        self,
+        dofmap: npt.NDArray[np.integer[Any]],
+        *,
+        stream: Any | None = None,
+    ) -> dict[DofmapLayout, Any]:
+        """Upload a 2D cell dofmap as AoS (all rows) and SoA (owned cells only)."""
+        active_stream = stream if stream is not None else self.stream
+        dm_aos = np.ascontiguousarray(dofmap, dtype=np.int32)
+        if dm_aos.ndim != 2 or dm_aos.shape[0] not in (self.num_cells, self.num_total_cells):
+            raise ValueError(
+                f"Dofmap must be 2D with {self.num_cells} or {self.num_total_cells} rows, "
+                f"got shape {dm_aos.shape}."
+            )
+        dm_soa = np.ascontiguousarray(dm_aos[: self.num_cells].T)
+        b_aos = to_device(dm_aos, device=self.device, stream=active_stream)
+        b_soa = to_device(dm_soa, device=self.device, stream=active_stream)
+        return {DofmapLayout.AOS: b_aos, DofmapLayout.SOA: b_soa}
 
     def get_coord_dofmap(self, layout: DofmapLayout) -> Any:
         """Return device buffer for ``coord_dofmap`` in the requested ``DofmapLayout``."""

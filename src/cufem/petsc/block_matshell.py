@@ -49,6 +49,8 @@ class BlockMatShell:
         meshes: list[MeshGPU],
         *,
         comm: Any | None = None,
+        coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
+        coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
         constants: Mapping[Any, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
         P_form: ufl.Form | None = None,
         max_regs_32bit: int = 64,
@@ -67,6 +69,20 @@ class BlockMatShell:
                 f"Expected {n_rows}x{n_cols} block meshes, got {len(meshes)}."
             )
 
+        coeff_arrays_by_obj: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+        if coeff_arrays:
+            form_coeffs = form.coefficients()
+            for key, arr in coeff_arrays.items():
+                c_obj = form_coeffs[key] if isinstance(key, int) else key
+                coeff_arrays_by_obj[c_obj] = arr
+
+        coeff_dms_by_obj: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+        if coeff_dofmaps:
+            form_coeffs = form.coefficients()
+            for key, dm_arr in coeff_dofmaps.items():
+                c_obj = form_coeffs[key] if isinstance(key, int) else key
+                coeff_dms_by_obj[c_obj] = dm_arr
+
         self.sub_shells: list[list[MatShell | None]] = []
         sub_mats: list[list[Any]] = []
 
@@ -79,11 +95,20 @@ class BlockMatShell:
                     row_shells.append(None)
                     row_mats.append(None)
                 else:
+                    blk_coeff_set = set(blk_form.coefficients())
+                    blk_carrs = {
+                        c: arr for c, arr in coeff_arrays_by_obj.items() if c in blk_coeff_set
+                    }
+                    blk_cdms = {
+                        c: dm for c, dm in coeff_dms_by_obj.items() if c in blk_coeff_set
+                    }
                     shell = MatShell(
                         blk_form,
                         meshes[i],
                         trial_mesh=meshes[j],
                         comm=self.comm,
+                        coeff_arrays=blk_carrs or None,
+                        coeff_dofmaps=blk_cdms or None,
                         constants=constants,
                         compile_diagonal=(i == j),
                         max_regs_32bit=max_regs_32bit,
@@ -104,6 +129,8 @@ class BlockMatShell:
                 P_form,
                 meshes,
                 comm=self.comm,
+                coeff_arrays=coeff_arrays_by_obj or None,
+                coeff_dofmaps=coeff_dms_by_obj or None,
                 constants=constants,
                 max_regs_32bit=max_regs_32bit,
                 compile_options=compile_options,
@@ -333,6 +360,7 @@ class BlockMatShell:
                                     d_yl,
                                     stream=self._stream,
                                     coeff_buffers=shell._action_coeff_buffers,
+                                    coeff_dofmaps=shell._action_coeff_dms or None,
                                     constants_buffer=shell._constants_buffer,
                                     zero_output=True,
                                     trial_mesh=None if (mesh_j is mesh_i) else mesh_j,
@@ -377,6 +405,7 @@ class BlockMatShell:
                                     d_tmp,
                                     stream=self._stream,
                                     coeff_buffers=shell._action_coeff_buffers,
+                                    coeff_dofmaps=shell._action_coeff_dms or None,
                                     constants_buffer=shell._constants_buffer,
                                     zero_output=True,
                                     trial_mesh=None if (mesh_j is mesh_i) else mesh_j,
