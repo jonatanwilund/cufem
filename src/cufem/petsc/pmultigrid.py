@@ -33,6 +33,11 @@ _PMG_PREFIX_COUNTER = itertools.count(1)
 _CPU_ONLY_MAT_TYPES = frozenset(
     {"seqaij", "mpiaij", "aij", "seqbaij", "mpibaij", "baij", "seqsbaij", "mpisbaij", "sbaij"}
 )
+_DEFAULT_GPU_GAMG_OPTIONS: dict[str, Any] = {
+    "mg_coarse_pc_gamg_threshold": 0.02,
+    "mg_coarse_pc_gamg_process_eq_limit": 1000,
+    "mg_coarse_pc_gamg_coarse_eq_limit": 500,
+}
 
 
 def _generate_p_transfer_source(
@@ -529,6 +534,24 @@ class PMultigrid:
             "w": PETSc.PC.MGCycleType.W,
         }
 
+        c_pc = (
+            self.coarse_pc_type
+            if self.coarse_pc_type is not None
+            else ("gamg" if self._coarse_mat is not None else "jacobi")
+        )
+        c_ksp = (
+            self.coarse_ksp_type
+            if self.coarse_ksp_type is not None
+            else ("preonly" if c_pc.lower() in ("gamg", "hypre", "lu", "cholesky") else "cg")
+        )
+        has_options = bool(self._petsc_options) or c_pc.lower() == "gamg"
+
+        if self._options_prefix is not None:
+            pc.setOptionsPrefix(self._options_prefix)
+        prefix = pc.getOptionsPrefix() or ""
+        if has_options and prefix == "":
+            prefix = f"cufem_pmg_{next(_PMG_PREFIX_COUNTER)}_"
+            pc.setOptionsPrefix(prefix)
         pc.setType(PETSc.PC.Type.MG)
         pc.setMGLevels(n_levels)
         pc.setMGType(mg_type_map[self.mg_type])
@@ -556,16 +579,6 @@ class PMultigrid:
                 if spc.lower() == "jacobi":
                     set_pc_jacobi_fix_diagonal(smoother_pc, False)
 
-        c_pc = (
-            self.coarse_pc_type
-            if self.coarse_pc_type is not None
-            else ("gamg" if self._coarse_mat is not None else "jacobi")
-        )
-        c_ksp = (
-            self.coarse_ksp_type
-            if self.coarse_ksp_type is not None
-            else ("preonly" if c_pc.lower() in ("gamg", "hypre", "lu", "cholesky") else "cg")
-        )
         coarse_ksp = pc.getMGCoarseSolve()
         coarse_ksp.setOperators(self.coarse_mat, self.coarse_mat)
         coarse_ksp.setType(c_ksp)
@@ -587,20 +600,39 @@ class PMultigrid:
         if c_ksp.lower() != "preonly":
             coarse_ksp.setTolerances(rtol=self.coarse_rtol, max_it=self.coarse_max_it)
 
-        if self._options_prefix is not None:
-            pc.setOptionsPrefix(self._options_prefix)
-        if self._petsc_options:
-            prefix = pc.getOptionsPrefix() or ""
-            if prefix == "":
-                prefix = f"cufem_pmg_{next(_PMG_PREFIX_COUNTER)}_"
-                pc.setOptionsPrefix(prefix)
-            opts = PETSc.Options()
+        opts = PETSc.Options()
+        pc_type_key = f"{prefix}pc_type"
+        if prefix and pc_type_key in opts and str(opts[pc_type_key]).lower() != "mg":
+            opts[pc_type_key] = "mg"
+
+        if has_options:
+            if c_pc.lower() == "gamg":
+                for key, val in _DEFAULT_GPU_GAMG_OPTIONS.items():
+                    if key in self._petsc_options:
+                        continue
+                    full_key = f"{prefix}{key}"
+                    if full_key in opts:
+                        continue
+                    if full_key not in self._applied_option_keys:
+                        self._applied_option_keys.append(full_key)
+                    opts[full_key] = str(val)
             for key, val in self._petsc_options.items():
+                if key == "pc_type" and str(val).lower() != "mg":
+                    raise ValueError(
+                        f"PMultigrid.configure_pc requires pc_type='mg', got {val!r}."
+                    )
                 full_key = f"{prefix}{key}"
                 if full_key not in self._applied_option_keys:
                     self._applied_option_keys.append(full_key)
                 opts[full_key] = "" if (val is None or val is True) else str(val)
             pc.setFromOptions()
+            for lvl in range(1, n_levels):
+                smoother = pc.getMGSmoother(lvl)
+                smoother.setFromOptions()
+                smoother.getPC().setFromOptions()
+            coarse_ksp = pc.getMGCoarseSolve()
+            coarse_ksp.setFromOptions()
+            coarse_ksp.getPC().setFromOptions()
 
     def attach_to_fieldsplit(
         self,

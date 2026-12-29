@@ -2068,3 +2068,188 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
         assert rel_t < 1e-10, f"TS zero-BC overlap rel_err={rel_t:.3e}"
         """,
     )
+
+
+@pytest.mark.dolfinx
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_mpi_pmultigrid_petsc_options(tmp_path: Path) -> None:
+    """Verify 2-GPU MPI PMultigrid applies mg_levels/mg_coarse petsc_options without clobber."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_pmultigrid_petsc_options",
+        """
+        from __future__ import annotations
+
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+        from petsc4py import PETSc
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions()
+
+        msh = mesh.create_box(
+            comm,
+            [np.array([0.0, 0.0, 0.0]), np.array([4.0, 1.0, 1.0])],
+            [8, 2, 2],
+            mesh.CellType.hexahedron,
+        )
+        fdim = 2
+        msh.topology.create_connectivity(fdim, 3)
+        V1 = fem.functionspace(msh, ("Lagrange", 1, (3,)))
+        V2 = fem.functionspace(msh, ("Lagrange", 2, (3,)))
+        n_owned = int(V2.dofmap.index_map.size_local) * int(V2.dofmap.bs)
+
+        def _elast(V: fem.FunctionSpace) -> ufl.Form:
+            u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+            eps = ufl.sym(ufl.grad(u))
+            sigma = 2.0 * eps + 1.25 * ufl.tr(eps) * ufl.Identity(3)
+            return ufl.inner(sigma, ufl.grad(v)) * ufl.dx
+
+        a1, a2 = _elast(V1), _elast(V2)
+        L2 = (
+            ufl.inner(
+                fem.Constant(msh, np.array([0.0, 0.0, -0.05], dtype=np.float64)),
+                ufl.TestFunction(V2),
+            )
+            * ufl.dx
+        )
+        cf = mesh.locate_entities_boundary(msh, fdim, lambda x: np.isclose(x[0], 0.0))
+        u_zero = np.zeros(3, dtype=np.float64)
+        bcs1 = [fem.dirichletbc(u_zero, fem.locate_dofs_topological(V1, fdim, cf), V1)]
+        bcs2 = [fem.dirichletbc(u_zero, fem.locate_dofs_topological(V2, fdim, cf), V2)]
+
+        rbm = []
+        for k in range(3):
+            fn = fem.Function(V1)
+
+            def _trans(x: np.ndarray, _k: int = k) -> np.ndarray:
+                out = np.zeros((3, x.shape[1]), dtype=np.float64)
+                out[_k] = 1.0
+                return out
+
+            fn.interpolate(_trans)
+            rbm.append(fn)
+        for expr in (
+            lambda x: np.vstack([np.zeros_like(x[0]), -x[2], x[1]]),
+            lambda x: np.vstack([x[2], np.zeros_like(x[0]), -x[0]]),
+            lambda x: np.vstack([-x[1], x[0], np.zeros_like(x[0])]),
+        ):
+            fn = fem.Function(V1)
+            fn.interpolate(expr)
+            rbm.append(fn)
+        for bc in bcs1:
+            dr, _ = bc.dof_indices()
+            for fn in rbm:
+                fn.x.array[dr] = 0.0
+        for fn in rbm:
+            fn.x.scatter_forward()
+
+        u_ref = fem_petsc.LinearProblem(
+            a2,
+            L2,
+            bcs=bcs2,
+            petsc_options={"ksp_type": "cg", "pc_type": "gamg", "ksp_rtol": 1e-12},
+            petsc_options_prefix="ref_pmg_opts_",
+        ).solve()
+
+        prefix = "mpi_pmg_opts_"
+        petsc_opts = PETSc.Options()
+        # Omit pc_type so LinearProblem sets mpi_pmg_opts_pc_type = "jacobi"
+        with cdx.LinearProblem(
+            a2,
+            L2,
+            bcs=bcs2,
+            petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-10, "ksp_atol": 1e-13},
+            petsc_options_prefix=prefix,
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as prob:
+            with cdx.p_multigrid(
+                [a1, a2],
+                [V1, V2],
+                bcs=[bcs1, bcs2],
+                fine_shell=prob.shell,
+                assemble_coarse=True,
+                smoother_pc_type="block_jacobi",
+                coarse_pc_type="gamg",
+                coarse_near_nullspace=rbm,
+                petsc_options={
+                    "mg_levels_ksp_max_it": 3,
+                    "mg_coarse_mg_levels_ksp_max_it": 1,
+                    "mg_coarse_pc_gamg_threshold": 0.03,
+                    "mg_coarse_pc_gamg_coarse_eq_limit": 50,
+                },
+                compile_options=opts,
+                warn_on_spills=False,
+            ) as pmg:
+                pc = prob.ksp.getPC()
+                pmg.configure_pc(pc)
+                # Assertions BEFORE solve
+                assert str(pc.getType()).lower() == "mg"
+                assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
+                    pc.getMGSmoother(1).getTolerances()
+                )
+                assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
+                assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
+
+                u_gpu = prob.solve()
+                # Assertions AFTER solve
+                assert str(pc.getType()).lower() == "mg"
+                assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
+                    pc.getMGSmoother(1).getTolerances()
+                )
+                assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
+                assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
+                assert prob.ksp.getConvergedReason() > 0
+                assert prob.ksp.getIterationNumber() <= 35, prob.ksp.getIterationNumber()
+
+                vdir = tempfile.mkdtemp(prefix="cufem_pmg_view_") if comm.rank == 0 else None
+                vdir = comm.bcast(vdir, root=0)
+                vpath = str(Path(vdir) / "kspview.txt")
+                try:
+                    viewer = PETSc.Viewer().createASCII(vpath, comm=comm)
+                    prob.ksp.view(viewer)
+                    viewer.destroy()
+                    comm.Barrier()
+                    if comm.rank == 0:
+                        vtxt = Path(vpath).read_text()
+                        coarse_idx = vtxt.find("Coarse grid solver -- level 0")
+                        assert coarse_idx >= 0, "Missing coarse GAMG section in ksp.view()"
+                        coarse_txt = vtxt[coarse_idx:]
+                        assert "0.03" in coarse_txt, coarse_txt[:800]
+                        assert "maximum iterations=1" in coarse_txt, coarse_txt[:1500]
+                finally:
+                    comm.Barrier()
+                    if comm.rank == 0 and vdir is not None:
+                        shutil.rmtree(vdir, ignore_errors=True)
+
+            # Confirm pmg.destroy() cleaned up all applied option keys (including GAMG defaults)
+            for k in (
+                f"{prefix}mg_levels_ksp_max_it",
+                f"{prefix}mg_coarse_mg_levels_ksp_max_it",
+                f"{prefix}mg_coarse_pc_gamg_threshold",
+                f"{prefix}mg_coarse_pc_gamg_coarse_eq_limit",
+                f"{prefix}mg_coarse_pc_gamg_process_eq_limit",
+            ):
+                assert k not in petsc_opts, f"Stale PETSc option remained: {k}"
+
+            diff = u_gpu.x.array[:n_owned] - u_ref.x.array[:n_owned]
+            ref = u_ref.x.array[:n_owned]
+            rel_err = np.sqrt(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM)) / max(
+                np.sqrt(comm.allreduce(float(np.dot(ref, ref)), op=MPI.SUM)), 1e-30
+            )
+            assert rel_err < 1e-8, f"PMultigrid petsc_options MPI rel_err={rel_err:.3e}"
+        """,
+    )
