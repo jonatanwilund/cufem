@@ -231,15 +231,9 @@ class TSProblem:
         if coeff_dofmaps:
             for key, dm_arr in coeff_dofmaps.items():
                 coeff_obj = self._resolve_coeff_key(key)
-                dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
-                dm_soa = np.ascontiguousarray(dm_aos.T)
-                b_aos = to_device(dm_aos, device=mesh.device, stream=self._stream)
-                b_soa = to_device(dm_soa, device=mesh.device, stream=self._stream)
-                self._owned_buffers.extend((b_aos, b_soa))
-                self._coeff_dms_by_obj[coeff_obj] = {
-                    DofmapLayout.AOS: b_aos,
-                    DofmapLayout.SOA: b_soa,
-                }
+                dm_pair = mesh.upload_dofmap_pair(dm_arr, stream=self._stream)
+                self._owned_buffers.extend(dm_pair.values())
+                self._coeff_dms_by_obj[coeff_obj] = dm_pair
 
         self.autotune_results: dict[str, TuneResult] = {}
         tune_cache_dir = compile_options.cache_dir if compile_options is not None else None
@@ -460,12 +454,15 @@ class TSProblem:
 
         # BC residual helper kernel (f[bc] = u[bc] - g[bc])
         ctype = "float" if scalar_type == "float32" else "double"
-        self._bc_res_kernel = compile_cuda_kernel(
-            _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
-            "cufc_apply_snes_bc_residual",
-            device_id=mesh.device_id,
-            block_size=256,
-            warn_on_spills=False,
+        self._bc_res_kernel = mpi_compile_guard(
+            self.comm,
+            lambda: compile_cuda_kernel(
+                _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
+                "cufc_apply_snes_bc_residual",
+                device_id=mesh.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            ),
         )
         n_bc = mesh.num_owned_bc_dofs
         self._bc_res_cfg = (
@@ -1244,8 +1241,10 @@ class TSProblem:
 
     def _jac_scale_by(self, alpha: float) -> None:
         self._jac_scale *= alpha
-        if self._block_jacobi_pc is not None and self._jac_scale != 0.0:
-            self._block_jacobi_pc._inv_scale = 1.0 / self._jac_scale
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc._inv_scale = (
+                1.0 / self._jac_scale if self._jac_scale != 0.0 else 0.0
+            )
         self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
@@ -1254,6 +1253,9 @@ class TSProblem:
         PETSc = _import_petsc()
         validate_cuda_vec(dx_vec)
         validate_cuda_vec(y_vec)
+        if self._jac_scale == 0.0:
+            y_vec.zeroEntries()
+            return
         if self._qdata_dirty:
             self._refresh_qdata()
         if self._use_overlap and self._halo is not None:
@@ -1289,10 +1291,8 @@ class TSProblem:
                         d_dx,
                         d_y,
                     )
-            PETSc.Log.logFlops(self._ijac_flops)
-            return
-        bound = self._get_bound_ijac()
-        if self._halo is not None:
+        elif self._halo is not None:
+            bound = self._get_bound_ijac()
             dx_loc = self._halo.global_to_local(dx_vec)
             y_loc = self._halo.y_local
             hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
@@ -1341,6 +1341,7 @@ class TSProblem:
                         d_y,
                     )
         else:
+            bound = self._get_bound_ijac()
             hu = self._u_jac_vec.getCUDAHandle("r") if self._ijac_u_idx is not None else None
             hud = (
                 self._udot_jac_vec.getCUDAHandle("r") if self._ijac_udot_idx is not None else None

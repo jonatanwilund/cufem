@@ -625,3 +625,99 @@ def test_compact_bc_helpers_and_refresh() -> None:
         prob.snes.solve(None, u_sol)
         assert prob.snes.getConvergedReason() > 0
         u_sol.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_vec_stride_minmax_nan_inf_and_cache_clear() -> None:
+    """Verify NaN/Inf propagation in vec_stride_minmax and clear_kernel_cache() cleanup."""
+    from cufem.cufc.jit import clear_kernel_cache
+    from cufem.petsc import create_cuda_vec, petsc_scalar_type, vec_stride_minmax
+    from cufem.petsc.vec_interop import _STRIDE_MINMAX_KERNELS
+
+    scalar_type = petsc_scalar_type()
+    dtype = np.float32 if scalar_type == "float32" else np.float64
+    rng = np.random.default_rng(7)
+
+    for bs in (1, 4, 9):
+        n_nodes = 513
+        # 1. Single NaN in one component + +-inf in component 0
+        data = rng.standard_normal((n_nodes, bs)).astype(dtype)
+        c_nan = min(1, bs - 1)
+        data[260, c_nan] = dtype(np.nan)
+        if bs > 1:
+            data[3, 0] = dtype(-np.inf)
+            data[511, 0] = dtype(np.inf)
+        vec = create_cuda_vec(n_nodes * bs, block_size=bs)
+        try:
+            vec.setArray(data.ravel())
+            vec.norm()
+            mins, maxs = vec_stride_minmax(vec, block_size=bs)
+            assert np.isnan(mins[c_nan]) and np.isnan(maxs[c_nan])
+            if bs > 1:
+                assert np.isneginf(mins[0]) and np.isposinf(maxs[0])
+            for c in range(bs):
+                if c == c_nan or (bs > 1 and c == 0):
+                    continue
+                np.testing.assert_array_equal(mins[c], np.float64(data[:, c].min()))
+                np.testing.assert_array_equal(maxs[c], np.float64(data[:, c].max()))
+
+            # 2. All-NaN vector must return (NaN, NaN), never (+inf, -inf)
+            all_nan = np.full((n_nodes, bs), np.nan, dtype=dtype)
+            vec.setArray(all_nan.ravel())
+            vec.norm()
+            mins_n, maxs_n = vec_stride_minmax(vec, block_size=bs)
+            assert np.all(np.isnan(mins_n))
+            assert np.all(np.isnan(maxs_n))
+        finally:
+            vec.destroy()
+
+    # 3. clear_kernel_cache() clears _STRIDE_MINMAX_KERNELS and repopulates cleanly
+    assert _STRIDE_MINMAX_KERNELS
+    clear_kernel_cache()
+    assert len(_STRIDE_MINMAX_KERNELS) == 0
+
+    vec_sm = create_cuda_vec(16, block_size=4)
+    try:
+        vec_sm.setArray(np.arange(16, dtype=dtype))
+        vec_sm.norm()
+        mins_s, maxs_s = vec_stride_minmax(vec_sm, block_size=4)
+        np.testing.assert_array_equal(mins_s, [0.0, 1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(maxs_s, [12.0, 13.0, 14.0, 15.0])
+    finally:
+        vec_sm.destroy()
+    matched = [k for (_, st), k in _STRIDE_MINMAX_KERNELS.items() if st == scalar_type]
+    assert matched
+    for ker in matched:
+        assert int(ker.stats.local_size_bytes) == 0
+
+
+@pytest.mark.gpu
+def test_mesh_gpu_set_bcs_bounds_validation() -> None:
+    """Verify MeshGPU.set_bcs() rejects negative, OOB, and non-integer BC indices."""
+    coords, coord_dm = _unit_square_triangles(2, 2)
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
+    n_sc = dof_coords.shape[0]
+    bs = 2
+    n_tot = n_sc * bs
+    valid_bcs = np.array([0, 2, n_tot - 1], dtype=np.int32)
+
+    with MeshGPU(
+        coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=valid_bcs
+    ) as mesh:
+        for bad_bcs in (
+            np.array([-1], dtype=np.int32),
+            np.array([n_tot], dtype=np.int32),
+            np.array([0, n_tot + 5], dtype=np.int64),
+            np.array([0.5], dtype=np.float64),
+        ):
+            with pytest.raises(ValueError):
+                mesh.set_bcs(bad_bcs)
+            # Existing valid BCs must remain intact after failed validation.
+            assert mesh.num_bc_dofs == valid_bcs.size
+            assert mesh._host_bc_dofs is not None
+            np.testing.assert_array_equal(mesh._host_bc_dofs, valid_bcs)
+
+        mesh.set_bcs([])
+        assert mesh.num_bc_dofs == 0
+        assert mesh.d_bc_mask is None

@@ -237,15 +237,9 @@ class BlockSNESProblem:
                     raise TypeError(
                         "BlockSNESProblem coeff_dofmaps must be keyed by ufl.Coefficient objects."
                     )
-                dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
-                dm_soa = np.ascontiguousarray(dm_aos.T)
-                b_aos = to_device(dm_aos, device=self.meshes[0].device, stream=self._stream)
-                b_soa = to_device(dm_soa, device=self.meshes[0].device, stream=self._stream)
-                self._owned_buffers.extend((b_aos, b_soa))
-                self._coeff_dms_by_obj[c_obj] = {
-                    DofmapLayout.AOS: b_aos,
-                    DofmapLayout.SOA: b_soa,
-                }
+                dm_pair = self.meshes[0].upload_dofmap_pair(dm_arr, stream=self._stream)
+                self._owned_buffers.extend(dm_pair.values())
+                self._coeff_dms_by_obj[c_obj] = dm_pair
 
         self._const_table: _ConstantTable | None = None
         self._op_const_bufs: dict[int, Any | None] = {}
@@ -284,12 +278,15 @@ class BlockSNESProblem:
                     self.update_g_bc(i, g_arr, sync=False)
 
         ctype = "float" if scalar_type == "float32" else "double"
-        self._bc_res_kernel = compile_cuda_kernel(
-            _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
-            "cufc_apply_snes_bc_residual",
-            device_id=self.meshes[0].device_id,
-            block_size=256,
-            warn_on_spills=False,
+        self._bc_res_kernel = mpi_compile_guard(
+            self.comm,
+            lambda: compile_cuda_kernel(
+                _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
+                "cufc_apply_snes_bc_residual",
+                device_id=self.meshes[0].device_id,
+                block_size=256,
+                warn_on_spills=False,
+            ),
         )
         self._bc_res_cfgs: list[Any | None] = [
             self._bc_res_kernel.get_launch_config((m.num_owned_bc_dofs + 255) // 256, 256)

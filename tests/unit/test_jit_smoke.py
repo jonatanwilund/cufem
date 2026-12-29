@@ -12,9 +12,11 @@ import ufl
 import cufem
 from cufem.cufc.jit import (
     CompileOptions,
+    clear_kernel_cache,
     compile_cuda_kernel,
     from_device,
     get_device_info,
+    inspect_kernel,
     to_device,
 )
 
@@ -91,6 +93,7 @@ def test_nvrtc_axpy_and_introspection(
     atol: float,
 ) -> None:
     source = AXPY_TEMPLATE.format(scalar=scalar_cpp)
+    clear_kernel_cache()
     opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
 
     compiled = compile_cuda_kernel(source, "axpy_kernel", options=opts, block_size=128)
@@ -177,10 +180,102 @@ def test_py_typed_marker_and_complex_guard() -> None:
         analyze_form(form, complex_mode=True)
 
 
+def test_compute_cache_key_includes_nvrtc_version() -> None:
+    from cufem.cufc.jit.nvrtc_backend import _compute_cache_key
+
+    opts = CompileOptions(use_cache=True)
+    k1 = _compute_cache_key("src", "ker", "90", opts, "1.0.0", nvrtc_version="13.0")
+    k2 = _compute_cache_key("src", "ker", "90", opts, "1.0.0", nvrtc_version="12.4")
+    k3 = _compute_cache_key("src", "ker", "90", opts, "1.0.0", nvrtc_version="13.0")
+    assert k1 != k2
+    assert k1 == k3
+
+
+@pytest.mark.gpu
+def test_jit_cache_contracts(tmp_path: Path) -> None:
+    """Verify block/shmem stats re-inspection, cache_dir isolation, and corrupt cubin fallback."""
+    clear_kernel_cache()
+    source = """
+extern "C" __global__ void
+axpy_flex(int n, double alpha, const double* __restrict__ x, double* __restrict__ y) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        y[idx] = fma(alpha, x[idx], y[idx]);
+    }
+}
+"""
+    dir_a = tmp_path / "cache_a"
+    dir_b = tmp_path / "cache_b"
+    opts_a = CompileOptions(cache_dir=dir_a, use_cache=True)
+    opts_b = CompileOptions(cache_dir=dir_b, use_cache=True)
+
+    # 1. Re-inspect stats when block_size / dynamic_shared_bytes differ on memory-cache hit.
+    c128 = compile_cuda_kernel(source, "axpy_flex", options=opts_a, block_size=128)
+    assert not c128.from_cache
+    c256 = compile_cuda_kernel(
+        source,
+        "axpy_flex",
+        options=opts_a,
+        block_size=256,
+        dynamic_shared_bytes=16384,
+    )
+    assert c256.from_cache
+    expected_stats = inspect_kernel(
+        c256.kernel,
+        "axpy_flex",
+        block_size=256,
+        dynamic_shared_bytes=16384,
+        warn_on_spills=False,
+    )
+    assert c256.stats.block_size == 256
+    assert c256.stats.dynamic_shared_bytes == 16384
+    assert c256.stats.max_active_blocks_per_sm == expected_stats.max_active_blocks_per_sm
+    assert c256.stats.theoretical_occupancy == pytest.approx(expected_stats.theoretical_occupancy)
+
+    # 2. Distinct explicit cache_dir is not bypassed by the in-process memory cache.
+    c_b = compile_cuda_kernel(source, "axpy_flex", options=opts_b, block_size=128)
+    assert not c_b.from_cache
+    cubins_b = list(dir_b.rglob("*.cubin"))
+    assert len(cubins_b) == 1
+    cubin_b = cubins_b[0]
+
+    # 3. Corrupted .cubin triggers fallback recompile and atomic repair on disk.
+    corrupt_bytes = b"not a valid cubin payload"
+    cubin_b.write_bytes(corrupt_bytes)
+    clear_kernel_cache()
+    c_repaired = compile_cuda_kernel(source, "axpy_flex", options=opts_b, block_size=128)
+    assert not c_repaired.from_cache
+    repaired_bytes = cubin_b.read_bytes()
+    assert repaired_bytes != corrupt_bytes
+    assert len(repaired_bytes) > 64
+
+    # Repaired disk artifact is reusable on subsequent cold memory cache load.
+    clear_kernel_cache()
+    c_hit = compile_cuda_kernel(source, "axpy_flex", options=opts_b, block_size=128)
+    assert c_hit.from_cache
+
+    import cuda.core as cc
+
+    dev = cc.Device(0)
+    dev.set_current()
+    stream = dev.create_stream()
+    n = 512
+    x = np.linspace(-1.0, 1.0, n, dtype=np.float64)
+    y = np.ones(n, dtype=np.float64)
+    d_x = to_device(x, device=dev, stream=stream)
+    d_y = to_device(y, device=dev, stream=stream)
+    try:
+        c_hit.launch(stream, (n + 127) // 128, 128, np.int32(n), np.float64(3.0), d_x, d_y)
+        actual = from_device(d_y, (n,), np.float64, stream=stream)
+    finally:
+        d_x.close()
+        d_y.close()
+        stream.close()
+    np.testing.assert_allclose(actual, 3.0 * x + y, rtol=1e-13, atol=1e-13)
+
+
 @pytest.mark.gpu
 def test_in_process_kernel_cache_and_clear(tmp_path: Path) -> None:
-    from cufem.cufc.jit import clear_kernel_cache
-
     clear_kernel_cache()
     source = AXPY_TEMPLATE.format(scalar="double")
     opts = CompileOptions(cache_dir=tmp_path, use_cache=True)

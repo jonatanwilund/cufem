@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,15 +19,26 @@ import numpy.typing as npt
 
 from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core, inspect_kernel
 
-_KERNEL_MEMORY_CACHE: dict[tuple[str, int], CompiledKernel] = {}
-_CUBIN_BYTES_CACHE: dict[tuple[str, str], bytes] = {}
+_KERNEL_MEMORY_CACHE: dict[tuple[str, int, str], CompiledKernel] = {}
+_CUBIN_BYTES_CACHE: dict[tuple[str, str, str], bytes] = {}
+_PRELOADED_CUBIN_BYTES: dict[tuple[str, str], bytes] = {}
 _ACTIVE_CUBIN_RECORDERS: list[dict[tuple[str, str], bytes]] = []
+_CACHE_CLEAR_HOOKS: list[Callable[[], None]] = []
+_NVRTC_VERSION_CACHE: str | None = None
+
+
+def register_kernel_cache_clear_hook(hook: Callable[[], None]) -> None:
+    """Register an external cache-clearing callback invoked by ``clear_kernel_cache()``."""
+    _CACHE_CLEAR_HOOKS.append(hook)
 
 
 def clear_kernel_cache() -> None:
-    """Clear the in-process JIT kernel and cubin-byte caches."""
+    """Clear the in-process JIT kernel, cubin-byte, and registered helper caches."""
     _KERNEL_MEMORY_CACHE.clear()
     _CUBIN_BYTES_CACHE.clear()
+    _PRELOADED_CUBIN_BYTES.clear()
+    for hook in _CACHE_CLEAR_HOOKS:
+        hook()
 
 
 @contextmanager
@@ -43,7 +54,7 @@ def record_compiled_cubins() -> Iterator[dict[tuple[str, str], bytes]]:
 
 def preload_cubin_cache(entries: Mapping[tuple[str, str], bytes]) -> None:
     """Pre-populate the in-memory cubin cache (e.g., from an MPI rank-0 broadcast)."""
-    _CUBIN_BYTES_CACHE.update(entries)
+    _PRELOADED_CUBIN_BYTES.update(entries)
 
 
 def _record_cubin(key: tuple[str, str], raw: bytes) -> None:
@@ -124,18 +135,44 @@ class CompiledKernel:
         cc.launch(stream, config, self.kernel, *args)
 
 
+def _get_nvrtc_version() -> str:
+    global _NVRTC_VERSION_CACHE
+    if _NVRTC_VERSION_CACHE is not None:
+        return _NVRTC_VERSION_CACHE
+    ver = "unknown"
+    try:
+        from cuda.bindings import nvrtc as _nvrtc
+
+        err, major, minor = _nvrtc.nvrtcVersion()
+        if int(err) == 0:
+            ver = f"{int(major)}.{int(minor)}"
+    except Exception:
+        try:
+            from cuda.bindings import driver as _cudrv
+
+            err, drv_ver = _cudrv.cuDriverGetVersion()
+            if int(err) == 0:
+                ver = f"driver-{int(drv_ver)}"
+        except Exception:
+            pass
+    _NVRTC_VERSION_CACHE = ver
+    return ver
+
+
 def _compute_cache_key(
     source: str,
     kernel_name: str,
     arch: str,
     options: CompileOptions,
     cuda_core_version: str,
+    nvrtc_version: str = "unknown",
 ) -> str:
     payload = {
         "source": source,
         "kernel_name": kernel_name,
         "arch": arch,
         "cuda_core_version": cuda_core_version,
+        "nvrtc_version": nvrtc_version,
         "options": {
             k: str(v) if isinstance(v, Path) else v
             for k, v in asdict(options).items()
@@ -181,25 +218,47 @@ def compile_cuda_kernel(
     arch = str(dev.arch)
     cuda_core_version = str(getattr(cc, "__version__", "unknown"))
 
-    cache_key = _compute_cache_key(source, kernel_name, arch, opts, cuda_core_version)
+    cache_key = _compute_cache_key(
+        source, kernel_name, arch, opts, cuda_core_version, _get_nvrtc_version()
+    )
     cache_root = opts.cache_dir if opts.cache_dir is not None else default_cache_dir()
+    cache_root_key = str(cache_root.resolve())
     cubin_path = cache_root / f"sm_{arch}" / f"{kernel_name}_{cache_key[:16]}.cubin"
 
     compile_log = ""
     from_cache = False
 
-    mem_key = (cache_key, device_id)
+    mem_key = (cache_key, device_id, cache_root_key)
     cubin_key = (cache_key, arch)
+    local_cubin_key = (cache_key, arch, cache_root_key)
     if opts.use_cache and mem_key in _KERNEL_MEMORY_CACHE:
         cached = _KERNEL_MEMORY_CACHE[mem_key]
-        if _ACTIVE_CUBIN_RECORDERS and cubin_key in _CUBIN_BYTES_CACHE:
-            _record_cubin(cubin_key, _CUBIN_BYTES_CACHE[cubin_key])
-        if warn_on_spills and cached.stats.has_register_spills:
-            warnings.warn(
-                f"Kernel '{cached.name}' spills {cached.stats.local_size_bytes} bytes/thread "
-                "to local memory (DRAM/L1). Consider lowering register pressure.",
-                RuntimeWarning,
-                stacklevel=2,
+        if _ACTIVE_CUBIN_RECORDERS:
+            rec_bytes = _CUBIN_BYTES_CACHE.get(local_cubin_key) or _PRELOADED_CUBIN_BYTES.get(
+                cubin_key
+            )
+            if rec_bytes is not None:
+                _record_cubin(cubin_key, rec_bytes)
+        if (
+            cached.stats.block_size == block_size
+            and cached.stats.dynamic_shared_bytes == dynamic_shared_bytes
+        ):
+            stats = cached.stats
+            if warn_on_spills and stats.has_register_spills:
+                warnings.warn(
+                    f"Kernel '{cached.name}' spills {stats.local_size_bytes} bytes/thread "
+                    "to local memory (DRAM/L1). Consider lowering register pressure.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            stats = inspect_kernel(
+                cached.kernel,
+                cached.name,
+                block_size=block_size,
+                dynamic_shared_bytes=dynamic_shared_bytes,
+                device_id=device_id,
+                warn_on_spills=warn_on_spills,
             )
         return CompiledKernel(
             name=cached.name,
@@ -207,25 +266,35 @@ def compile_cuda_kernel(
             arch=cached.arch,
             module=cached.module,
             kernel=cached.kernel,
-            stats=cached.stats,
+            stats=stats,
             compile_log=cached.compile_log,
             from_cache=True,
             cache_key=cached.cache_key,
         )
 
-    if opts.use_cache and cubin_key in _CUBIN_BYTES_CACHE:
-        raw_cubin = _CUBIN_BYTES_CACHE[cubin_key]
-        module = cc.ObjectCode.from_cubin(raw_cubin)
-        _record_cubin(cubin_key, raw_cubin)
-        from_cache = True
-    elif opts.use_cache and cubin_path.is_file():
-        raw_cubin = cubin_path.read_bytes()
-        if opts.use_cache:
-            _CUBIN_BYTES_CACHE[cubin_key] = raw_cubin
-        _record_cubin(cubin_key, raw_cubin)
-        module = cc.ObjectCode.from_cubin(raw_cubin)
-        from_cache = True
-    else:
+    module: Any = None
+    kernel: Any = None
+    if opts.use_cache:
+        raw_mem = _CUBIN_BYTES_CACHE.get(local_cubin_key) or _PRELOADED_CUBIN_BYTES.get(cubin_key)
+        if raw_mem is not None:
+            module = cc.ObjectCode.from_cubin(raw_mem)
+            kernel = module.get_kernel(kernel_name)
+            _record_cubin(cubin_key, raw_mem)
+            from_cache = True
+        elif cubin_path.is_file():
+            try:
+                raw_cubin = cubin_path.read_bytes()
+                module = cc.ObjectCode.from_cubin(raw_cubin)
+                kernel = module.get_kernel(kernel_name)
+                _CUBIN_BYTES_CACHE[local_cubin_key] = raw_cubin
+                _record_cubin(cubin_key, raw_cubin)
+                from_cache = True
+            except Exception:
+                module = None
+                kernel = None
+                from_cache = False
+
+    if kernel is None:
         prog_kwargs: dict[str, Any] = {
             "arch": f"sm_{arch}",
             "std": opts.std,
@@ -257,12 +326,12 @@ def compile_cuda_kernel(
 
         compile_log = log_buf.getvalue()
         raw_cubin = bytes(module.code)
+        kernel = module.get_kernel(kernel_name)
         if opts.use_cache:
-            _CUBIN_BYTES_CACHE[cubin_key] = raw_cubin
+            _CUBIN_BYTES_CACHE[local_cubin_key] = raw_cubin
             _write_bytes_atomic(cubin_path, raw_cubin)
         _record_cubin(cubin_key, raw_cubin)
 
-    kernel = module.get_kernel(kernel_name)
     stats = inspect_kernel(
         kernel,
         kernel_name,

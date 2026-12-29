@@ -232,7 +232,10 @@ class HaloExchange:
                 PETSc.ScatterMode.REVERSE,
             )
             recv_arr = self._y_halo_accum.getArray(readonly=True)
-            recv_owned = np.flatnonzero(recv_arr != 0.0).astype(np.int32)
+            try:
+                recv_owned = np.flatnonzero(recv_arr != 0.0).astype(np.int32)
+            finally:
+                del recv_arr
             self._y_halo_accum.zeroEntries()
             self._y_ghost.zeroEntries()
 
@@ -419,6 +422,8 @@ class HaloExchange:
         (err,) = cudrv.cuStreamWaitEvent(cstream_h, self._ev_in, 0)
         _check_cu(err, "cuStreamWaitEvent(compute, ev_in)")
         held_reads: list[tuple[Any, Any]] = []
+        bnd_dirty = False
+        halo_accum_dirty = False
         hy_g = y_global.getCUDAHandle(y_mode)
         try:
             hx_g_ptr: int | None = None
@@ -499,6 +504,7 @@ class HaloExchange:
                 # 4. Launch tiny boundary-cell kernel on high-priority stream (preempts interior!)
                 hy_loc = self._y_bnd_local.getCUDAHandle("rw")
                 try:
+                    bnd_dirty = True
                     bound_bnd.launch(
                         self._bnd_stream,
                         x_ptr=x_loc_ptr,
@@ -535,6 +541,7 @@ class HaloExchange:
             _check_cu(err, "cuEventRecord(ev_bnd)")
             (err,) = cudrv.cuStreamWaitEvent(stream_h, self._ev_bnd, 0)
             _check_cu(err, "cuStreamWaitEvent(stream, ev_bnd)")
+            halo_accum_dirty = True
             self._ghost_scatter.scatter(
                 self._y_ghost,
                 self._y_halo_accum,
@@ -560,6 +567,7 @@ class HaloExchange:
                     )
                 finally:
                     self._y_bnd_local.restoreCUDAHandle(hy_loc, "rw")
+            bnd_dirty = False
             if self._add_recv_cfg is not None:
                 assert self._add_zero_ker is not None
                 hy_acc = self._y_halo_accum.getCUDAHandle("rw")
@@ -575,6 +583,22 @@ class HaloExchange:
                     )
                 finally:
                     self._y_halo_accum.restoreCUDAHandle(hy_acc, "rw")
+            halo_accum_dirty = False
+        except BaseException:
+            if bnd_dirty:
+                try:
+                    self._bnd_stream.sync()
+                    self.stream.sync()
+                    self._y_bnd_local.zeroEntries()
+                except Exception:
+                    pass
+            if halo_accum_dirty:
+                try:
+                    self.stream.sync()
+                    self._y_halo_accum.zeroEntries()
+                except Exception:
+                    pass
+            raise
         finally:
             for vec_r, h_r in reversed(held_reads):
                 vec_r.restoreCUDAHandle(h_r, "r")
@@ -614,6 +638,11 @@ class HaloExchange:
     def destroy(self) -> None:
         if self._destroyed:
             return
+        self.mesh.device.set_current()
+        for s in (self.stream, self.compute_stream, self._bnd_stream):
+            if s is not None:
+                s.sync()
+        destroy_errors: list[str] = []
         if self._ghost_scatter is not None:
             self._ghost_scatter.destroy()
             self._ghost_scatter = None
@@ -633,14 +662,20 @@ class HaloExchange:
         for ev_attr in ("_ev_in", "_ev_int", "_ev_fwd", "_ev_bnd"):
             raw_ev = getattr(self, ev_attr)
             if raw_ev is not None:
-                self._cudrv.cuEventDestroy(raw_ev)
+                (err,) = self._cudrv.cuEventDestroy(raw_ev)
+                if int(err) != 0:
+                    destroy_errors.append(f"cuEventDestroy({ev_attr}) failed: {err}")
                 setattr(self, ev_attr, None)
         if self._raw_bnd_stream is not None:
-            self._cudrv.cuStreamDestroy(self._raw_bnd_stream)
+            (err,) = self._cudrv.cuStreamDestroy(self._raw_bnd_stream)
+            if int(err) != 0:
+                destroy_errors.append(f"cuStreamDestroy(bnd) failed: {err}")
             self._raw_bnd_stream = None
             self._bnd_stream = None
         if self._raw_compute_stream is not None:
-            self._cudrv.cuStreamDestroy(self._raw_compute_stream)
+            (err,) = self._cudrv.cuStreamDestroy(self._raw_compute_stream)
+            if int(err) != 0:
+                destroy_errors.append(f"cuStreamDestroy(compute) failed: {err}")
             self._raw_compute_stream = None
             self.compute_stream = None
         self.scatter.destroy()
@@ -648,3 +683,5 @@ class HaloExchange:
         self.x_local.destroy()
         self.y_local.destroy()
         self._destroyed = True
+        if destroy_errors:
+            raise RuntimeError("; ".join(destroy_errors))

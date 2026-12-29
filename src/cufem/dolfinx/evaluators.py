@@ -12,7 +12,6 @@ import ufl
 
 from cufem.cufc.jit.introspection import _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, from_device, to_device
-from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.dolfinx.forms import (
     ExtractedFormData,
     extract_form_data,
@@ -223,15 +222,11 @@ class _CompiledFormBase:
                     self._owned_bufs.append(buf)
                     self._d_coeff_bufs[red_idx] = buf
                 if c_obj in info.coeff_dofmaps:
-                    dm_aos = np.ascontiguousarray(info.coeff_dofmaps[c_obj], dtype=np.int32)
-                    dm_soa = np.ascontiguousarray(dm_aos.T)
-                    b_aos = to_device(dm_aos, device=self.mesh_gpu.device, stream=self._stream)
-                    b_soa = to_device(dm_soa, device=self.mesh_gpu.device, stream=self._stream)
-                    self._owned_bufs.extend((b_aos, b_soa))
-                    self._d_coeff_dofmaps[red_idx] = {
-                        DofmapLayout.AOS: b_aos,
-                        DofmapLayout.SOA: b_soa,
-                    }
+                    dm_pair = self.mesh_gpu.upload_dofmap_pair(
+                        info.coeff_dofmaps[c_obj], stream=self._stream
+                    )
+                    self._owned_bufs.extend(dm_pair.values())
+                    self._d_coeff_dofmaps[red_idx] = dm_pair
 
             self._const_objs: tuple[Any, ...] = tuple(self.op.form_spec.constants)
             self._const_set: set[Any] = set(self._const_objs)

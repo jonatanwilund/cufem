@@ -326,15 +326,9 @@ class MatShell:
         """Upload custom per-coefficient DOF maps (e.g., DG0 coefficients on a CG2 space)."""
         for key, dm_arr in coeff_dofmaps.items():
             c_obj = self._resolve_coeff_key(key)
-            dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
-            dm_soa = np.ascontiguousarray(dm_aos.T)
-            buf_aos = to_device(dm_aos, device=self.mesh.device, stream=self._stream)
-            buf_soa = to_device(dm_soa, device=self.mesh.device, stream=self._stream)
-            self._owned_buffers.extend([buf_aos, buf_soa])
-            self._coeff_dms_by_obj[c_obj] = {
-                DofmapLayout.AOS: buf_aos,
-                DofmapLayout.SOA: buf_soa,
-            }
+            dm_pair = self.mesh.upload_dofmap_pair(dm_arr, stream=self._stream)
+            self._owned_buffers.extend(dm_pair.values())
+            self._coeff_dms_by_obj[c_obj] = dm_pair
         self._action_coeff_dms = self._bind_coeff_dms_for_op(self.action_op)
         if self.diagonal_op is not None:
             self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
@@ -684,14 +678,17 @@ class MatShell:
         PETSc = _import_petsc()
         validate_cuda_vec(d)
         if self.diagonal_op is None:
-            self.diagonal_op = compile_form(
-                self.form,
-                mode="diagonal",
-                scalar_type=self.scalar_type,
-                device_id=self.mesh.device_id,
-                max_regs_32bit=self._max_regs_32bit,
-                compile_options=self._compile_options,
-                warn_on_spills=self._warn_on_spills,
+            self.diagonal_op = mpi_compile_guard(
+                self.comm,
+                lambda: compile_form(
+                    self.form,
+                    mode="diagonal",
+                    scalar_type=self.scalar_type,
+                    device_id=self.mesh.device_id,
+                    max_regs_32bit=self._max_regs_32bit,
+                    compile_options=self._compile_options,
+                    warn_on_spills=self._warn_on_spills,
+                ),
             )
             if self._const_table is not None:
                 self._diag_constants_buffer = self._const_table.register_operator(self.diagonal_op)
@@ -751,19 +748,25 @@ class MatShell:
         if self._extract_bc_kernel is None or self._rhs_lift_kernel is None:
             ctype = "float" if self.scalar_type == "float32" else "double"
             src = _BC_LIFT_HELPERS.format(ctype=ctype)
-            self._extract_bc_kernel = compile_cuda_kernel(
-                src,
-                "cufc_extract_bc_only",
-                device_id=self.mesh.device_id,
-                block_size=256,
-                warn_on_spills=False,
+            self._extract_bc_kernel = mpi_compile_guard(
+                self.comm,
+                lambda: compile_cuda_kernel(
+                    src,
+                    "cufc_extract_bc_only",
+                    device_id=self.mesh.device_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
             )
-            self._rhs_lift_kernel = compile_cuda_kernel(
-                src,
-                "cufc_apply_rhs_bc_lift",
-                device_id=self.mesh.device_id,
-                block_size=256,
-                warn_on_spills=False,
+            self._rhs_lift_kernel = mpi_compile_guard(
+                self.comm,
+                lambda: compile_cuda_kernel(
+                    src,
+                    "cufc_apply_rhs_bc_lift",
+                    device_id=self.mesh.device_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                ),
             )
 
     def _lift_rhs_with_device_g(self, b: Any, d_g: Any) -> None:

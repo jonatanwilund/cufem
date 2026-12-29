@@ -274,15 +274,9 @@ class SNESProblem:
         if coeff_dofmaps:
             for key, dm_arr in coeff_dofmaps.items():
                 _, c_obj = self._resolve_coeff_key(key)
-                dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
-                dm_soa = np.ascontiguousarray(dm_aos.T)
-                b_aos = to_device(dm_aos, device=mesh.device, stream=self._stream)
-                b_soa = to_device(dm_soa, device=mesh.device, stream=self._stream)
-                self._owned_buffers.extend((b_aos, b_soa))
-                self._orig_coeff_dms_by_obj[c_obj] = {
-                    DofmapLayout.AOS: b_aos,
-                    DofmapLayout.SOA: b_soa,
-                }
+                dm_pair = mesh.upload_dofmap_pair(dm_arr, stream=self._stream)
+                self._owned_buffers.extend(dm_pair.values())
+                self._orig_coeff_dms_by_obj[c_obj] = dm_pair
             for op, target in (
                 (self.residual_op, self._res_coeff_dms),
                 (self.jac_action_op, self._jac_coeff_dms),
@@ -331,12 +325,15 @@ class SNESProblem:
 
         # BC residual helper kernel
         ctype = "float" if scalar_type == "float32" else "double"
-        self._bc_res_kernel = compile_cuda_kernel(
-            _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
-            "cufc_apply_snes_bc_residual",
-            device_id=mesh.device_id,
-            block_size=256,
-            warn_on_spills=False,
+        self._bc_res_kernel = mpi_compile_guard(
+            self.comm,
+            lambda: compile_cuda_kernel(
+                _SNES_BC_RESIDUAL_KERNEL.format(ctype=ctype),
+                "cufc_apply_snes_bc_residual",
+                device_id=mesh.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            ),
         )
 
         # Build PETSc Jacobian MATPYTHON (VECCUDA)

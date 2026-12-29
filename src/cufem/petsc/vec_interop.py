@@ -15,6 +15,7 @@ from cufem.cufc.jit.nvrtc_backend import (
     compile_cuda_kernel,
     preload_cubin_cache,
     record_compiled_cubins,
+    register_kernel_cache_clear_hook,
 )
 
 AccessMode = Literal["r", "w", "rw"]
@@ -23,6 +24,7 @@ _PETSC_MOD: Any | None = None
 _PETSC_SCALAR_TYPE: ScalarTypeName | None = None
 _PETSC_SCALAR_ITEMSIZE: int | None = None
 _STRIDE_MINMAX_KERNELS: dict[tuple[int, ScalarTypeName], Any] = {}
+register_kernel_cache_clear_hook(_STRIDE_MINMAX_KERNELS.clear)
 
 
 def _import_petsc() -> Any:
@@ -307,6 +309,11 @@ def _generate_stride_minmax_source(scalar_type: ScalarTypeName) -> str:
         if scalar_type == "float32"
         else "__longlong_as_double(0xfff0000000000000LL)"
     )
+    quiet_nan = (
+        "__int_as_float(0x7fc00000)"
+        if scalar_type == "float32"
+        else "__longlong_as_double(0x7ff8000000000000LL)"
+    )
     return f"""
 template <int BS>
 __device__ __forceinline__ void _cufc_reduce_fixed_bs(
@@ -322,9 +329,11 @@ __device__ __forceinline__ void _cufc_reduce_fixed_bs(
     const int stride = gridDim.x * blockDim.x;
     const {ctype} pinf = {pos_inf};
     const {ctype} ninf = {neg_inf};
+    const {ctype} qnan = {quiet_nan};
 
     {ctype} tmin[BS];
     {ctype} tmax[BS];
+    unsigned int nan_mask = 0u;
     #pragma unroll
     for (int c = 0; c < BS; ++c) {{
         tmin[c] = pinf;
@@ -336,6 +345,7 @@ __device__ __forceinline__ void _cufc_reduce_fixed_bs(
         #pragma unroll
         for (int c = 0; c < BS; ++c) {{
             const {ctype} val = x[base + c];
+            if (val != val) nan_mask |= (1u << c);
             if (val < tmin[c]) tmin[c] = val;
             if (val > tmax[c]) tmax[c] = val;
         }}
@@ -343,15 +353,16 @@ __device__ __forceinline__ void _cufc_reduce_fixed_bs(
 
     #pragma unroll
     for (int c = 0; c < BS; ++c) {{
-        s_min[tid] = tmin[c];
-        s_max[tid] = tmax[c];
+        const bool is_nan = (nan_mask & (1u << c)) != 0u;
+        s_min[tid] = is_nan ? qnan : tmin[c];
+        s_max[tid] = is_nan ? qnan : tmax[c];
         __syncthreads();
         for (int off = 128; off > 0; off >>= 1) {{
             if (tid < off) {{
                 const {ctype} vmin = s_min[tid + off];
                 const {ctype} vmax = s_max[tid + off];
-                if (vmin < s_min[tid]) s_min[tid] = vmin;
-                if (vmax > s_max[tid]) s_max[tid] = vmax;
+                if (vmin != vmin || vmin < s_min[tid]) s_min[tid] = vmin;
+                if (vmax != vmax || vmax > s_max[tid]) s_max[tid] = vmax;
             }}
             __syncthreads();
         }}
@@ -390,24 +401,27 @@ cufc_vec_stride_minmax(
     const int stride = gridDim.x * blockDim.x;
     const {ctype} pinf = {pos_inf};
     const {ctype} ninf = {neg_inf};
+    const {ctype} qnan = {quiet_nan};
 
     for (int c = 0; c < bs; ++c) {{
         {ctype} tmin = pinf;
         {ctype} tmax = ninf;
+        bool has_nan = false;
         for (int node = blockIdx.x * blockDim.x + tid; node < n_nodes; node += stride) {{
             const {ctype} val = x[static_cast<long long>(node) * bs + c];
+            if (val != val) has_nan = true;
             if (val < tmin) tmin = val;
             if (val > tmax) tmax = val;
         }}
-        s_min[tid] = tmin;
-        s_max[tid] = tmax;
+        s_min[tid] = has_nan ? qnan : tmin;
+        s_max[tid] = has_nan ? qnan : tmax;
         __syncthreads();
         for (int off = 128; off > 0; off >>= 1) {{
             if (tid < off) {{
                 const {ctype} vmin = s_min[tid + off];
                 const {ctype} vmax = s_max[tid + off];
-                if (vmin < s_min[tid]) s_min[tid] = vmin;
-                if (vmax > s_max[tid]) s_max[tid] = vmax;
+                if (vmin != vmin || vmin < s_min[tid]) s_min[tid] = vmin;
+                if (vmax != vmax || vmax > s_max[tid]) s_max[tid] = vmax;
             }}
             __syncthreads();
         }}
@@ -517,9 +531,15 @@ def vec_stride_minmax(
         from mpi4py import MPI
 
         mpi_comm = comm.tompi4py() if hasattr(comm, "tompi4py") else comm
-        global_mins = np.empty(bs, dtype=np.float64)
-        global_maxs = np.empty(bs, dtype=np.float64)
-        mpi_comm.Allreduce(local_mins, global_mins, op=MPI.MIN)
-        mpi_comm.Allreduce(local_maxs, global_maxs, op=MPI.MAX)
+        nan_mask = np.isnan(local_mins) | np.isnan(local_maxs)
+        send = np.empty(3 * bs, dtype=np.float64)
+        send[:bs] = np.where(nan_mask, np.inf, local_mins)
+        send[bs : 2 * bs] = np.where(nan_mask, np.inf, -local_maxs)
+        send[2 * bs :] = np.where(nan_mask, 0.0, 1.0)
+        recv = np.empty(3 * bs, dtype=np.float64)
+        mpi_comm.Allreduce(send, recv, op=MPI.MIN)
+        any_nan = recv[2 * bs :] == 0.0
+        global_mins = np.where(any_nan, np.nan, recv[:bs])
+        global_maxs = np.where(any_nan, np.nan, -recv[bs : 2 * bs])
         return global_mins, global_maxs
     return local_mins, local_maxs

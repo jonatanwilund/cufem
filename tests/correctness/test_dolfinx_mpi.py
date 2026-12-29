@@ -1371,3 +1371,677 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
         assert rel_t < 1e-10, f"TS BDF2 overlap (qdata=True) rel_err={rel_t:.3e}"
         """,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
+    """2-rank cross-space DG0/Q1 coeff_dofmaps with GhostMode.shared_facet across all wrappers."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_cross_space_shared_facet",
+        """
+        from __future__ import annotations
+
+        import basix.ufl
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+        from petsc4py import PETSc
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions()
+
+        msh = mesh.create_unit_square(
+            comm,
+            8,
+            8,
+            mesh.CellType.quadrilateral,
+            ghost_mode=mesh.GhostMode.shared_facet,
+        )
+        tdim = msh.topology.dim
+        fdim = tdim - 1
+        msh.topology.create_connectivity(fdim, tdim)
+        n_ghost_cells = int(msh.topology.index_map(tdim).num_ghosts)
+        assert comm.allreduce(n_ghost_cells, op=MPI.SUM) > 0
+
+        V2 = fem.functionspace(msh, ("Lagrange", 2))
+        V1 = fem.functionspace(msh, ("Lagrange", 1))
+        DG0 = fem.functionspace(msh, ("DG", 0))
+        n2 = int(V2.dofmap.index_map.size_local)
+        n1 = int(V1.dofmap.index_map.size_local)
+
+        bdry = mesh.locate_entities_boundary(
+            msh,
+            fdim,
+            lambda x: np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0),
+        )
+        bc_dofs_2 = fem.locate_dofs_topological(V2, fdim, bdry)
+        bc_dofs_1 = fem.locate_dofs_topological(V1, fdim, bdry)
+        bcs_2 = [fem.dirichletbc(np.float64(0.0), bc_dofs_2, V2)]
+
+        kappa = fem.Function(DG0)
+        kappa.interpolate(lambda x: 1.5 + 0.7 * x[0] + 0.4 * x[1])
+        kappa.x.scatter_forward()
+
+        beta = fem.Function(V1)
+        beta.interpolate(lambda x: 0.3 + 0.5 * x[0] - 0.2 * x[1])
+        beta.x.scatter_forward()
+
+        def _rel_err(a_own: np.ndarray, b_own: np.ndarray) -> float:
+            d = a_own - b_own
+            num = np.sqrt(comm.allreduce(float(np.dot(d, d)), op=MPI.SUM))
+            den = max(np.sqrt(comm.allreduce(float(np.dot(b_own, b_own)), op=MPI.SUM)), 1e-30)
+            return float(num / den)
+
+        # Bilinear form with dx + dS so extracted coeff_dofmaps contain ghost cells
+        u2, v2 = ufl.TrialFunction(V2), ufl.TestFunction(V2)
+        u1, v1 = ufl.TrialFunction(V1), ufl.TestFunction(V1)
+        a = (
+            kappa * ufl.inner(ufl.grad(u2), ufl.grad(v2)) + (1.0 + beta) * u2 * v2
+        ) * ufl.dx + 0.1 * ufl.avg(kappa) * ufl.jump(u2) * ufl.jump(v2) * ufl.dS
+        x_coord = ufl.SpatialCoordinate(msh)
+        f_expr = 1.0 + ufl.sin(np.pi * x_coord[0]) * ufl.cos(np.pi * x_coord[1])
+        L = (
+            kappa * f_expr * v2 + beta * v2
+        ) * ufl.dx + 0.05 * ufl.avg(kappa) * ufl.avg(v2) * ufl.dS
+
+        rng = np.random.default_rng(100 + comm.rank)
+        x2_arr = rng.standard_normal(n2)
+        x1_arr = rng.standard_normal(n1)
+
+        # 1. MatShell
+        A_ref = fem_petsc.assemble_matrix(fem.form(a), bcs=bcs_2)
+        A_ref.assemble()
+        x_ref = A_ref.createVecRight()
+        y_ref = A_ref.createVecLeft()
+        x_ref.setArray(x2_arr)
+        A_ref.mult(x_ref, y_ref)
+        with cdx.mat_shell(a, bcs=bcs_2, compile_options=opts, warn_on_spills=False) as sh:
+            x_g, y_g = sh.create_vecs()
+            x_g.setArray(x2_arr)
+            sh.mat.mult(x_g, y_g)
+            assert _rel_err(y_g.getArray(readonly=True), y_ref.getArray(readonly=True)) < 1e-10
+            x_g.destroy()
+            y_g.destroy()
+
+        # 2. CompiledVector (evaluators.py)
+        b_ref = fem_petsc.assemble_vector(fem.form(L))
+        b_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        b_ref.ghostUpdate(addv=PETSc.InsertMode.INSERT_VALUES, mode=PETSc.ScatterMode.FORWARD)
+        with cdx.CompiledVector(L, compile_options=opts, warn_on_spills=False) as cv:
+            b_cv = cv.create_vec()
+            cv.assemble(b_cv)
+            assert _rel_err(b_cv.getArray(readonly=True), b_ref.getArray(readonly=True)) < 1e-10
+            b_cv.destroy()
+
+        # 3. LinearProblem (dolfinx/solvers.py:_upload_op_bindings)
+        uh_lp = fem.Function(V2)
+        with cdx.LinearProblem(
+            a,
+            L,
+            bcs=bcs_2,
+            u=uh_lp,
+            petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-12},
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as lp:
+            lp.solve()
+            assert lp.ksp.getConvergedReason() > 0
+        b_ref_lp = fem_petsc.assemble_vector(fem.form(L))
+        fem_petsc.apply_lifting(b_ref_lp, [fem.form(a)], [bcs_2])
+        b_ref_lp.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        fem_petsc.set_bc(b_ref_lp, bcs_2)
+        ksp_ref = PETSc.KSP().create(comm)
+        ksp_ref.setOperators(A_ref)
+        ksp_ref.setType("cg")
+        ksp_ref.getPC().setType("jacobi")
+        ksp_ref.setTolerances(rtol=1e-12)
+        sol_ref = A_ref.createVecLeft()
+        ksp_ref.solve(b_ref_lp, sol_ref)
+        assert _rel_err(uh_lp.x.array[:n2], sol_ref.getArray(readonly=True)) < 1e-10
+        ksp_ref.destroy()
+        sol_ref.destroy()
+        b_ref_lp.destroy()
+        b_ref.destroy()
+        x_ref.destroy()
+        y_ref.destroy()
+        A_ref.destroy()
+
+        # 4. SNESProblem (residual + Jacobian mult)
+        uh_s = fem.Function(V2)
+        uh_s.interpolate(lambda x: np.sin(np.pi * x[0]) * np.sin(np.pi * x[1]))
+        uh_s.x.scatter_forward()
+        F_s = (
+            kappa * (1.0 + 0.2 * uh_s * uh_s) * ufl.inner(ufl.grad(uh_s), ufl.grad(v2))
+            + beta * uh_s * v2
+            - f_expr * v2
+        ) * ufl.dx + 0.1 * ufl.avg(kappa) * ufl.jump(uh_s) * ufl.jump(v2) * ufl.dS
+        J_s = ufl.derivative(F_s, uh_s, u2)
+        r_s_ref = fem_petsc.assemble_vector(fem.form(F_s))
+        r_s_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        fem_petsc.set_bc(r_s_ref, bcs_2, uh_s.x.petsc_vec, alpha=-1.0)
+        J_s_ref = fem_petsc.assemble_matrix(fem.form(J_s), bcs=bcs_2)
+        J_s_ref.assemble()
+        dx_ref = J_s_ref.createVecRight()
+        jy_ref = J_s_ref.createVecLeft()
+        dx_ref.setArray(x2_arr)
+        J_s_ref.mult(dx_ref, jy_ref)
+        with cdx.snes_problem(
+            F_s, uh_s, bcs=bcs_2, compile_options=opts, warn_on_spills=False
+        ) as sp:
+            u_g = sp.create_vec()
+            r_g = sp.create_vec()
+            dx_g = sp.create_vec()
+            jy_g = sp.create_vec()
+            cdx.function_to_cuda_vec(uh_s, u_g)
+            sp._eval_residual(sp.snes, u_g, r_g)
+            assert _rel_err(r_g.getArray(readonly=True), r_s_ref.getArray(readonly=True)) < 1e-10
+            sp._update_jacobian(sp.snes, u_g, sp.jac_mat, sp.jac_mat)
+            dx_g.setArray(x2_arr)
+            sp.jac_mat.mult(dx_g, jy_g)
+            assert _rel_err(jy_g.getArray(readonly=True), jy_ref.getArray(readonly=True)) < 1e-10
+            u_g.destroy()
+            r_g.destroy()
+            dx_g.destroy()
+            jy_g.destroy()
+        r_s_ref.destroy()
+        J_s_ref.destroy()
+        dx_ref.destroy()
+        jy_ref.destroy()
+
+        # 5. TSProblem (IFunction + IJacobian mult with shift=2.5)
+        uh_t = fem.Function(V2)
+        ud_t = fem.Function(V2)
+        uh_t.interpolate(lambda x: 0.4 * np.sin(np.pi * x[0]) * np.sin(np.pi * x[1]))
+        ud_t.interpolate(lambda x: 0.2 * np.cos(np.pi * x[0]) * np.sin(np.pi * x[1]))
+        uh_t.x.scatter_forward()
+        ud_t.x.scatter_forward()
+        shift = 2.5
+        F_t = (
+            ud_t * v2
+            + kappa * ufl.inner(ufl.grad(uh_t), ufl.grad(v2))
+            + beta * uh_t * v2
+        ) * ufl.dx + 0.1 * ufl.avg(kappa) * ufl.jump(uh_t) * ufl.jump(v2) * ufl.dS
+        J_t = ufl.derivative(F_t, uh_t, u2) + (
+            fem.Constant(msh, shift) * ufl.derivative(F_t, ud_t, u2)
+        )
+        r_t_ref = fem_petsc.assemble_vector(fem.form(F_t))
+        r_t_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        fem_petsc.set_bc(r_t_ref, bcs_2, uh_t.x.petsc_vec, alpha=-1.0)
+        J_t_ref = fem_petsc.assemble_matrix(fem.form(J_t), bcs=bcs_2)
+        J_t_ref.assemble()
+        dx_tr = J_t_ref.createVecRight()
+        jy_tr = J_t_ref.createVecLeft()
+        dx_tr.setArray(x2_arr)
+        J_t_ref.mult(dx_tr, jy_tr)
+        with cdx.ts_problem(
+            F_t, uh_t, ud_t, bcs=bcs_2, compile_options=opts, warn_on_spills=False
+        ) as tsp:
+            u_g = tsp.create_vec()
+            ud_g = tsp.create_vec()
+            r_g = tsp.create_vec()
+            dx_g = tsp.create_vec()
+            jy_g = tsp.create_vec()
+            cdx.function_to_cuda_vec(uh_t, u_g)
+            cdx.function_to_cuda_vec(ud_t, ud_g)
+            tsp._eval_ifunction(tsp.ts, 0.0, u_g, ud_g, r_g)
+            assert _rel_err(r_g.getArray(readonly=True), r_t_ref.getArray(readonly=True)) < 1e-10
+            tsp._update_ijacobian(tsp.ts, 0.0, u_g, ud_g, shift, tsp._ijac_mat, tsp._ijac_mat)
+            dx_g.setArray(x2_arr)
+            tsp._ijac_mat.mult(dx_g, jy_g)
+            assert _rel_err(jy_g.getArray(readonly=True), jy_tr.getArray(readonly=True)) < 1e-10
+            u_g.destroy()
+            ud_g.destroy()
+            r_g.destroy()
+            dx_g.destroy()
+            jy_g.destroy()
+        r_t_ref.destroy()
+        J_t_ref.destroy()
+        dx_tr.destroy()
+        jy_tr.destroy()
+
+        # 6. BlockSNESProblem (2-block V2, V1 with DG0 kappa + dS)
+        w2 = fem.Function(V2)
+        w1 = fem.Function(V1)
+        w2.interpolate(lambda x: 0.3 * x[0] + 0.2 * x[1])
+        w1.interpolate(lambda x: -0.1 * x[0] + 0.4 * x[1])
+        w2.x.scatter_forward()
+        w1.x.scatter_forward()
+        F0 = (
+            kappa * ufl.inner(ufl.grad(w2), ufl.grad(v2)) + w1 * v2 - f_expr * v2
+        ) * ufl.dx + 0.05 * ufl.avg(kappa) * ufl.jump(w2) * ufl.jump(v2) * ufl.dS
+        F1 = (
+            kappa * ufl.inner(ufl.grad(w1), ufl.grad(v1)) + (w2 + beta * w1) * v1
+        ) * ufl.dx + 0.05 * ufl.avg(kappa) * ufl.jump(w1) * ufl.jump(v1) * ufl.dS
+        r0_ref = fem_petsc.assemble_vector(fem.form(F0))
+        r0_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        fem_petsc.set_bc(r0_ref, bcs_2, w2.x.petsc_vec, alpha=-1.0)
+        r1_ref = fem_petsc.assemble_vector(fem.form(F1))
+        r1_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+        J00_ref = fem_petsc.assemble_matrix(fem.form(ufl.derivative(F0, w2, u2)), bcs=bcs_2)
+        J00_ref.assemble()
+        J01_ref = fem_petsc.assemble_matrix(fem.form(ufl.derivative(F0, w1, u1)), bcs=bcs_2)
+        J01_ref.assemble()
+        J10_ref = fem_petsc.assemble_matrix(fem.form(ufl.derivative(F1, w2, u2)), bcs=bcs_2)
+        J10_ref.assemble()
+        J11_ref = fem_petsc.assemble_matrix(fem.form(ufl.derivative(F1, w1, u1)))
+        J11_ref.assemble()
+        v2_ref = J00_ref.createVecRight()
+        v1_ref = J11_ref.createVecRight()
+        v2_ref.setArray(x2_arr)
+        v1_ref.setArray(x1_arr)
+        t0a = J00_ref.createVecLeft()
+        t0b = J00_ref.createVecLeft()
+        t1a = J11_ref.createVecLeft()
+        t1b = J11_ref.createVecLeft()
+        J00_ref.mult(v2_ref, t0a)
+        J01_ref.mult(v1_ref, t0b)
+        J10_ref.mult(v2_ref, t1a)
+        J11_ref.mult(v1_ref, t1b)
+        y0_exp = t0a.getArray(readonly=True) + t0b.getArray(readonly=True)
+        y1_exp = t1a.getArray(readonly=True) + t1b.getArray(readonly=True)
+        with cdx.block_snes_problem(
+            [F0, F1], [w2, w1], bcs=bcs_2, compile_options=opts, warn_on_spills=False
+        ) as bsp:
+            u_nest = bsp.create_nest_vec()
+            r_nest = bsp.create_nest_vec()
+            dx_nest = bsp.create_nest_vec()
+            jy_nest = bsp.create_nest_vec()
+            u_sub = u_nest.getNestSubVecs()
+            cdx.function_to_cuda_vec(w2, u_sub[0])
+            cdx.function_to_cuda_vec(w1, u_sub[1])
+            bsp._eval_residual(bsp.snes, u_nest, r_nest)
+            r_sub = r_nest.getNestSubVecs()
+            assert (
+                _rel_err(r_sub[0].getArray(readonly=True), r0_ref.getArray(readonly=True)) < 1e-10
+            )
+            assert (
+                _rel_err(r_sub[1].getArray(readonly=True), r1_ref.getArray(readonly=True)) < 1e-10
+            )
+            bsp._update_jacobian(bsp.snes, u_nest, bsp.jac_mat, bsp.jac_mat)
+            dx_sub = dx_nest.getNestSubVecs()
+            dx_sub[0].setArray(x2_arr)
+            dx_sub[1].setArray(x1_arr)
+            bsp.jac_mat.mult(dx_nest, jy_nest)
+            jy_sub = jy_nest.getNestSubVecs()
+            assert _rel_err(jy_sub[0].getArray(readonly=True), y0_exp) < 1e-10
+            assert _rel_err(jy_sub[1].getArray(readonly=True), y1_exp) < 1e-10
+            u_nest.destroy()
+            r_nest.destroy()
+            dx_nest.destroy()
+            jy_nest.destroy()
+        for obj in (
+            r0_ref, r1_ref,
+            J00_ref, J01_ref, J10_ref, J11_ref, v2_ref, v1_ref, t0a, t0b, t1a, t1b,
+        ):
+            obj.destroy()
+
+        # 7. BlockMatShell + lift_rhs (2-block V2, V1 with DG0 kappa + dS + non-zero BC)
+        g2_func = fem.Function(V2)
+        g2_func.interpolate(lambda x: 0.75 + 0.5 * x[0] - 0.25 * x[1])
+        g2_func.x.scatter_forward()
+        bcs_nz = [fem.dirichletbc(g2_func, bc_dofs_2)]
+        bcs_1_nz = [fem.dirichletbc(np.float64(0.0), bc_dofs_1, V1)]
+        W_blk = ufl.FunctionSpace(
+            msh.ufl_domain(),
+            basix.ufl.mixed_element([V2.ufl_element(), V1.ufl_element()]),
+        )
+        uw2, uw1 = ufl.TrialFunctions(W_blk)
+        vw2, vw1 = ufl.TestFunctions(W_blk)
+        a_blk = (
+            kappa * ufl.inner(ufl.grad(uw2), ufl.grad(vw2))
+            + beta * uw1 * vw2
+            + beta * uw2 * vw1
+            + kappa * ufl.inner(ufl.grad(uw1), ufl.grad(vw1))
+        ) * ufl.dx + (
+            0.05 * ufl.avg(kappa) * ufl.jump(uw2) * ufl.jump(vw2)
+            + 0.05 * ufl.avg(kappa) * ufl.jump(uw1) * ufl.jump(vw1)
+        ) * ufl.dS
+        a_00 = (kappa * ufl.inner(ufl.grad(u2), ufl.grad(v2))) * ufl.dx + (
+            0.05 * ufl.avg(kappa) * ufl.jump(u2) * ufl.jump(v2)
+        ) * ufl.dS
+        a_10 = (beta * u2 * v1) * ufl.dx
+        A00_raw = fem_petsc.assemble_matrix(fem.form(a_00))
+        A00_raw.assemble()
+        A10_raw = fem_petsc.assemble_matrix(fem.form(a_10))
+        A10_raw.assemble()
+        g_bc_vec = A00_raw.createVecRight()
+        g_bc_arr = np.zeros(n2, dtype=np.float64)
+        owned_bc2 = bc_dofs_2[bc_dofs_2 < n2]
+        g_bc_arr[owned_bc2] = g2_func.x.array[owned_bc2]
+        g_bc_vec.setArray(g_bc_arr)
+        l0 = A00_raw.createVecLeft()
+        l1 = A10_raw.createVecLeft()
+        A00_raw.mult(g_bc_vec, l0)
+        A10_raw.mult(g_bc_vec, l1)
+        b0_exp = -l0.getArray(readonly=True).copy()
+        b0_exp[owned_bc2] = g2_func.x.array[owned_bc2]
+        b1_exp = -l1.getArray(readonly=True).copy()
+        owned_bc1 = bc_dofs_1[bc_dofs_1 < n1]
+        b1_exp[owned_bc1] = 0.0
+
+        with cdx.block_mat_shell(
+            a_blk,
+            [V2, V1],
+            bcs=[bcs_nz, bcs_1_nz],
+            compile_options=opts,
+            warn_on_spills=False,
+        ) as bsh:
+            b_nest = bsh.create_nest_vec()
+            b_nest.zeroEntries()
+            bsh.lift_rhs(b_nest)
+            b_sub = b_nest.getNestSubVecs()
+            assert _rel_err(b_sub[0].getArray(readonly=True), b0_exp) < 1e-10
+            assert _rel_err(b_sub[1].getArray(readonly=True), b1_exp) < 1e-10
+            b_nest.destroy()
+        for obj in (A00_raw, A10_raw, g_bc_vec, l0, l1):
+            obj.destroy()
+        """,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_mpi_vec_stride_minmax_nan_inf_and_empty_rank(tmp_path: Path) -> None:
+    """2-rank vec_stride_minmax parity with empty rank, all-NaN rank, and mixed Inf/NaN."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_vec_stride_minmax",
+        """
+        from __future__ import annotations
+
+        import numpy as np
+        from mpi4py import MPI
+
+        from cufem.petsc import create_cuda_vec, petsc_scalar_type, vec_stride_minmax
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        rank = comm.rank
+        dtype = np.float32 if petsc_scalar_type() == "float32" else np.float64
+
+        for bs in (4, 9):
+            # 1. Normal split across ranks
+            rng = np.random.default_rng(10 + rank + bs)
+            n_loc = 300 if rank == 0 else 257
+            arr = rng.standard_normal((n_loc, bs)).astype(dtype)
+            v = create_cuda_vec(n_loc * bs, comm=comm, block_size=bs)
+            try:
+                v.setArray(arr.ravel())
+                v.norm()
+                mins, maxs = vec_stride_minmax(v, block_size=bs)
+                lmin = arr.min(axis=0).astype(np.float64)
+                lmax = arr.max(axis=0).astype(np.float64)
+                gmin = np.empty(bs, dtype=np.float64)
+                gmax = np.empty(bs, dtype=np.float64)
+                comm.Allreduce(lmin, gmin, op=MPI.MIN)
+                comm.Allreduce(lmax, gmax, op=MPI.MAX)
+                np.testing.assert_array_equal(mins, gmin)
+                np.testing.assert_array_equal(maxs, gmax)
+            finally:
+                v.destroy()
+
+            # 2. Empty rank (rank 0 empty, then rank 1 empty)
+            for empty_rank in (0, 1):
+                n_e = 0 if rank == empty_rank else 128
+                arr_e = np.linspace(-3.0, 5.0, n_e * bs, dtype=dtype).reshape(n_e, bs)
+                v_e = create_cuda_vec(n_e * bs, comm=comm, block_size=bs)
+                try:
+                    v_e.setArray(arr_e.ravel())
+                    v_e.norm()
+                    mins_e, maxs_e = vec_stride_minmax(v_e, block_size=bs)
+                    if rank != empty_rank:
+                        exp_min = arr_e.min(axis=0).astype(np.float64)
+                        exp_max = arr_e.max(axis=0).astype(np.float64)
+                    else:
+                        exp_min = np.empty(bs, dtype=np.float64)
+                        exp_max = np.empty(bs, dtype=np.float64)
+                    comm.Bcast(exp_min, root=1 - empty_rank)
+                    comm.Bcast(exp_max, root=1 - empty_rank)
+                    np.testing.assert_array_equal(mins_e, exp_min)
+                    np.testing.assert_array_equal(maxs_e, exp_max)
+                finally:
+                    v_e.destroy()
+
+            # 3. One rank all-NaN, other finite (both directions)
+            for nan_rank in (0, 1):
+                n_n = 64
+                if rank == nan_rank:
+                    arr_n = np.full((n_n, bs), np.nan, dtype=dtype)
+                else:
+                    arr_n = np.ones((n_n, bs), dtype=dtype)
+                v_n = create_cuda_vec(n_n * bs, comm=comm, block_size=bs)
+                try:
+                    v_n.setArray(arr_n.ravel())
+                    v_n.norm()
+                    mins_n, maxs_n = vec_stride_minmax(v_n, block_size=bs)
+                    assert np.all(np.isnan(mins_n))
+                    assert np.all(np.isnan(maxs_n))
+                finally:
+                    v_n.destroy()
+
+            # 4. Mixed NaN, +-inf, finite across ranks
+            arr_m = np.full((64, bs), 2.0 + rank, dtype=dtype)
+            if rank == 0:
+                arr_m[10, 1] = dtype(np.nan)
+                arr_m[20, 0] = dtype(-np.inf)
+            else:
+                arr_m[5, 0] = dtype(np.inf)
+                arr_m[7, 2] = dtype(-42.5)
+            v_m = create_cuda_vec(64 * bs, comm=comm, block_size=bs)
+            try:
+                v_m.setArray(arr_m.ravel())
+                v_m.norm()
+                mins_m, maxs_m = vec_stride_minmax(v_m, block_size=bs)
+                assert np.isneginf(mins_m[0]) and np.isposinf(maxs_m[0])
+                assert np.isnan(mins_m[1]) and np.isnan(maxs_m[1])
+                assert mins_m[2] == -42.5 and maxs_m[2] == 3.0
+                for c in range(3, bs):
+                    assert mins_m[c] == 2.0 and maxs_m[c] == 3.0
+            finally:
+                v_m.destroy()
+        """,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.dolfinx
+def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
+    """2-rank overlap with 0 BC DOFs on one rank plus TSProblem MatScale (incl. 0.0)."""
+    _run_mpi_worker(
+        tmp_path,
+        "mpi_overlap_zero_bc_scale",
+        """
+        from __future__ import annotations
+
+        import numpy as np
+        import ufl
+        from dolfinx import fem, mesh
+        from dolfinx.fem import petsc as fem_petsc
+        from mpi4py import MPI
+
+        import cufem.dolfinx as cdx
+        from cufem import CompileOptions
+
+        comm = MPI.COMM_WORLD
+        assert comm.size == 2
+        opts = CompileOptions()
+
+        msh = mesh.create_unit_square(comm, 12, 12, mesh.CellType.quadrilateral)
+        tdim = msh.topology.dim
+        fdim = tdim - 1
+        msh.topology.create_connectivity(fdim, tdim)
+        n_owned_cells = int(msh.topology.index_map(tdim).size_local)
+        all_cells = np.arange(n_owned_cells, dtype=np.int32)
+        all_tags = mesh.meshtags(msh, tdim, all_cells, np.ones(n_owned_cells, dtype=np.int32))
+        dx_all = ufl.Measure("dx", domain=msh, subdomain_data=all_tags)
+
+        V = fem.functionspace(msh, ("Lagrange", 2))
+        n_owned = int(V.dofmap.index_map.size_local)
+
+        # Pick a single owned DOF on rank 0 so rank 1 has strictly 0 BC DOFs
+        bc_dofs = np.array([0], dtype=np.int32) if comm.rank == 0 else np.empty(0, dtype=np.int32)
+        assert sorted(comm.allgather(int(bc_dofs.size))) == [0, 1]
+        bcs = [fem.dirichletbc(np.float64(0.25), bc_dofs, V)]
+
+        u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+        x = ufl.SpatialCoordinate(msh)
+        a = ((1.0 + 0.3 * x[0]) * ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+        A_ref = fem_petsc.assemble_matrix(fem.form(a), bcs=bcs)
+        A_ref.assemble()
+        rng = np.random.default_rng(77 + comm.rank)
+        x_arr = rng.standard_normal(n_owned)
+        y0_arr = rng.standard_normal(n_owned)
+        x_ref = A_ref.createVecRight()
+        y_ref = A_ref.createVecLeft()
+        ya_ref = A_ref.createVecLeft()
+        x_ref.setArray(x_arr)
+        ya_ref.setArray(y0_arr)
+        A_ref.mult(x_ref, y_ref)
+        A_ref.multAdd(x_ref, ya_ref, ya_ref)
+
+        with cdx.mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as sh:
+            assert sh._use_overlap
+            x_g, y_g = sh.create_vecs()
+            ya_g = sh.create_vecs()[1]
+            x_g.setArray(x_arr)
+            ya_g.setArray(y0_arr)
+            sh.mat.mult(x_g, y_g)
+            sh.mat.multAdd(x_g, ya_g, ya_g)
+            np.testing.assert_allclose(
+                y_g.getArray(readonly=True), y_ref.getArray(readonly=True), rtol=1e-11, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                ya_g.getArray(readonly=True), ya_ref.getArray(readonly=True), rtol=1e-11, atol=1e-12
+            )
+            x_g.destroy()
+            y_g.destroy()
+            ya_g.destroy()
+        x_ref.destroy()
+        y_ref.destroy()
+        ya_ref.destroy()
+        A_ref.destroy()
+
+        # Overlapped SNES solve with 0 BC DOFs on rank 1
+        def _solve_snes(meas) -> np.ndarray:
+            uh = fem.Function(V)
+            f_src = 1.0 + ufl.sin(np.pi * x[0]) * ufl.sin(np.pi * x[1])
+            F_nl = (
+                (1.0 + 0.2 * uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v))
+                + uh * v
+                - f_src * v
+            ) * meas
+            with cdx.NonlinearProblem(
+                F_nl,
+                uh,
+                bcs=bcs,
+                petsc_options={
+                    "snes_type": "newtonls",
+                    "snes_rtol": 1e-11,
+                    "ksp_type": "cg",
+                    "pc_type": "jacobi",
+                    "ksp_rtol": 1e-12,
+                },
+                compile_options=opts,
+                warn_on_spills=False,
+            ) as prob:
+                assert prob.problem._use_overlap is (meas is ufl.dx)
+                prob.solve()
+                assert prob.snes.getConvergedReason() > 0
+            return uh.x.array[:n_owned].copy()
+
+        s_ref = _solve_snes(dx_all(1))
+        s_ov = _solve_snes(ufl.dx)
+        diff_s = s_ov - s_ref
+        rel_s = np.sqrt(comm.allreduce(float(np.dot(diff_s, diff_s)), op=MPI.SUM)) / max(
+            np.sqrt(comm.allreduce(float(np.dot(s_ref, s_ref)), op=MPI.SUM)), 1e-30
+        )
+        assert rel_s < 1e-10, f"SNES zero-BC overlap rel_err={rel_s:.3e}"
+
+        # Overlapped TSProblem BDF2 + MatScale (including scale=0.0 with BlockJacobiPC)
+        def _solve_ts(meas, check_scale: bool = False) -> np.ndarray:
+            uh = fem.Function(V)
+            udot = fem.Function(V)
+            uh.interpolate(lambda xx: np.sin(np.pi * xx[0]) * np.sin(np.pi * xx[1]))
+            F_ts = (
+                udot * v + (0.05 + 0.02 * uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v))
+            ) * meas
+            with cdx.ts_problem(
+                F_ts,
+                uh,
+                udot,
+                bcs=bcs,
+                ts_type="bdf",
+                bdf_order=2,
+                adapt_type="none",
+                compile_options=opts,
+                warn_on_spills=False,
+            ) as tsp:
+                assert tsp._use_overlap is (meas is ufl.dx)
+                tsp.snes.setTolerances(rtol=1e-11, atol=1e-14)
+                ksp = tsp.snes.getKSP()
+                ksp.setType("gmres")
+                ksp.getPC().setType("jacobi")
+                ksp.setTolerances(rtol=1e-12, atol=1e-14)
+                u_vec = tsp.create_vec()
+                cdx.function_to_cuda_vec(uh, u_vec)
+                tsp.ts.setTime(0.0)
+                tsp.ts.setTimeStep(0.02)
+                tsp.ts.setMaxSteps(3)
+                tsp.ts.solve(u_vec)
+                cdx.cuda_vec_to_function(u_vec, uh)
+                if check_scale:
+                    dx_v = tsp.create_vec()
+                    y0_v = tsp.create_vec()
+                    ys_v = tsp.create_vec()
+                    dx_v.setArray(x_arr)
+                    J = tsp._ijac_mat
+                    J.mult(dx_v, y0_v)
+                    y0 = y0_v.getArray(readonly=True).copy()
+
+                    J.scale(3.5)
+                    J.mult(dx_v, ys_v)
+                    np.testing.assert_allclose(
+                        ys_v.getArray(readonly=True), 3.5 * y0, rtol=1e-11, atol=1e-12
+                    )
+
+                    J.scale(-2.0)
+                    J.mult(dx_v, ys_v)
+                    np.testing.assert_allclose(
+                        ys_v.getArray(readonly=True), -7.0 * y0, rtol=1e-11, atol=1e-12
+                    )
+
+                    bj = tsp.attach_block_jacobi(tsp.snes.getKSP().getPC())
+                    J.scale(0.0)
+                    assert bj._inv_scale == 0.0
+                    ys_v.set(123.0)
+                    J.mult(dx_v, ys_v)
+                    np.testing.assert_array_equal(ys_v.getArray(readonly=True), 0.0)
+
+                    dx_v.destroy()
+                    y0_v.destroy()
+                    ys_v.destroy()
+                u_vec.destroy()
+            return uh.x.array[:n_owned].copy()
+
+        t_ref = _solve_ts(dx_all(1))
+        t_ov = _solve_ts(ufl.dx, check_scale=True)
+        diff_t = t_ov - t_ref
+        rel_t = np.sqrt(comm.allreduce(float(np.dot(diff_t, diff_t)), op=MPI.SUM)) / max(
+            np.sqrt(comm.allreduce(float(np.dot(t_ref, t_ref)), op=MPI.SUM)), 1e-30
+        )
+        assert rel_t < 1e-10, f"TS zero-BC overlap rel_err={rel_t:.3e}"
+        """,
+    )
