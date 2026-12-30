@@ -13,13 +13,30 @@ import ufl
 
 from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
+from cufem.dolfinx._dry_run import (
+    DeviceMode,
+    DryRunBuffer,
+    DryRunKernelSummary,
+    DryRunMesh,
+    DryRunReport,
+    DryRunVec,
+    assert_cuda_mode,
+    dry_run_compile_block_jacobi,
+    dry_run_compile_form,
+    dry_run_validate_pmg,
+    resolve_device_mode,
+)
 from cufem.dolfinx._pmg import (
     _near_nullspace_to_cuda_vecs,
     assemble_coarse_matrix,
     build_pmg_for_space,
     build_rigid_body_modes,
 )
-from cufem.dolfinx.evaluators import CompiledScalar, CompiledVector
+from cufem.dolfinx.evaluators import (
+    CompiledScalar,
+    CompiledVector,
+    _validate_dry_run_coeff_value,
+)
 from cufem.dolfinx.forms import (
     ExtractedFormData,
     extract_form_data,
@@ -142,6 +159,7 @@ def mat_shell(
     device_id: int | None = None,
 ) -> MatShell:
     """Build a GPU-resident ``MatShell`` directly from a DOLFINx UFL bilinear form."""
+    assert_cuda_mode("mat_shell")
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
     info = extract_form_data(a, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype)
@@ -185,13 +203,14 @@ def mat_shell(
 def assemble_vector(
     L: ufl.Form,
     *,
-    mesh_gpu: MeshGPU | None = None,
+    mesh_gpu: MeshGPU | DryRunMesh | None = None,
     cell_tags: Any | None = None,
     facet_tags: Any | None = None,
     out: Any | None = None,
     zero_bc_dofs: bool = False,
     compile_options: CompileOptions | None = None,
     device_id: int | None = None,
+    device: DeviceMode | None = None,
 ) -> Any:
     """Assemble a DOLFINx rank-1 linear form ``L(v)`` on GPU into a PETSc ``VECCUDA``."""
     with CompiledVector(
@@ -201,6 +220,7 @@ def assemble_vector(
         facet_tags=facet_tags,
         compile_options=compile_options,
         device_id=device_id,
+        device=device,
     ) as ev:
         return ev.assemble(out=out, zero_bc_dofs=zero_bc_dofs)
 
@@ -209,11 +229,12 @@ def assemble_scalar(
     J: ufl.Form,
     *,
     V: Any | None = None,
-    mesh_gpu: MeshGPU | None = None,
+    mesh_gpu: MeshGPU | DryRunMesh | None = None,
     cell_tags: Any | None = None,
     facet_tags: Any | None = None,
     compile_options: CompileOptions | None = None,
     device_id: int | None = None,
+    device: DeviceMode | None = None,
 ) -> float:
     """Evaluate a DOLFINx rank-0 scalar functional on GPU (with MPI sum reduction)."""
     with CompiledScalar(
@@ -224,6 +245,7 @@ def assemble_scalar(
         facet_tags=facet_tags,
         compile_options=compile_options,
         device_id=device_id,
+        device=device,
     ) as ev:
         return ev.evaluate()
 
@@ -463,6 +485,47 @@ def _resolve_exact_final_time(PETSc: Any, name: str) -> Any:
     return mapping[low]
 
 
+def _validate_exact_final_time_name(name: str) -> None:
+    if name.lower() not in ("matchstep", "stepover", "interpolate"):
+        raise ValueError(
+            f"Unsupported exact_final_time={name!r}; expected 'matchstep', 'stepover', "
+            "or 'interpolate'."
+        )
+
+
+def _infer_dry_run_scalar_type(V: Any) -> str:
+    x_dtype = np.dtype(V.mesh.geometry.x.dtype)
+    return "float32" if x_dtype == np.float32 else "float64"
+
+
+def _dry_run_coeff_buf(arr: npt.NDArray[Any], dtype: np.dtype[Any], label: str) -> DryRunBuffer:
+    return DryRunBuffer(np.asarray(arr, dtype=dtype).nbytes, dtype, label=label)
+
+
+def _validate_callback(callback: Any, *, name: str) -> None:
+    if callback is not None and not callable(callback):
+        raise TypeError(f"{name} callback must be callable or None, got {type(callback).__name__}.")
+
+
+def _dry_run_validate_fieldsplit_config(
+    pc_cfg: FieldSplit,
+    n_blocks: int,
+) -> list[tuple[str, Any]]:
+    if isinstance(pc_cfg.blocks, Mapping):
+        if len(pc_cfg.blocks) != n_blocks:
+            raise ValueError(
+                f"FieldSplit.blocks mapping has {len(pc_cfg.blocks)} entries, expected {n_blocks}."
+            )
+        return list(pc_cfg.blocks.items())
+    if len(pc_cfg.blocks) == 0:
+        return [(str(i), "jacobi") for i in range(n_blocks)]
+    if len(pc_cfg.blocks) != n_blocks:
+        raise ValueError(
+            f"FieldSplit.blocks sequence has {len(pc_cfg.blocks)} entries, expected {n_blocks}."
+        )
+    return [(str(i), spec) for i, spec in enumerate(pc_cfg.blocks)]
+
+
 class LinearProblem:
     """Unified GPU-resident matrix-free linear solver for single-field and blocked PDEs.
 
@@ -489,10 +552,11 @@ class LinearProblem:
         petsc_options_prefix: str | None = None,
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
-        mesh_gpu: MeshGPU | None = None,
+        mesh_gpu: MeshGPU | DryRunMesh | None = None,
         compile_options: CompileOptions | None = None,
         validate: bool = True,
         device_id: int | None = None,
+        device: DeviceMode | None = None,
     ) -> None:
         t_compile_start = time.perf_counter()
         self._is_blocked = isinstance(a, Sequence) and not isinstance(a, (str, bytes))
@@ -573,9 +637,14 @@ class LinearProblem:
         ns_spec = normalize_nullspace(nullspace)
         nns_spec = normalize_nullspace(near_nullspace)
 
-        PETSc = _import_petsc()
-        st = petsc_scalar_type()
-        np_dtype = np.float32 if st == "float32" else np.float64
+        resolved_mode = resolve_device_mode(device, mesh_gpu=mesh_gpu)
+        self._dry_run: bool = resolved_mode == "dry_run"
+        self._dry_run_report: DryRunReport | None = None
+        self._dry_run_coeff_bufs: dict[Any, list[DryRunBuffer]] = {}
+        self._dry_run_const_objs: tuple[Any, ...] = ()
+        self._dry_run_const_set: set[Any] = set()
+        self._dry_run_const_map: dict[Any, npt.NDArray[Any]] = {}
+        self._ksp: Any = None
         copts = compile_options or CompileOptions()
 
         self.a: Any = a
@@ -598,9 +667,10 @@ class LinearProblem:
         self._owned_rhs_bufs: list[Any] = []
         self._owned_row_halos: list[HaloExchange] = []
         self._coeff_scatters: dict[Any, ForwardScatter] = {}
-        self._meshes: list[MeshGPU] = []
+        self._meshes: list[Any] = []
         self._owns_mesh = False
         self.p_shell: MatShell | None = None
+        self.shell: Any = None
         self.rhs_op: MatrixFreeOperator | None = None
         self._rhs_ops: list[MatrixFreeOperator | None] = []
         self._rhs_bindings: list[tuple[dict[int, Any], dict[int, Any], Any | None]] = []
@@ -610,6 +680,46 @@ class LinearProblem:
         self._bcs_per_block: list[list[Any]] = []
         self._bc_dofs_per_block: list[npt.NDArray[np.int32]] = []
         self.result: SolveResult | None = None
+
+        if self._dry_run:
+            if self._is_blocked:
+                assert a_blocks is not None and L_blocks is not None
+                self._init_blocked_dry_run(
+                    copts=copts,
+                    a_blocks=a_blocks,
+                    L_blocks=L_blocks,
+                    P_blocks=P_blocks,
+                    bcs=bcs,
+                    u=u,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                )
+            else:
+                self._init_single_dry_run(
+                    copts=copts,
+                    a=a,  # type: ignore[arg-type]
+                    L=L,  # type: ignore[arg-type]
+                    P=P,  # type: ignore[arg-type]
+                    bcs=bcs,
+                    u=u,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    mesh_gpu=mesh_gpu,
+                )
+            try:
+                if ns_spec is not None:
+                    self.set_nullspace(ns_spec)
+                if nns_spec is not None:
+                    self.set_near_nullspace(nns_spec)
+            except Exception:
+                self.close()
+                raise
+            self._compile_time: float = time.perf_counter() - t_compile_start
+            return
+
+        PETSc = _import_petsc()
+        st = petsc_scalar_type()
+        np_dtype = np.float32 if st == "float32" else np.float64
 
         if self._is_blocked:
             assert a_blocks is not None and L_blocks is not None
@@ -640,7 +750,7 @@ class LinearProblem:
                 u=u,
                 cell_tags=cell_tags,
                 facet_tags=facet_tags,
-                mesh_gpu=mesh_gpu,
+                mesh_gpu=mesh_gpu,  # type: ignore[arg-type]
                 device_id=device_id,
             )
 
@@ -653,7 +763,396 @@ class LinearProblem:
             self.close()
             raise
 
-        self._compile_time: float = time.perf_counter() - t_compile_start
+        self._compile_time = time.perf_counter() - t_compile_start
+
+    def _init_single_dry_run(
+        self,
+        *,
+        copts: CompileOptions,
+        a: ufl.Form,
+        L: ufl.Form | None,
+        P: ufl.Form | None,
+        bcs: Sequence[Any] | None,
+        u: Any | None,
+        cell_tags: Any | None,
+        facet_tags: Any | None,
+        mesh_gpu: MeshGPU | DryRunMesh | None,
+    ) -> None:
+        self._bcs: list[Any] = list(bcs) if bcs is not None else []
+        self._info_a = extract_form_data(a, cell_tags=cell_tags, facet_tags=facet_tags)
+        self.V: Any = self._info_a.function_space
+        self.comm = getattr(self.V.mesh, "comm", None)
+        st = mesh_gpu.scalar_type if mesh_gpu is not None else _infer_dry_run_scalar_type(self.V)
+        np_dtype = np.float32 if st == "float32" else np.float64
+        if np_dtype != np.float64:
+            self._info_a = extract_form_data(
+                a, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+            )
+        self._info_L: ExtractedFormData | None = (
+            extract_form_data(
+                L, V=self.V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+            )
+            if L is not None
+            else None
+        )
+        self._info_p: ExtractedFormData | None = (
+            extract_form_data(
+                P, V=self.V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+            )
+            if P is not None
+            else None
+        )
+        if u is None:
+            import dolfinx.fem as dfem
+
+            self.u: Any = dfem.Function(self.V)
+        else:
+            self.u = u
+
+        extracted = [self._info_a]
+        if self._info_L is not None:
+            extracted.append(self._info_L)
+        if self._info_p is not None:
+            extracted.append(self._info_p)
+
+        self._owns_mesh = mesh_gpu is None
+        self.mesh_gpu: Any = (
+            mesh_for_extracted_forms(
+                self.V, *extracted, bcs=self._bcs, scalar_type=st, device="dry_run"
+            )
+            if mesh_gpu is None
+            else mesh_gpu
+        )
+        self._bc_dofs = extract_bcs(self.V, self._bcs, dtype=np_dtype).local_dofs
+
+        coeff_map: dict[Any, npt.NDArray[Any]] = dict(self._info_a.coeff_arrays)
+        if self._info_L is not None:
+            coeff_map.update(self._info_L.coeff_arrays)
+        if self._info_p is not None:
+            coeff_map.update(self._info_p.coeff_arrays)
+        self._all_coeff_objs: tuple[Any, ...] = tuple(coeff_map.keys())
+        for c_obj, arr in coeff_map.items():
+            buf = _dry_run_coeff_buf(arr, self.mesh_gpu.dtype, label=repr(c_obj))
+            self._dry_run_coeff_bufs.setdefault(c_obj, []).append(buf)
+            self._owned_rhs_bufs.append(buf)
+
+        const_map: dict[Any, npt.NDArray[Any]] = dict(self._info_a.constants_map)
+        if self._info_L is not None:
+            const_map.update(self._info_L.constants_map)
+        if self._info_p is not None:
+            const_map.update(self._info_p.constants_map)
+        self._dry_run_const_objs = tuple(const_map.keys())
+        self._dry_run_const_set = set(self._dry_run_const_objs)
+        self._dry_run_const_map = dict(const_map)
+
+        kernels: dict[str, DryRunKernelSummary] = {}
+        sources: dict[str, str] = {}
+        compile_diag = _needs_scalar_diagonal(self._pc_cfg, self._petsc_options)
+        st_name: Any = self.mesh_gpu.scalar_type
+        try:
+            ka, sa, _ = dry_run_compile_form(
+                "action", a, mode="action", scalar_type=st_name, compile_options=copts
+            )
+            kernels.update(ka)
+            sources.update(sa)
+            if compile_diag:
+                kd, sd, _ = dry_run_compile_form(
+                    "diagonal", a, mode="diagonal", scalar_type=st_name, compile_options=copts
+                )
+                kernels.update(kd)
+                sources.update(sd)
+            if P is not None:
+                kp, sp, _ = dry_run_compile_form(
+                    "p_action", P, mode="action", scalar_type=st_name, compile_options=copts
+                )
+                kernels.update(kp)
+                sources.update(sp)
+                if compile_diag:
+                    kpd, spd, _ = dry_run_compile_form(
+                        "p_diagonal", P, mode="diagonal", scalar_type=st_name, compile_options=copts
+                    )
+                    kernels.update(kpd)
+                    sources.update(spd)
+            if L is not None:
+                kl, sl, _ = dry_run_compile_form(
+                    "rhs", L, mode="residual", scalar_type=st_name, compile_options=copts
+                )
+                kernels.update(kl)
+                sources.update(sl)
+
+            pc_cfg = self._pc_cfg
+            target_form = P if P is not None else a
+            if isinstance(pc_cfg, BlockJacobi) or (
+                isinstance(pc_cfg, str) and pc_cfg.lower() == "block_jacobi"
+            ):
+                kbj, sbj = dry_run_compile_block_jacobi(
+                    "p" if P is not None else "fine",
+                    target_form,
+                    self.mesh_gpu.block_size,
+                    scalar_type=st_name,
+                    compile_options=copts,
+                )
+                kernels.update(kbj)
+                sources.update(sbj)
+            elif isinstance(pc_cfg, PMG):
+                kpmg, spmg = dry_run_validate_pmg(
+                    "pmg",
+                    target_form,
+                    self.V,
+                    self._bcs,
+                    pc_cfg,
+                    scalar_type=st_name,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    compile_options=copts,
+                    skip_fine_form=True,
+                )
+                kernels.update(kpmg)
+                sources.update(spmg)
+
+            self.x_vec: Any = DryRunVec(
+                self.mesh_gpu.num_owned_total_dofs,
+                block_size=self.mesh_gpu.block_size,
+                dtype=self.mesh_gpu.dtype,
+            )
+            self.b_vec: Any = self.x_vec.duplicate()
+            self._dry_run_report = DryRunReport(
+                problem_type="LinearProblem",
+                scalar_type=self.mesh_gpu.scalar_type,
+                kernels=kernels,
+                sources=sources,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def _init_blocked_dry_run(
+        self,
+        *,
+        copts: CompileOptions,
+        a_blocks: list[list[ufl.Form | None]],
+        L_blocks: list[ufl.Form | None],
+        P_blocks: list[list[ufl.Form | None]] | None,
+        bcs: Sequence[Any] | None,
+        u: Sequence[Any] | None,
+        cell_tags: Any | None,
+        facet_tags: Any | None,
+    ) -> None:
+        spaces = _infer_block_spaces(a_blocks, L_blocks, P_blocks, u)
+        self.V = spaces
+        n_blocks = len(spaces)
+        self.comm = getattr(spaces[0].mesh, "comm", None)
+        st = _infer_dry_run_scalar_type(spaces[0])
+        np_dtype = np.float32 if st == "float32" else np.float64
+
+        if u is None:
+            import dolfinx.fem as dfem
+
+            self.u = [dfem.Function(V_i) for V_i in spaces]
+        else:
+            self.u = list(u)
+
+        self._bcs_per_block = _route_block_bcs(spaces, bcs)
+        self._bcs = [bc for blk in self._bcs_per_block for bc in blk]
+        self._bc_dofs_per_block = [
+            extract_bcs(spaces[i], self._bcs_per_block[i], dtype=np_dtype).local_dofs
+            for i in range(n_blocks)
+        ]
+
+        all_infos: list[ExtractedFormData] = []
+        coeff_arrays: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
+        constants_map: dict[ufl.Constant, Any] = {}
+        for i in range(n_blocks):
+            for j in range(n_blocks):
+                f_ij = a_blocks[i][j]
+                if f_ij is not None:
+                    inf = extract_form_data(
+                        f_ij,
+                        V=spaces[i],
+                        cell_tags=cell_tags,
+                        facet_tags=facet_tags,
+                        dtype=np_dtype,
+                    )
+                    all_infos.append(inf)
+                    coeff_arrays.update(inf.coeff_arrays)
+                    constants_map.update(inf.constants_map)
+                if P_blocks is not None and P_blocks[i][j] is not None:
+                    inf_p = extract_form_data(
+                        P_blocks[i][j],  # type: ignore[arg-type]
+                        V=spaces[i],
+                        cell_tags=cell_tags,
+                        facet_tags=facet_tags,
+                        dtype=np_dtype,
+                    )
+                    all_infos.append(inf_p)
+                    coeff_arrays.update(inf_p.coeff_arrays)
+                    constants_map.update(inf_p.constants_map)
+            L_i = L_blocks[i]
+            if L_i is not None:
+                inf_L = extract_form_data(
+                    L_i, V=spaces[i], cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
+                )
+                all_infos.append(inf_L)
+                coeff_arrays.update(inf_L.coeff_arrays)
+                constants_map.update(inf_L.constants_map)
+
+        self._all_coeff_objs = tuple(coeff_arrays.keys())
+        self._dry_run_const_objs = tuple(constants_map.keys())
+        self._dry_run_const_set = set(self._dry_run_const_objs)
+        self._dry_run_const_map = dict(constants_map)
+        self._owns_mesh = True
+
+        kernels: dict[str, DryRunKernelSummary] = {}
+        sources: dict[str, str] = {}
+        st_name: Any = st
+        try:
+            for i, V_i in enumerate(spaces):
+                m_i = mesh_for_extracted_forms(
+                    V_i, *all_infos, bcs=self._bcs_per_block[i], scalar_type=st, device="dry_run"
+                )
+                self._meshes.append(m_i)
+            self.mesh_gpu = self._meshes[0]
+
+            for c_obj, arr in coeff_arrays.items():
+                buf = _dry_run_coeff_buf(arr, self.mesh_gpu.dtype, label=repr(c_obj))
+                self._dry_run_coeff_bufs.setdefault(c_obj, []).append(buf)
+                self._owned_rhs_bufs.append(buf)
+
+            for i in range(n_blocks):
+                for j in range(n_blocks):
+                    f_ij = a_blocks[i][j]
+                    if f_ij is not None:
+                        kij, sij, _ = dry_run_compile_form(
+                            f"block_{i}_{j}_action",
+                            f_ij,
+                            mode="action",
+                            scalar_type=st_name,
+                            compile_options=copts,
+                        )
+                        kernels.update(kij)
+                        sources.update(sij)
+                        if i == j:
+                            kd, sd, _ = dry_run_compile_form(
+                                f"block_{i}_{j}_diag",
+                                f_ij,
+                                mode="diagonal",
+                                scalar_type=st_name,
+                                compile_options=copts,
+                            )
+                            kernels.update(kd)
+                            sources.update(sd)
+                    if P_blocks is not None and P_blocks[i][j] is not None:
+                        p_ij = P_blocks[i][j]
+                        assert p_ij is not None
+                        kp, sp, _ = dry_run_compile_form(
+                            f"p_block_{i}_{j}_action",
+                            p_ij,
+                            mode="action",
+                            scalar_type=st_name,
+                            compile_options=copts,
+                        )
+                        kernels.update(kp)
+                        sources.update(sp)
+                        if i == j:
+                            kpd, spd, _ = dry_run_compile_form(
+                                f"p_block_{i}_{j}_diag",
+                                p_ij,
+                                mode="diagonal",
+                                scalar_type=st_name,
+                                compile_options=copts,
+                            )
+                            kernels.update(kpd)
+                            sources.update(spd)
+                L_i = L_blocks[i]
+                if L_i is not None:
+                    kl, sl, _ = dry_run_compile_form(
+                        f"rhs_{i}",
+                        L_i,
+                        mode="residual",
+                        scalar_type=st_name,
+                        compile_options=copts,
+                    )
+                    kernels.update(kl)
+                    sources.update(sl)
+
+            pc_cfg = self._pc_cfg
+            if isinstance(pc_cfg, FieldSplit):
+                block_entries = _dry_run_validate_fieldsplit_config(pc_cfg, n_blocks)
+                for idx, (name, blk_spec) in enumerate(block_entries):
+                    if isinstance(blk_spec, Krylov):
+                        sub_pc: Any = "none" if blk_spec.pc is None else blk_spec.pc
+                    elif isinstance(blk_spec, (PMG, BlockJacobi, str)):
+                        sub_pc = blk_spec
+                    else:
+                        raise TypeError(
+                            f"Unsupported FieldSplit block spec type {type(blk_spec).__name__}."
+                        )
+                    diag_form = (
+                        P_blocks[idx][idx]
+                        if (P_blocks is not None and P_blocks[idx][idx] is not None)
+                        else a_blocks[idx][idx]
+                    )
+                    if isinstance(sub_pc, BlockJacobi) or (
+                        isinstance(sub_pc, str) and sub_pc.lower() == "block_jacobi"
+                    ):
+                        if diag_form is None:
+                            raise ValueError(
+                                f"FieldSplit block {idx} ({name!r}) has no diagonal operator "
+                                "for BlockJacobi."
+                            )
+                        kbj, sbj = dry_run_compile_block_jacobi(
+                            f"fieldsplit_{idx}",
+                            diag_form,
+                            self._meshes[idx].block_size,
+                            scalar_type=st_name,
+                            compile_options=copts,
+                        )
+                        kernels.update(kbj)
+                        sources.update(sbj)
+                    elif isinstance(sub_pc, PMG):
+                        if diag_form is None:
+                            raise ValueError(
+                                f"FieldSplit block {idx} ({name!r}) has no diagonal form/shell "
+                                "for PMG."
+                            )
+                        kpmg, spmg = dry_run_validate_pmg(
+                            f"fieldsplit_{idx}_pmg",
+                            diag_form,
+                            spaces[idx],
+                            self._bcs_per_block[idx],
+                            sub_pc,
+                            scalar_type=st_name,
+                            cell_tags=cell_tags,
+                            facet_tags=facet_tags,
+                            compile_options=copts,
+                            skip_fine_form=True,
+                        )
+                        kernels.update(kpmg)
+                        sources.update(spmg)
+                    elif not isinstance(sub_pc, str):
+                        raise TypeError(
+                            f"Unsupported FieldSplit sub-PC type {type(sub_pc).__name__}."
+                        )
+
+            sub_vecs = [
+                DryRunVec(
+                    m_i.num_owned_total_dofs,
+                    block_size=m_i.block_size,
+                    dtype=m_i.dtype,
+                )
+                for m_i in self._meshes
+            ]
+            self.x_vec = DryRunVec(0, dtype=self.mesh_gpu.dtype, sub_vecs=sub_vecs)
+            self.b_vec = self.x_vec.duplicate()
+            self._dry_run_report = DryRunReport(
+                problem_type="LinearProblem[blocked]",
+                scalar_type=self.mesh_gpu.scalar_type,
+                kernels=kernels,
+                sources=sources,
+            )
+        except Exception:
+            self.close()
+            raise
 
     def _init_single(
         self,
@@ -672,22 +1171,22 @@ class LinearProblem:
         mesh_gpu: MeshGPU | None,
         device_id: int | None,
     ) -> None:
-        self._bcs: list[Any] = list(bcs) if bcs is not None else []
+        self._bcs = list(bcs) if bcs is not None else []
         self._info_a = extract_form_data(
             a, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
         )
-        self.V: Any = self._info_a.function_space
+        self.V = self._info_a.function_space
         comm = getattr(self.V.mesh, "comm", None)
         self.comm = comm if comm is not None else PETSc.COMM_SELF
 
-        self._info_L: ExtractedFormData | None = (
+        self._info_L = (
             extract_form_data(
                 L, V=self.V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
             )
             if L is not None
             else None
         )
-        self._info_p: ExtractedFormData | None = (
+        self._info_p = (
             extract_form_data(
                 P, V=self.V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
             )
@@ -698,7 +1197,7 @@ class LinearProblem:
         if u is None:
             import dolfinx.fem as dfem
 
-            self.u: Any = dfem.Function(self.V)
+            self.u = dfem.Function(self.V)
         else:
             self.u = u
 
@@ -726,12 +1225,12 @@ class LinearProblem:
             coeff_keys.extend(self._info_L.coeff_arrays.keys())
         if self._info_p is not None:
             coeff_keys.extend(self._info_p.coeff_arrays.keys())
-        self._all_coeff_objs: tuple[Any, ...] = tuple(dict.fromkeys(coeff_keys))
+        self._all_coeff_objs = tuple(dict.fromkeys(coeff_keys))
 
         compile_diag = _needs_scalar_diagonal(self._pc_cfg, self._petsc_options)
 
         try:
-            self.shell: Any = MatShell(
+            self.shell = MatShell(
                 a,
                 self.mesh_gpu,
                 comm=self.comm,
@@ -1208,6 +1707,29 @@ class LinearProblem:
                 c_ksp.getPC().setFromOptions()
 
     @property
+    def ksp(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "LinearProblem.ksp is not available in dry_run mode (requires PETSc/CUDA)."
+            )
+        return self._ksp
+
+    @ksp.setter
+    def ksp(self, value: Any) -> None:
+        self._ksp = value
+
+    @property
+    def is_dry_run(self) -> bool:
+        """Return True if this solver was constructed in ``dry_run`` mode."""
+        return bool(getattr(self, "_dry_run", False))
+
+    def dry_run_report(self) -> DryRunReport:
+        """Return the :class:`DryRunReport` (only available in ``dry_run`` mode)."""
+        if not self.is_dry_run or self._dry_run_report is None:
+            raise RuntimeError("LinearProblem.dry_run_report() is only available in dry_run mode.")
+        return self._dry_run_report
+
+    @property
     def pmg(self) -> PMultigrid | None:
         """Return the single-field :class:`PMultigrid` instance, if configured."""
         return self._pmg
@@ -1227,6 +1749,8 @@ class LinearProblem:
 
     def mark_coefficients_dirty(self) -> None:
         """Notify PETSc operators and preconditioners that GPU coefficients changed."""
+        if getattr(self, "_dry_run", False):
+            return
         self.shell.mark_coefficients_dirty()
         if self.p_shell is not None:
             self.p_shell.mark_coefficients_dirty()
@@ -1236,6 +1760,22 @@ class LinearProblem:
         values: Mapping[Any, Any] | Iterable[Any] | None = None,
     ) -> None:
         """Update coefficients in-place on GPU from host arrays, ``Function``s, or GPU buffers."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                pairs_dr: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
+            elif isinstance(values, Mapping):
+                pairs_dr = list(values.items())
+            else:
+                pairs_dr = [(c, c) for c in values]
+            for c, val in pairs_dr:
+                bufs = self._dry_run_coeff_bufs.get(c, ())
+                if not bufs:
+                    continue
+                _validate_dry_run_coeff_value(
+                    c, val, int(bufs[0].size), self.mesh_gpu.dtype, label="coefficient"
+                )
+            return
+
         is_dist = comm_size(self.comm) > 1
         if values is None:
             pairs: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
@@ -1274,6 +1814,26 @@ class LinearProblem:
 
     def update_constants(self, values: Mapping[Any, Any] | None = None) -> None:
         """Update UFL/DOLFINx ``Constant`` values in-place on GPU across all operators."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                for c in self._dry_run_const_objs:
+                    if hasattr(c, "value"):
+                        self._dry_run_const_map[c] = np.asarray(
+                            c.value, dtype=self.mesh_gpu.dtype
+                        ).ravel()
+            else:
+                for k, v in values.items():
+                    if k not in self._dry_run_const_set:
+                        raise KeyError(f"Constant {k!r} is not part of the compiled form.")
+                    self._dry_run_const_map[k] = np.asarray(v, dtype=self.mesh_gpu.dtype).ravel()
+            if self._dry_run_const_objs:
+                pack_form_constants(
+                    self._dry_run_const_objs,
+                    dtype=self.mesh_gpu.dtype,
+                    overrides=self._dry_run_const_map,
+                )
+            return
+
         if self._is_blocked:
             if values is None:
                 c_map: dict[Any, Any] = {}
@@ -1358,6 +1918,31 @@ class LinearProblem:
 
     def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
         """Update Dirichlet BC values in-place, or rebuild GPU BC masks if DOFs changed."""
+        if getattr(self, "_dry_run", False):
+            if self._is_blocked:
+                if bcs is not None:
+                    self._bcs_per_block = _route_block_bcs(self.V, bcs)
+                    self._bcs = [bc for blk in self._bcs_per_block for bc in blk]
+                for i in range(len(self.V)):
+                    bc_data = extract_bcs(
+                        self.V[i], self._bcs_per_block[i], dtype=self._meshes[i].dtype
+                    )
+                    self._bc_dofs_per_block[i] = bc_data.local_dofs
+                    self._meshes[i].set_bcs(
+                        bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                        bc_data.values,
+                    )
+                return
+            if bcs is not None:
+                self._bcs = list(bcs)
+            bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
+            self._bc_dofs = bc_data.local_dofs
+            self.mesh_gpu.set_bcs(
+                bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                bc_data.values,
+            )
+            return
+
         if self._is_blocked:
             if bcs is not None:
                 self._bcs_per_block = _route_block_bcs(self.V, bcs)
@@ -1415,6 +2000,9 @@ class LinearProblem:
 
     def assemble_rhs(self, *, lift: bool = True) -> Any:
         """Assemble RHS on GPU, apply Dirichlet lifting, and remove attached nullspace."""
+        if getattr(self, "_dry_run", False):
+            del lift
+            return self.b_vec
         if self._is_blocked:
             b_subs = self.b_vec.getNestSubVecs()
             for i, op_i in enumerate(self._rhs_ops):
@@ -1502,6 +2090,8 @@ class LinearProblem:
 
     def sync_to_device(self) -> int:
         """Upload host ``self.u`` into live GPU ``self.x_vec``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         if self._is_blocked:
             sub_vecs = self.x_vec.getNestSubVecs()
@@ -1515,6 +2105,8 @@ class LinearProblem:
 
     def sync_to_host(self) -> int:
         """Download live GPU ``self.x_vec`` into host ``self.u``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         if self._is_blocked:
             sub_vecs = self.x_vec.getNestSubVecs()
@@ -1547,6 +2139,23 @@ class LinearProblem:
         """Solve ``A x = b`` on GPU and return ``self.u`` (populating ``self.result``)."""
         if assemble_rhs:
             self.assemble_rhs(lift=True)
+
+        if getattr(self, "_dry_run", False):
+            self.result = SolveResult(
+                converged=True,
+                reason=0,
+                iterations=0,
+                solve_time=0.0,
+                compile_time=self._compile_time,
+                residual_norm=0.0,
+                linear_iterations=0,
+                h2d_bytes=0,
+                d2h_bytes=0,
+                dry_run=True,
+            )
+            if check_convergence:
+                self.result.raise_for_status()
+            return self.u
 
         h2d_bytes = 0
         d2h_bytes = 0
@@ -1719,6 +2328,50 @@ class LinearProblem:
                     v.destroy()
         return [], eff_constant, eff_transpose
 
+    def _validate_nullspace_dry_run(
+        self,
+        spec: NullspaceSpec | None,
+        *,
+        constant: bool = False,
+        constant_blocks: Sequence[bool] | None = None,
+    ) -> None:
+        cfg = normalize_nullspace(spec)
+        eff_cblocks = (
+            tuple(constant_blocks)
+            if constant_blocks is not None
+            else (cfg.constant_blocks if cfg is not None else None)
+        )
+        mode = cfg.mode if cfg is not None else None
+        raw_items = list(cfg.vectors) if cfg is not None else []
+        if self._is_blocked:
+            if mode == "rigid_body":
+                raise ValueError(
+                    "Built-in 'rigid_body' nullspace is only supported for single-field "
+                    "vector LinearProblem; pass explicit mode vectors for blocked systems."
+                )
+            if eff_cblocks is not None and len(eff_cblocks) != len(self.V):
+                raise ValueError(
+                    f"constant_blocks has {len(eff_cblocks)} entries, expected {len(self.V)}."
+                )
+            for item in raw_items:
+                if (
+                    isinstance(item, Sequence)
+                    and not isinstance(item, (str, bytes))
+                    and len(item) != len(self.V)
+                ):
+                    raise ValueError(
+                        f"Expected {len(self.V)} per-block Functions in nullspace mode, "
+                        f"got {len(item)}."
+                    )
+            return
+        if eff_cblocks is not None and len(eff_cblocks) != 1:
+            raise ValueError(
+                f"Single-field LinearProblem expects 1 entry in constant_blocks, "
+                f"got {len(eff_cblocks)}."
+            )
+        if mode == "rigid_body":
+            build_rigid_body_modes(self.V, dtype=self.mesh_gpu.dtype)
+
     def set_nullspace(
         self,
         spec: NullspaceSpec | None = None,
@@ -1728,6 +2381,11 @@ class LinearProblem:
         transpose: bool = False,
     ) -> Any:
         """Attach a PETSc ``MatNullSpace`` (and remove it from RHS in ``assemble_rhs()``)."""
+        if getattr(self, "_dry_run", False):
+            self._validate_nullspace_dry_run(
+                spec, constant=constant, constant_blocks=constant_blocks
+            )
+            return None
         vecs, eff_const, eff_trans = self._resolve_nullspace_vecs(
             spec,
             constant=constant,
@@ -1749,6 +2407,9 @@ class LinearProblem:
         constant: bool = False,
     ) -> Any:
         """Attach a PETSc near-nullspace (e.g. rigid-body modes for AMG)."""
+        if getattr(self, "_dry_run", False):
+            self._validate_nullspace_dry_run(spec, constant=constant)
+            return None
         vecs, eff_const, _ = self._resolve_nullspace_vecs(spec, constant=constant)
         try:
             ns = self.shell.set_near_nullspace(vecs, constant=eff_const)
@@ -1761,6 +2422,8 @@ class LinearProblem:
 
     def kernel_stats(self) -> dict[str, KernelStats]:
         """Return compiled ``KernelStats`` across operator, RHS, and PMG kernels."""
+        if getattr(self, "_dry_run", False):
+            return {}
         stats: dict[str, KernelStats] = dict(self.shell.kernel_stats())
         if not self._is_blocked and self.p_shell is not None:
             for k, v in self.p_shell.kernel_stats().items():
@@ -1785,7 +2448,7 @@ class LinearProblem:
             return
         self._closed = True
         clear_petsc_options_keys(self._applied_option_keys)
-        for attr in ("ksp", "x_vec", "b_vec"):
+        for attr in ("_ksp", "x_vec", "b_vec"):
             obj = getattr(self, attr, None)
             if obj is not None:
                 obj.destroy()
@@ -1875,11 +2538,12 @@ class NonlinearProblem:
         petsc_options_prefix: str | None = None,
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
-        mesh_gpu: MeshGPU | None = None,
+        mesh_gpu: MeshGPU | DryRunMesh | None = None,
         compile_options: CompileOptions | None = None,
         cache_jacobian_data: bool = False,
         validate: bool = True,
         device_id: int | None = None,
+        device: DeviceMode | None = None,
     ) -> None:
         t_compile_start = time.perf_counter()
         self._is_nested = isinstance(F, Sequence) and not isinstance(F, (str, bytes))
@@ -1981,9 +2645,15 @@ class NonlinearProblem:
                 petsc_options=petsc_options,
             )
 
-        PETSc = _import_petsc()
-        st = petsc_scalar_type()
-        np_dtype = np.float32 if st == "float32" else np.float64
+        resolved_mode = resolve_device_mode(device, mesh_gpu=mesh_gpu)
+        self._dry_run: bool = resolved_mode == "dry_run"
+        self._dry_run_report: DryRunReport | None = None
+        self._dry_run_coeff_bufs: dict[Any, DryRunBuffer] = {}
+        self._dry_run_const_objs: tuple[Any, ...] = ()
+        self._dry_run_const_set: set[Any] = set()
+        self._dry_run_const_map: dict[Any, npt.NDArray[Any]] = {}
+        self._snes: Any = None
+        self._update_cb: Callable[[Any, int], None] | None = None
         copts = compile_options or CompileOptions()
 
         self._closed = False
@@ -1994,7 +2664,6 @@ class NonlinearProblem:
         )
         self._petsc_options: dict[str, Any] = dict(petsc_options) if petsc_options else {}
         self._applied_option_keys: list[str] = []
-        self._stream = get_petsc_stream()
         self._coeff_scatters: dict[Any, ForwardScatter] = {}
         self._pmg: PMultigrid | None = None
         self._fieldsplit_pmgs: dict[int, PMultigrid] = {}
@@ -2005,6 +2674,31 @@ class NonlinearProblem:
         self.u: Any = u
         self.P: ufl.Form | None = P
         self._compile_options = copts
+        self.problem: Any = None
+        self._meshes: list[Any] = []
+        self._owns_mesh = False
+        self._stream: Any = None
+
+        if self._dry_run:
+            self._init_dry_run(
+                F=F,
+                u=u,
+                J=J,
+                P=P,
+                bcs=bcs,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                mesh_gpu=mesh_gpu,
+                copts=copts,
+                cache_jacobian_data=cache_jacobian_data,
+            )
+            self._compile_time: float = time.perf_counter() - t_compile_start
+            return
+
+        PETSc = _import_petsc()
+        st = petsc_scalar_type()
+        np_dtype = np.float32 if st == "float32" else np.float64
+        self._stream = get_petsc_stream()
 
         if self._is_nested:
             assert isinstance(F, Sequence) and isinstance(u, Sequence)
@@ -2029,16 +2723,16 @@ class NonlinearProblem:
                 )
                 for i, Fi in enumerate(F_list)
             ]
-            self._meshes: list[MeshGPU] = []
-            self._bc_dofs_per_block: list[npt.NDArray[np.int32]] = [
+            self._meshes = []
+            self._bc_dofs_per_block = [
                 extract_bcs(spaces[i], self._bcs_per_block[i], dtype=np_dtype).local_dofs
                 for i in range(n_blocks)
             ]
             self._owns_mesh = True
-            self._all_coeff_objs: tuple[Any, ...] = tuple(
+            self._all_coeff_objs = tuple(
                 dict.fromkeys(c for inf in infos for c in inf.coeff_arrays)
             )
-            self._all_consts_map: dict[ufl.Constant, Any] = {}
+            self._all_consts_map = {}
             for inf in infos:
                 self._all_consts_map.update(inf.constants_map)
 
@@ -2058,8 +2752,8 @@ class NonlinearProblem:
                         device_id=device_id,
                     )
                     self._meshes.append(m_i)
-                self.mesh_gpu: Any = self._meshes[0]
-                self.problem: Any = BlockSNESProblem(
+                self.mesh_gpu = self._meshes[0]
+                self.problem = BlockSNESProblem(
                     F_list,
                     u_list,
                     self._meshes,
@@ -2183,7 +2877,7 @@ class NonlinearProblem:
             except Exception:
                 self.close()
                 raise
-            self._compile_time: float = time.perf_counter() - t_compile_start
+            self._compile_time = time.perf_counter() - t_compile_start
             return
 
         assert isinstance(F, ufl.Form)
@@ -2302,6 +2996,298 @@ class NonlinearProblem:
             raise
         self._compile_time = time.perf_counter() - t_compile_start
 
+    def _init_dry_run(
+        self,
+        *,
+        F: ufl.Form | Sequence[ufl.Form],
+        u: Any | Sequence[Any],
+        J: Sequence[Sequence[ufl.Form | None]] | None,
+        P: ufl.Form | None,
+        bcs: Sequence[Any] | None,
+        cell_tags: Any | None,
+        facet_tags: Any | None,
+        mesh_gpu: MeshGPU | DryRunMesh | None,
+        copts: CompileOptions,
+        cache_jacobian_data: bool,
+    ) -> None:
+        kernels: dict[str, DryRunKernelSummary] = {}
+        sources: dict[str, str] = {}
+        compile_diag = _needs_scalar_diagonal(self._pc_cfg, self._petsc_options)
+
+        if self._is_nested:
+            assert isinstance(F, Sequence) and isinstance(u, Sequence)
+            F_list = list(F)
+            u_list = list(u)
+            spaces = [ui.function_space for ui in u_list]
+            self.V = spaces
+            n_blocks = len(spaces)
+            self.comm = getattr(spaces[0].mesh, "comm", None)
+            st = _infer_dry_run_scalar_type(spaces[0])
+            np_dtype = np.float32 if st == "float32" else np.float64
+            st_name: Any = st
+            self._bcs_per_block = _route_block_bcs(spaces, bcs)
+            self._bcs = [bc for blk in self._bcs_per_block for bc in blk]
+            self._bc_dofs_per_block = [
+                extract_bcs(spaces[i], self._bcs_per_block[i], dtype=np_dtype).local_dofs
+                for i in range(n_blocks)
+            ]
+            infos = [
+                extract_form_data(
+                    Fi,
+                    V=spaces[i],
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    exclude_coefficients=tuple(u_list),
+                    dtype=np_dtype,
+                )
+                for i, Fi in enumerate(F_list)
+            ]
+            coeff_arrays: dict[Any, npt.NDArray[Any]] = {}
+            constants_map: dict[Any, Any] = {}
+            for inf in infos:
+                coeff_arrays.update(inf.coeff_arrays)
+                constants_map.update(inf.constants_map)
+            self._all_coeff_objs = tuple(coeff_arrays.keys())
+            self._all_consts_map = constants_map
+            self._dry_run_const_objs = tuple(constants_map.keys())
+            self._dry_run_const_set = set(self._dry_run_const_objs)
+            self._dry_run_const_map = dict(constants_map)
+            self._owns_mesh = True
+
+            try:
+                for i, V_i in enumerate(spaces):
+                    m_i = mesh_for_extracted_forms(
+                        V_i, *infos, bcs=self._bcs_per_block[i], scalar_type=st, device="dry_run"
+                    )
+                    self._meshes.append(m_i)
+                self.mesh_gpu = self._meshes[0]
+                for c_obj, arr in coeff_arrays.items():
+                    self._dry_run_coeff_bufs[c_obj] = _dry_run_coeff_buf(
+                        arr, self.mesh_gpu.dtype, label=repr(c_obj)
+                    )
+
+                for i, F_i in enumerate(F_list):
+                    kr, sr, _ = dry_run_compile_form(
+                        f"residual_{i}",
+                        F_i,
+                        mode="residual",
+                        scalar_type=st_name,
+                        compile_options=copts,
+                    )
+                    kernels.update(kr)
+                    sources.update(sr)
+                    for j in range(n_blocks):
+                        j_ij = J[i][j] if J is not None else None
+                        jac_form: ufl.Form = (
+                            j_ij if j_ij is not None else ufl.derivative(F_i, u_list[j])
+                        )
+                        kj, sj, _ = dry_run_compile_form(
+                            f"jacobian_{i}_{j}_action",
+                            jac_form,
+                            mode="action",
+                            scalar_type=st_name,
+                            compile_options=copts,
+                        )
+                        kernels.update(kj)
+                        sources.update(sj)
+                        if i == j:
+                            kd, sd, _ = dry_run_compile_form(
+                                f"jacobian_{i}_{j}_diag",
+                                jac_form,
+                                mode="diagonal",
+                                scalar_type=st_name,
+                                compile_options=copts,
+                            )
+                            kernels.update(kd)
+                            sources.update(sd)
+
+                pc_cfg = self._pc_cfg
+                if isinstance(pc_cfg, FieldSplit):
+                    block_entries = _dry_run_validate_fieldsplit_config(pc_cfg, n_blocks)
+                    for idx, (_name, blk_spec) in enumerate(block_entries):
+                        blk_pc: Any = (
+                            ("none" if blk_spec.pc is None else blk_spec.pc)
+                            if isinstance(blk_spec, Krylov)
+                            else blk_spec
+                        )
+                        if isinstance(blk_pc, PMG):
+                            j_ii = J[idx][idx] if J is not None else None
+                            diag_form_b: ufl.Form = (
+                                j_ii
+                                if j_ii is not None
+                                else ufl.derivative(F_list[idx], u_list[idx])
+                            )
+                            kpmg, spmg = dry_run_validate_pmg(
+                                f"fieldsplit_{idx}_pmg",
+                                diag_form_b,
+                                spaces[idx],
+                                self._bcs_per_block[idx],
+                                blk_pc,
+                                scalar_type=st_name,
+                                cell_tags=cell_tags,
+                                facet_tags=facet_tags,
+                                compile_options=copts,
+                            )
+                            kernels.update(kpmg)
+                            sources.update(spmg)
+                        elif not isinstance(blk_pc, str):
+                            raise TypeError(
+                                f"Unsupported FieldSplit sub-PC type {type(blk_pc).__name__}."
+                            )
+
+                sub_vecs = [
+                    DryRunVec(m_i.num_owned_total_dofs, block_size=m_i.block_size, dtype=m_i.dtype)
+                    for m_i in self._meshes
+                ]
+                self.u_vec = DryRunVec(0, dtype=self.mesh_gpu.dtype, sub_vecs=sub_vecs)
+                self._dry_run_report = DryRunReport(
+                    problem_type="NonlinearProblem[blocked]",
+                    scalar_type=self.mesh_gpu.scalar_type,
+                    kernels=kernels,
+                    sources=sources,
+                )
+            except Exception:
+                self.close()
+                raise
+            return
+
+        assert isinstance(F, ufl.Form)
+        assert not isinstance(u, Sequence)
+        u_single: Any = u
+        self.V = u_single.function_space
+        self._bcs = list(bcs) if bcs is not None else []
+        self.comm = getattr(self.V.mesh, "comm", None)
+        st = mesh_gpu.scalar_type if mesh_gpu is not None else _infer_dry_run_scalar_type(self.V)
+        np_dtype = np.float32 if st == "float32" else np.float64
+        st_name = st
+
+        self._info = extract_form_data(
+            F,
+            V=self.V,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=(u_single,),
+            dtype=np_dtype,
+        )
+        extracted_single = [self._info]
+        constants_single: dict[ufl.Constant, Any] = dict(self._info.constants_map)
+        if P is not None:
+            info_p = extract_form_data(
+                P,
+                V=self.V,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                exclude_coefficients=(u_single,),
+                dtype=np_dtype,
+            )
+            extracted_single.append(info_p)
+            constants_single.update(info_p.constants_map)
+        self._single_consts_map = constants_single
+        self._dry_run_const_objs = tuple(constants_single.keys())
+        self._dry_run_const_set = set(self._dry_run_const_objs)
+        self._dry_run_const_map = dict(constants_single)
+        self._all_coeff_objs = tuple(self._info.coeff_arrays.keys())
+        self._bc_dofs = extract_bcs(self.V, self._bcs, dtype=np_dtype).local_dofs
+        self._owns_mesh = mesh_gpu is None
+        self.mesh_gpu = (
+            mesh_for_extracted_forms(
+                self.V, *extracted_single, bcs=self._bcs, scalar_type=st, device="dry_run"
+            )
+            if mesh_gpu is None
+            else mesh_gpu
+        )
+        for c_obj, arr in self._info.coeff_arrays.items():
+            self._dry_run_coeff_bufs[c_obj] = _dry_run_coeff_buf(
+                arr, self.mesh_gpu.dtype, label=repr(c_obj)
+            )
+
+        try:
+            kr, sr, _ = dry_run_compile_form(
+                "residual", F, mode="residual", scalar_type=st_name, compile_options=copts
+            )
+            kernels.update(kr)
+            sources.update(sr)
+            jac_form_s = ufl.derivative(F, u_single)
+            kj, sj, _ = dry_run_compile_form(
+                "jacobian_action",
+                jac_form_s,
+                mode="action",
+                scalar_type=st_name,
+                compile_options=copts,
+                cache_jacobian_data=cache_jacobian_data,
+            )
+            kernels.update(kj)
+            sources.update(sj)
+            if compile_diag:
+                kd, sd, _ = dry_run_compile_form(
+                    "jacobian_diag",
+                    jac_form_s,
+                    mode="diagonal",
+                    scalar_type=st_name,
+                    compile_options=copts,
+                )
+                kernels.update(kd)
+                sources.update(sd)
+            if P is not None:
+                kp, sp, _ = dry_run_compile_form(
+                    "p_action",
+                    P,
+                    mode="action",
+                    scalar_type=st_name,
+                    compile_options=copts,
+                    cache_jacobian_data=cache_jacobian_data,
+                )
+                kernels.update(kp)
+                sources.update(sp)
+                if compile_diag:
+                    kpd, spd, _ = dry_run_compile_form(
+                        "p_diag", P, mode="diagonal", scalar_type=st_name, compile_options=copts
+                    )
+                    kernels.update(kpd)
+                    sources.update(spd)
+            target_form = P if P is not None else jac_form_s
+            if isinstance(self._pc_cfg, BlockJacobi) or (
+                isinstance(self._pc_cfg, str) and self._pc_cfg.lower() == "block_jacobi"
+            ):
+                kbj, sbj = dry_run_compile_block_jacobi(
+                    "p" if P is not None else "jacobian",
+                    target_form,
+                    self.mesh_gpu.block_size,
+                    scalar_type=st_name,
+                    compile_options=copts,
+                )
+                kernels.update(kbj)
+                sources.update(sbj)
+            elif isinstance(self._pc_cfg, PMG):
+                kpmg, spmg = dry_run_validate_pmg(
+                    "pmg",
+                    target_form,
+                    self.V,
+                    self._bcs,
+                    self._pc_cfg,
+                    scalar_type=st_name,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    compile_options=copts,
+                )
+                kernels.update(kpmg)
+                sources.update(spmg)
+
+            self.u_vec = DryRunVec(
+                self.mesh_gpu.num_owned_total_dofs,
+                block_size=self.mesh_gpu.block_size,
+                dtype=self.mesh_gpu.dtype,
+            )
+            self._dry_run_report = DryRunReport(
+                problem_type="NonlinearProblem",
+                scalar_type=self.mesh_gpu.scalar_type,
+                kernels=kernels,
+                sources=sources,
+            )
+        except Exception:
+            self.close()
+            raise
+
     def _ensure_fieldsplit_sub_pcs(self) -> None:
         if not self._pending_fieldsplit_sub_pcs or self._fieldsplit_sub_pcs_attached:
             return
@@ -2326,8 +3312,37 @@ class NonlinearProblem:
                 _refresh_pmg_options(sub_pc, obj)
 
     @property
+    def snes(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "NonlinearProblem.snes is not available in dry_run mode (requires PETSc/CUDA)."
+            )
+        return self._snes
+
+    @snes.setter
+    def snes(self, value: Any) -> None:
+        self._snes = value
+
+    @property
     def ksp(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "NonlinearProblem.ksp is not available in dry_run mode (requires PETSc/CUDA)."
+            )
         return self.snes.getKSP()
+
+    @property
+    def is_dry_run(self) -> bool:
+        """Return True if this solver was constructed in ``dry_run`` mode."""
+        return bool(getattr(self, "_dry_run", False))
+
+    def dry_run_report(self) -> DryRunReport:
+        """Return the :class:`DryRunReport` (only available in ``dry_run`` mode)."""
+        if not self.is_dry_run or self._dry_run_report is None:
+            raise RuntimeError(
+                "NonlinearProblem.dry_run_report() is only available in dry_run mode."
+            )
+        return self._dry_run_report
 
     @property
     def pmg(self) -> PMultigrid | None:
@@ -2359,10 +3374,16 @@ class NonlinearProblem:
 
     def coefficient_buffer(self, coeff: Any) -> Any:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``coeff``."""
+        if getattr(self, "_dry_run", False):
+            if coeff not in self._dry_run_coeff_bufs:
+                raise KeyError(f"Coefficient {coeff!r} has no backing dry_run buffer.")
+            return self._dry_run_coeff_bufs[coeff]
         return self.problem.get_coefficient_buffer(coeff)
 
     def sync_to_device(self) -> int:
         """Upload host ``self.u`` into live GPU ``self.u_vec``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         if self._is_nested:
             sub_vecs = self.u_vec.getNestSubVecs()
@@ -2376,6 +3397,8 @@ class NonlinearProblem:
 
     def sync_to_host(self) -> int:
         """Download live GPU ``self.u_vec`` into host ``self.u``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         if self._is_nested:
             sub_vecs = self.u_vec.getNestSubVecs()
@@ -2389,16 +3412,27 @@ class NonlinearProblem:
 
     def mark_coefficients_dirty(self) -> None:
         """Notify PETSc Jacobian/PC operators that GPU coefficients changed."""
+        if getattr(self, "_dry_run", False):
+            return
         self.problem.mark_coefficients_dirty()
 
     def get_fieldsplit_is(self) -> tuple[Any, ...]:
         """Return PETSc ``IS`` tuple for ``PCFIELDSPLIT`` (nested problems only)."""
         if not self._is_nested:
             raise TypeError("get_fieldsplit_is() is only available for nested NonlinearProblem.")
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "NonlinearProblem.get_fieldsplit_is() is not available in dry_run mode "
+                "(requires PETSc/CUDA)."
+            )
         return tuple(self.problem.get_fieldsplit_is())
 
     def set_update(self, callback: Callable[[Any, int], None] | None) -> None:
         """Register a PETSc ``SNESSetUpdate`` callback invoked before each Newton iteration."""
+        _validate_callback(callback, name="set_update")
+        if getattr(self, "_dry_run", False):
+            self._update_cb = callback
+            return
         self.problem.set_update(callback)
 
     def update_coefficients(
@@ -2406,6 +3440,22 @@ class NonlinearProblem:
         values: Mapping[Any, Any] | Iterable[Any] | None = None,
     ) -> None:
         """Update auxiliary coefficients in-place on GPU (host arrays, Functions, or GPU vecs)."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                pairs_dr: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
+            elif isinstance(values, Mapping):
+                pairs_dr = list(values.items())
+            else:
+                pairs_dr = [(c, c) for c in values]
+            for c, val in pairs_dr:
+                buf = self._dry_run_coeff_bufs.get(c)
+                if buf is None:
+                    continue
+                _validate_dry_run_coeff_value(
+                    c, val, int(buf.size), self.mesh_gpu.dtype, label="coefficient"
+                )
+            return
+
         is_dist = comm_size(self.comm) > 1
         if values is None:
             pairs: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
@@ -2430,6 +3480,26 @@ class NonlinearProblem:
 
     def update_constants(self, values: Mapping[Any, Any] | None = None) -> None:
         """Update DOLFINx/UFL ``Constant`` values in-place across residual/Jacobian."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                for c in self._dry_run_const_objs:
+                    if hasattr(c, "value"):
+                        self._dry_run_const_map[c] = np.asarray(
+                            c.value, dtype=self.mesh_gpu.dtype
+                        ).ravel()
+            else:
+                for k, v in values.items():
+                    if k not in self._dry_run_const_set:
+                        raise KeyError(f"Constant {k!r} is not part of the compiled form.")
+                    self._dry_run_const_map[k] = np.asarray(v, dtype=self.mesh_gpu.dtype).ravel()
+            if self._dry_run_const_objs:
+                pack_form_constants(
+                    self._dry_run_const_objs,
+                    dtype=self.mesh_gpu.dtype,
+                    overrides=self._dry_run_const_map,
+                )
+            return
+
         cmap = self._all_consts_map if self._is_nested else self._single_consts_map
         if not cmap and values is None:
             return
@@ -2446,6 +3516,31 @@ class NonlinearProblem:
 
     def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
         """Update Dirichlet BC values in-place, or rebuild GPU BC masks if DOFs changed."""
+        if getattr(self, "_dry_run", False):
+            if self._is_nested:
+                if bcs is not None:
+                    self._bcs_per_block = _route_block_bcs(self.V, bcs)
+                    self._bcs = [bc for blk in self._bcs_per_block for bc in blk]
+                for i in range(len(self.V)):
+                    bc_data = extract_bcs(
+                        self.V[i], self._bcs_per_block[i], dtype=self._meshes[i].dtype
+                    )
+                    self._bc_dofs_per_block[i] = bc_data.local_dofs
+                    self._meshes[i].set_bcs(
+                        bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                        bc_data.values,
+                    )
+                return
+            if bcs is not None:
+                self._bcs = list(bcs)
+            bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
+            self._bc_dofs = bc_data.local_dofs
+            self.mesh_gpu.set_bcs(
+                bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                bc_data.values,
+            )
+            return
+
         if self._is_nested:
             if bcs is not None:
                 self._bcs_per_block = _route_block_bcs(self.V, bcs)
@@ -2515,6 +3610,24 @@ class NonlinearProblem:
         check_convergence: bool = True,
     ) -> Any:
         """Solve ``F(u; v) = 0`` on GPU and return ``self.u`` (populating ``self.result``)."""
+        if getattr(self, "_dry_run", False):
+            self.result = SolveResult(
+                converged=True,
+                reason=0,
+                iterations=0,
+                solve_time=0.0,
+                compile_time=self._compile_time,
+                residual_norm=0.0,
+                linear_iterations=0,
+                nonlinear_iterations=0,
+                h2d_bytes=0,
+                d2h_bytes=0,
+                dry_run=True,
+            )
+            if check_convergence:
+                self.result.raise_for_status()
+            return self.u
+
         h2d_bytes = self.sync_to_device() if sync else 0
         self.problem.apply_bc_to_vec(self.u_vec)
         self._ensure_fieldsplit_sub_pcs()
@@ -2552,6 +3665,8 @@ class NonlinearProblem:
 
     def kernel_stats(self) -> dict[str, KernelStats]:
         """Return compiled ``KernelStats`` across SNES and PMG kernels."""
+        if getattr(self, "_dry_run", False):
+            return {}
         stats: dict[str, KernelStats] = dict(self.problem.kernel_stats())
         if self._pmg is not None:
             for k, v in self._pmg.kernel_stats().items():
@@ -2608,6 +3723,7 @@ def block_mat_shell(
     device_id: int | None = None,
 ) -> BlockMatShell:
     """Build a GPU-resident mixed-space ``BlockMatShell`` (PETSc ``MatNest``) from DOLFINx."""
+    assert_cuda_mode("block_mat_shell")
     if not spaces:
         raise ValueError("spaces must be a non-empty sequence of DOLFINx FunctionSpaces.")
     st = petsc_scalar_type()
@@ -2739,12 +3855,13 @@ class TransientProblem:
         petsc_options_prefix: str | None = None,
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
-        mesh_gpu: MeshGPU | None = None,
+        mesh_gpu: MeshGPU | DryRunMesh | None = None,
         compile_options: CompileOptions | None = None,
         autotune: bool = False,
         cache_jacobian_data: bool = False,
         validate: bool = True,
         device_id: int | None = None,
+        device: DeviceMode | None = None,
     ) -> None:
         t_compile_start = time.perf_counter()
 
@@ -2794,9 +3911,21 @@ class TransientProblem:
                     context="TransientProblem",
                 )
 
-        PETSc = _import_petsc()
-        st = petsc_scalar_type()
-        np_dtype = np.float32 if st == "float32" else np.float64
+        resolved_mode = resolve_device_mode(device, mesh_gpu=mesh_gpu)
+        self._dry_run: bool = resolved_mode == "dry_run"
+        self._dry_run_report: DryRunReport | None = None
+        self._dry_run_coeff_bufs: dict[Any, DryRunBuffer] = {}
+        self._dry_run_const_objs: tuple[Any, ...] = ()
+        self._dry_run_const_set: set[Any] = set()
+        self._dry_run_const_map: dict[Any, npt.NDArray[Any]] = {}
+        self._ts: Any = None
+        self._snes: Any = None
+        self._ksp: Any = None
+        self._shift: float = 1.0
+        self._shift_const: ufl.Constant | None = None
+        self._pre_step_cb: Callable[[Any], None] | None = None
+        self._post_step_cb: Callable[[Any], None] | None = None
+        self._monitor_cb: Callable[[Any, int, float, Any], None] | None = None
         copts = compile_options or CompileOptions()
 
         self.F: ufl.Form = F
@@ -2806,8 +3935,6 @@ class TransientProblem:
         self.u_dot: Any = u_dot
         self.V: Any = u.function_space
         self._bcs: list[Any] = list(bcs) if bcs is not None else []
-        comm = getattr(self.V.mesh, "comm", None)
-        self.comm = comm if comm is not None else PETSc.COMM_SELF
         self._closed = False
         self._prefix = (
             petsc_options_prefix
@@ -2816,11 +3943,40 @@ class TransientProblem:
         )
         self._petsc_options: dict[str, Any] = dict(petsc_options) if petsc_options else {}
         self._applied_option_keys: list[str] = []
-        self._stream = get_petsc_stream()
         self._coeff_scatters: dict[Any, ForwardScatter] = {}
         self._pmg: PMultigrid | None = None
         self.result: SolveResult | None = None
         self._compile_options = copts
+        self.problem: Any = None
+
+        if self._dry_run:
+            self.comm = getattr(self.V.mesh, "comm", None)
+            self._init_dry_run(
+                F=F,
+                u=u,
+                u_dot=u_dot,
+                G=G,
+                P=P,
+                shift_constant=shift_constant,
+                time_constant=time_constant,
+                pre_step=pre_step,
+                post_step=post_step,
+                monitor=monitor,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                mesh_gpu=mesh_gpu,
+                copts=copts,
+                cache_jacobian_data=cache_jacobian_data,
+            )
+            self._compile_time: float = time.perf_counter() - t_compile_start
+            return
+
+        PETSc = _import_petsc()
+        st = petsc_scalar_type()
+        np_dtype = np.float32 if st == "float32" else np.float64
+        comm = getattr(self.V.mesh, "comm", None)
+        self.comm = comm if comm is not None else PETSc.COMM_SELF
+        self._stream = get_petsc_stream()
 
         info_if = extract_form_data(
             F,
@@ -2981,17 +4137,274 @@ class TransientProblem:
             self.close()
             raise
 
-        self._compile_time: float = time.perf_counter() - t_compile_start
+        self._compile_time = time.perf_counter() - t_compile_start
+
+    def _init_dry_run(
+        self,
+        *,
+        F: ufl.Form,
+        u: Any,
+        u_dot: Any,
+        G: ufl.Form | None,
+        P: ufl.Form | None,
+        shift_constant: ufl.Constant | None,
+        time_constant: ufl.Constant | None,
+        pre_step: Callable[[Any], None] | None,
+        post_step: Callable[[Any], None] | None,
+        monitor: Callable[[Any, int, float, Any], None] | None,
+        cell_tags: Any | None,
+        facet_tags: Any | None,
+        mesh_gpu: MeshGPU | DryRunMesh | None,
+        copts: CompileOptions,
+        cache_jacobian_data: bool,
+    ) -> None:
+        st = mesh_gpu.scalar_type if mesh_gpu is not None else _infer_dry_run_scalar_type(self.V)
+        np_dtype = np.float32 if st == "float32" else np.float64
+        st_name: Any = st
+
+        info_if = extract_form_data(
+            F,
+            V=self.V,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            exclude_coefficients=(u, u_dot),
+            dtype=np_dtype,
+        )
+        extracted_list = [info_if]
+        coeff_arrays: dict[Any, npt.NDArray[Any]] = dict(info_if.coeff_arrays)
+        constants_map: dict[ufl.Constant, Any] = dict(info_if.constants_map)
+
+        if G is not None:
+            info_rhs = extract_form_data(
+                G,
+                V=self.V,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                exclude_coefficients=(u, u_dot),
+                dtype=np_dtype,
+            )
+            extracted_list.append(info_rhs)
+            coeff_arrays.update(info_rhs.coeff_arrays)
+            constants_map.update(info_rhs.constants_map)
+
+        if P is not None:
+            info_p = extract_form_data(
+                P,
+                V=self.V,
+                cell_tags=cell_tags,
+                facet_tags=facet_tags,
+                exclude_coefficients=(u, u_dot),
+                dtype=np_dtype,
+            )
+            extracted_list.append(info_p)
+            coeff_arrays.update(info_p.coeff_arrays)
+            constants_map.update(info_p.constants_map)
+
+        self._all_coeff_objs = tuple(coeff_arrays.keys())
+        self._consts_map = constants_map
+        self._dry_run_const_objs = tuple(constants_map.keys())
+        self._dry_run_const_set = set(self._dry_run_const_objs)
+        self._dry_run_const_map = dict(constants_map)
+        self._bc_dofs = extract_bcs(self.V, self._bcs, dtype=np_dtype).local_dofs
+        self._owns_mesh = mesh_gpu is None
+        self.mesh_gpu = (
+            mesh_for_extracted_forms(
+                self.V, *extracted_list, bcs=self._bcs, scalar_type=st, device="dry_run"
+            )
+            if mesh_gpu is None
+            else mesh_gpu
+        )
+        for c_obj, arr in coeff_arrays.items():
+            self._dry_run_coeff_bufs[c_obj] = _dry_run_coeff_buf(
+                arr, self.mesh_gpu.dtype, label=repr(c_obj)
+            )
+
+        domains = F.ufl_domains()
+        if not domains:
+            raise ValueError("ifunction_form has no UFL domain.")
+        self._shift_const = (
+            shift_constant if shift_constant is not None else ufl.Constant(domains[0])
+        )
+        self._shift = 1.0
+        if time_constant is not None and time_constant not in self._dry_run_const_set:
+            self._dry_run_const_set.add(time_constant)
+        if self._shift_const not in self._dry_run_const_set:
+            self._dry_run_const_set.add(self._shift_const)
+
+        kernels: dict[str, DryRunKernelSummary] = {}
+        sources: dict[str, str] = {}
+        compile_diag = _needs_scalar_diagonal(self._pc_cfg, self._petsc_options)
+        try:
+            kif, sif, _ = dry_run_compile_form(
+                "ifunction", F, mode="residual", scalar_type=st_name, compile_options=copts
+            )
+            kernels.update(kif)
+            sources.update(sif)
+
+            d_u = ufl.TrialFunction(self.V)
+            ijac_form = ufl.derivative(F, u, d_u) + self._shift_const * ufl.derivative(
+                F, u_dot, d_u
+            )
+            kij, sij, _ = dry_run_compile_form(
+                "ijacobian_action",
+                ijac_form,
+                mode="action",
+                scalar_type=st_name,
+                compile_options=copts,
+                cache_jacobian_data=cache_jacobian_data,
+            )
+            kernels.update(kij)
+            sources.update(sij)
+            if compile_diag:
+                kijd, sijd, _ = dry_run_compile_form(
+                    "ijacobian_diag",
+                    ijac_form,
+                    mode="diagonal",
+                    scalar_type=st_name,
+                    compile_options=copts,
+                )
+                kernels.update(kijd)
+                sources.update(sijd)
+
+            if G is not None:
+                kg, sg, _ = dry_run_compile_form(
+                    "rhs", G, mode="residual", scalar_type=st_name, compile_options=copts
+                )
+                kernels.update(kg)
+                sources.update(sg)
+
+            if P is not None:
+                kp, sp, _ = dry_run_compile_form(
+                    "p_action",
+                    P,
+                    mode="action",
+                    scalar_type=st_name,
+                    compile_options=copts,
+                    cache_jacobian_data=cache_jacobian_data,
+                )
+                kernels.update(kp)
+                sources.update(sp)
+                if compile_diag:
+                    kpd, spd, _ = dry_run_compile_form(
+                        "p_diag", P, mode="diagonal", scalar_type=st_name, compile_options=copts
+                    )
+                    kernels.update(kpd)
+                    sources.update(spd)
+
+            target_form = P if P is not None else ijac_form
+            if isinstance(self._pc_cfg, BlockJacobi) or (
+                isinstance(self._pc_cfg, str) and self._pc_cfg.lower() == "block_jacobi"
+            ):
+                kbj, sbj = dry_run_compile_block_jacobi(
+                    "p" if P is not None else "ijacobian",
+                    target_form,
+                    self.mesh_gpu.block_size,
+                    scalar_type=st_name,
+                    compile_options=copts,
+                )
+                kernels.update(kbj)
+                sources.update(sbj)
+            elif isinstance(self._pc_cfg, PMG):
+                kpmg, spmg = dry_run_validate_pmg(
+                    "pmg",
+                    target_form,
+                    self.V,
+                    self._bcs,
+                    self._pc_cfg,
+                    scalar_type=st_name,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    compile_options=copts,
+                )
+                kernels.update(kpmg)
+                sources.update(spmg)
+
+            self.u_vec = DryRunVec(
+                self.mesh_gpu.num_owned_total_dofs,
+                block_size=self.mesh_gpu.block_size,
+                dtype=self.mesh_gpu.dtype,
+            )
+            if pre_step is not None:
+                self.set_pre_step(pre_step)
+            if post_step is not None:
+                self.set_post_step(post_step)
+            if monitor is not None:
+                self.set_monitor(monitor)
+
+            self._dry_run_report = DryRunReport(
+                problem_type="TransientProblem",
+                scalar_type=self.mesh_gpu.scalar_type,
+                kernels=kernels,
+                sources=sources,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def ts(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "TransientProblem.ts is not available in dry_run mode (requires PETSc/CUDA)."
+            )
+        return self._ts
+
+    @ts.setter
+    def ts(self, value: Any) -> None:
+        self._ts = value
+
+    @property
+    def snes(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "TransientProblem.snes is not available in dry_run mode (requires PETSc/CUDA)."
+            )
+        return self._snes
+
+    @snes.setter
+    def snes(self, value: Any) -> None:
+        self._snes = value
+
+    @property
+    def ksp(self) -> Any:
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError(
+                "TransientProblem.ksp is not available in dry_run mode (requires PETSc/CUDA)."
+            )
+        return self._ksp
+
+    @ksp.setter
+    def ksp(self, value: Any) -> None:
+        self._ksp = value
+
+    @property
+    def is_dry_run(self) -> bool:
+        """Return True if this solver was constructed in ``dry_run`` mode."""
+        return bool(getattr(self, "_dry_run", False))
+
+    def dry_run_report(self) -> DryRunReport:
+        """Return the :class:`DryRunReport` (only available in ``dry_run`` mode)."""
+        if not self.is_dry_run or self._dry_run_report is None:
+            raise RuntimeError(
+                "TransientProblem.dry_run_report() is only available in dry_run mode."
+            )
+        return self._dry_run_report
 
     @property
     def shift(self) -> float:
         """Return the latest PETSc ``TS`` shift ``a`` in ``dF/du + a * dF/du_dot``."""
+        if getattr(self, "_dry_run", False):
+            return float(self._shift)
         return float(self.problem.shift)
 
     @property
     def shift_constant(self) -> ufl.Constant:
         """Return the UFL ``Constant`` bound to PETSc's ``TS`` shift."""
-        return self.problem.shift_constant
+        if getattr(self, "_dry_run", False):
+            assert self._shift_const is not None
+            return self._shift_const
+        sc: ufl.Constant = self.problem.shift_constant
+        return sc
 
     @property
     def pmg(self) -> PMultigrid | None:
@@ -3008,14 +4421,26 @@ class TransientProblem:
 
     def set_pre_step(self, callback: Callable[[Any], None] | None) -> None:
         """Register a PETSc ``TSSetPreStep`` callback."""
+        _validate_callback(callback, name="set_pre_step")
+        if getattr(self, "_dry_run", False):
+            self._pre_step_cb = callback
+            return
         self.ts.setPreStep(callback)
 
     def set_post_step(self, callback: Callable[[Any], None] | None) -> None:
         """Register a PETSc ``TSSetPostStep`` callback."""
+        _validate_callback(callback, name="set_post_step")
+        if getattr(self, "_dry_run", False):
+            self._post_step_cb = callback
+            return
         self.ts.setPostStep(callback)
 
     def set_monitor(self, callback: Callable[[Any, int, float, Any], None] | None) -> None:
         """Register a PETSc ``TSMonitorSet`` callback."""
+        _validate_callback(callback, name="set_monitor")
+        if getattr(self, "_dry_run", False):
+            self._monitor_cb = callback
+            return
         self.ts.setMonitor(callback)
 
     def solution_vec(self, block: int | None = None) -> Any:
@@ -3026,22 +4451,32 @@ class TransientProblem:
 
     def coefficient_buffer(self, coeff: Any) -> Any:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``coeff``."""
+        if getattr(self, "_dry_run", False):
+            if coeff not in self._dry_run_coeff_bufs:
+                raise KeyError(f"Coefficient {coeff!r} has no backing dry_run buffer.")
+            return self._dry_run_coeff_bufs[coeff]
         return self.problem.get_coefficient_buffer(coeff)
 
     def sync_to_device(self) -> int:
         """Upload host ``self.u`` into live GPU ``self.u_vec``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         function_to_cuda_vec(self.u, self.u_vec)
         return _function_owned_nbytes(self.u, itemsize)
 
     def sync_to_host(self) -> int:
         """Download live GPU ``self.u_vec`` into host ``self.u``, returning bytes transferred."""
+        if getattr(self, "_dry_run", False):
+            return 0
         itemsize = self.mesh_gpu.dtype.itemsize
         cuda_vec_to_function(self.u_vec, self.u, scatter_forward=True)
         return _function_owned_nbytes(self.u, itemsize)
 
     def mark_coefficients_dirty(self) -> None:
         """Notify PETSc IJacobian/PC operators that GPU coefficients changed."""
+        if getattr(self, "_dry_run", False):
+            return
         self.problem.mark_coefficients_dirty()
 
     def update_coefficients(
@@ -3049,6 +4484,22 @@ class TransientProblem:
         values: Mapping[Any, Any] | Iterable[Any] | None = None,
     ) -> None:
         """Update auxiliary coefficients in-place on GPU (host arrays, Functions, or GPU vecs)."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                pairs_dr: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
+            elif isinstance(values, Mapping):
+                pairs_dr = list(values.items())
+            else:
+                pairs_dr = [(c, c) for c in values]
+            for c, val in pairs_dr:
+                buf = self._dry_run_coeff_bufs.get(c)
+                if buf is None:
+                    continue
+                _validate_dry_run_coeff_value(
+                    c, val, int(buf.size), self.mesh_gpu.dtype, label="coefficient"
+                )
+            return
+
         is_dist = comm_size(self.comm) > 1
         if values is None:
             pairs: list[tuple[Any, Any]] = [(c, c) for c in self._all_coeff_objs]
@@ -3073,6 +4524,26 @@ class TransientProblem:
 
     def update_constants(self, values: Mapping[Any, Any] | None = None) -> None:
         """Update DOLFINx/UFL ``Constant`` values in-place across all compiled TS operators."""
+        if getattr(self, "_dry_run", False):
+            if values is None:
+                for c in self._dry_run_const_objs:
+                    if hasattr(c, "value"):
+                        self._dry_run_const_map[c] = np.asarray(
+                            c.value, dtype=self.mesh_gpu.dtype
+                        ).ravel()
+            else:
+                for k, v in values.items():
+                    if k not in self._dry_run_const_set:
+                        raise KeyError(f"Constant {k!r} is not part of the compiled form.")
+                    self._dry_run_const_map[k] = np.asarray(v, dtype=self.mesh_gpu.dtype).ravel()
+            if self._dry_run_const_objs:
+                pack_form_constants(
+                    self._dry_run_const_objs,
+                    dtype=self.mesh_gpu.dtype,
+                    overrides=self._dry_run_const_map,
+                )
+            return
+
         if values is None:
             if not self._consts_map:
                 return
@@ -3088,6 +4559,17 @@ class TransientProblem:
 
     def update_bcs(self, bcs: Sequence[Any] | None = None) -> None:
         """Update Dirichlet BC values in-place, or rebuild GPU BC masks if DOFs changed."""
+        if getattr(self, "_dry_run", False):
+            if bcs is not None:
+                self._bcs = list(bcs)
+            bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
+            self._bc_dofs = bc_data.local_dofs
+            self.mesh_gpu.set_bcs(
+                bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+                bc_data.values,
+            )
+            return
+
         if bcs is not None:
             self._bcs = list(bcs)
         bc_data = extract_bcs(self.V, self._bcs, dtype=self.mesh_gpu.dtype)
@@ -3126,6 +4608,30 @@ class TransientProblem:
         """Integrate forward in time on GPU and return ``self.u`` (populating ``self.result``)."""
         if t_end is None and max_steps is None:
             raise ValueError("Specify at least one of `t_end` or `max_steps`.")
+
+        if getattr(self, "_dry_run", False):
+            if dt is not None and float(dt) < 0.0:
+                raise ValueError(f"Time step dt must be non-negative, got {dt}.")
+            if exact_final_time is not None:
+                _validate_exact_final_time_name(exact_final_time)
+            t_final = float(t0) if t0 is not None else 0.0
+            self.result = SolveResult(
+                converged=True,
+                reason=0,
+                iterations=0,
+                solve_time=0.0,
+                compile_time=self._compile_time,
+                residual_norm=0.0,
+                linear_iterations=0,
+                nonlinear_iterations=0,
+                final_time=t_final,
+                h2d_bytes=0,
+                d2h_bytes=0,
+                dry_run=True,
+            )
+            if check_convergence:
+                self.result.raise_for_status()
+            return self.u
 
         PETSc = _import_petsc()
         if t0 is not None:
@@ -3183,6 +4689,8 @@ class TransientProblem:
 
     def kernel_stats(self) -> dict[str, KernelStats]:
         """Return compiled ``KernelStats`` across TS and PMG kernels."""
+        if getattr(self, "_dry_run", False):
+            return {}
         stats: dict[str, KernelStats] = dict(self.problem.kernel_stats())
         if self._pmg is not None:
             for k, v in self._pmg.kernel_stats().items():

@@ -20,6 +20,7 @@ class SolveResult:
     final_time: float | None = None
     h2d_bytes: int = 0
     d2h_bytes: int = 0
+    dry_run: bool = False
 
     def raise_for_status(self) -> None:
         """Raise :class:`ConvergenceError` if the solver did not converge."""

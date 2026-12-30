@@ -143,6 +143,8 @@ def solve_cufem(
         t_solve = time.perf_counter() - t1
         assert prob.result is not None
         reason = prob.result.reason
+        converged = prob.result.converged
+        dry_run = prob.result.dry_run
         n_steps = prob.result.iterations
 
     e_final = _free_energy(comm, u_gpu, eps)
@@ -151,6 +153,8 @@ def solve_cufem(
         "compile_s": t_compile,
         "its": n_steps,
         "converged_reason": reason,
+        "converged": converged,
+        "dry_run": dry_run,
         "energy_init": e_init,
         "energy_final": e_final,
     }
@@ -342,7 +346,9 @@ def main() -> None:
         if args.output:
             print(f"  output:  {args.output}")
 
-    if res["cufem"] is not None and res["cufem"]["converged_reason"] <= 0:
+    if res["cufem"] is not None and not res["cufem"].get(
+        "converged", res["cufem"]["converged_reason"] > 0
+    ):
         raise SystemExit(f"cufem solve failed: reason={res['cufem']['converged_reason']}")
     if res["dolfinx"] is not None and res["dolfinx"]["converged_reason"] <= 0:
         raise SystemExit(f"dolfinx solve failed: reason={res['dolfinx']['converged_reason']}")

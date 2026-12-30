@@ -1,5 +1,10 @@
 """Optional DOLFINx adapter layer for GPU-resident matrix-free FEM solves with cufem."""
 
+from cufem.dolfinx._dry_run import (
+    DeviceMode,
+    DryRunKernelSummary,
+    DryRunReport,
+)
 from cufem.dolfinx.evaluators import (
     CompiledScalar,
     CompiledVector,
@@ -55,6 +60,9 @@ __all__ = [
     "CompiledScalar",
     "CompiledVector",
     "ConvergenceError",
+    "DeviceMode",
+    "DryRunKernelSummary",
+    "DryRunReport",
     "ExtractedFormData",
     "FieldSplit",
     "Krylov",

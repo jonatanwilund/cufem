@@ -166,6 +166,8 @@ def solve_cufem(
         assert prob.result is not None
         its = prob.result.iterations
         reason = prob.result.reason
+        converged = prob.result.converged
+        dry_run = prob.result.dry_run
 
     energy = float(
         cdx.assemble_scalar(
@@ -178,6 +180,8 @@ def solve_cufem(
         "compile_s": t_compile,
         "its": its,
         "converged_reason": reason,
+        "converged": converged,
+        "dry_run": dry_run,
         "energy": energy,
         "pc": pc,
     }
@@ -344,7 +348,9 @@ def main() -> None:
         if args.output:
             print(f"  output:  {args.output}")
 
-    if res["cufem"] is not None and res["cufem"]["converged_reason"] <= 0:
+    if res["cufem"] is not None and not res["cufem"].get(
+        "converged", res["cufem"]["converged_reason"] > 0
+    ):
         raise SystemExit(f"cufem solve failed: reason={res['cufem']['converged_reason']}")
     if res["dolfinx"] is not None and res["dolfinx"]["converged_reason"] <= 0:
         raise SystemExit(f"dolfinx solve failed: reason={res['dolfinx']['converged_reason']}")

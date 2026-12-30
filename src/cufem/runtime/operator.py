@@ -10,16 +10,10 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
-from cufem.cufc.codegen.kernel_facets import generate_facet_cuda_source
-from cufem.cufc.codegen.kernel_simplex import (
-    generate_bc_identity_source,
-    generate_simplex_cuda_source,
-)
-from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+from cufem.cufc.codegen.kernel_simplex import generate_bc_identity_source
 from cufem.cufc.frontend.ufl_analysis import FormMode, FormSpec, analyze_form
-from cufem.cufc.ir.gpu_ir import KernelIR, QDataLayout, lower_integral_to_ir
-from cufem.cufc.ir.qdata_split import split_jacobian_qdata, with_qdata_layout
-from cufem.cufc.ir.sum_factorization import SumFactPlan, plan_sum_factorization
+from cufem.cufc.ir.gpu_ir import KernelIR, QDataLayout
+from cufem.cufc.ir.sum_factorization import SumFactPlan
 from cufem.cufc.jit.introspection import _import_cuda_core, _import_cuda_driver, get_device_info
 from cufem.cufc.jit.nvrtc_backend import (
     CompiledKernel,
@@ -32,7 +26,11 @@ from cufem.cufc.optimize.strategy import (
     DofmapLayout,
     ExecutionStrategy,
     LaunchPlan,
-    select_launch_plan,
+)
+from cufem.cufc.pipeline import (
+    GeneratedKernel,
+    _generate_ir_source,
+    _generate_single_integral_source,
 )
 from cufem.runtime.mesh_gpu import MeshGPU
 
@@ -1008,6 +1006,50 @@ class BoundOperator:
                     launch_fn(stream, self._bc_cfg, self._bc_add_ker, *self._bc_add_args)
 
 
+def _compile_generated_kernel(
+    gk: GeneratedKernel,
+    *,
+    device_id: int,
+    compile_options: CompileOptions | None,
+    warn_on_spills: bool,
+) -> MatrixFreeOperator:
+    threads_per_block = gk.block_dim[0] * gk.block_dim[1] * gk.block_dim[2]
+    compiled = compile_cuda_kernel(
+        gk.source,
+        gk.name,
+        options=compile_options,
+        device_id=device_id,
+        block_size=threads_per_block,
+        warn_on_spills=warn_on_spills,
+    )
+    setup_op = (
+        _compile_generated_kernel(
+            gk.qdata_setup,
+            device_id=device_id,
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        )
+        if gk.qdata_setup is not None
+        else None
+    )
+    return MatrixFreeOperator(
+        form_spec=gk.form_spec,
+        ir=gk.ir,
+        plan=gk.plan,
+        source=gk.source,
+        compiled=compiled,
+        scalar_type=gk.scalar_type,
+        block_dim=gk.block_dim,
+        cells_per_block=gk.cells_per_block,
+        dofmap_layout=gk.dofmap_layout,
+        device_id=device_id,
+        sum_factorization=gk.sum_factorization,
+        qdata_setup_op=setup_op,
+        num_qdata_slots=gk.num_qdata_slots,
+        qdata_layout=gk.qdata_layout,
+    )
+
+
 def _compile_ir_to_operator(
     spec: FormSpec,
     ir: KernelIR,
@@ -1023,77 +1065,24 @@ def _compile_ir_to_operator(
     warn_on_spills: bool,
     plan_override: LaunchPlan | None = None,
 ) -> MatrixFreeOperator:
-    scalar_bits = 32 if scalar_type == "float32" else 64
     dev_info = get_device_info(device_id)
-    plan = (
-        plan_override
-        if plan_override is not None
-        else select_launch_plan(
-            ir,
-            scalar_bits=scalar_bits,
-            device_info=dev_info,
-            max_regs_32bit=max_regs_32bit,
-            strategy_override=strategy,
-            subwarp_size_override=subwarp_size,
-        )
-    )
-    sf_plan: SumFactPlan | None = None
-    if ir.integral_type in ("exterior_facet", "interior_facet"):
-        source, actual_block, actual_cpb, actual_layout = generate_facet_cuda_source(
-            ir,
-            plan,
-            scalar_type=scalar_type,
-        )
-    else:
-        if plan.strategy in (
-            ExecutionStrategy.BLOCK_3D_SUMFACT,
-            ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
-        ):
-            sf_plan = plan_sum_factorization(ir)
-            if sf_plan is None:
-                raise ValueError(
-                    f"Strategy {plan.strategy.value!r} requires a tensor-product element "
-                    f"compatible with sum-factorization (cell={ir.cell_type.name})."
-                )
-            source, actual_block, actual_cpb, actual_layout = generate_tensor_cuda_source(
-                ir,
-                sf_plan,
-                plan,
-                scalar_type=scalar_type,
-                cells_per_block_override=cells_per_block,
-                min_blocks_per_sm_override=min_blocks_per_sm,
-            )
-        else:
-            source, actual_block, actual_cpb, actual_layout = generate_simplex_cuda_source(
-                ir,
-                plan,
-                scalar_type=scalar_type,
-                cells_per_block_override=cells_per_block,
-                min_blocks_per_sm_override=min_blocks_per_sm,
-            )
-    threads_per_block = actual_block[0] * actual_block[1] * actual_block[2]
-    compiled = compile_cuda_kernel(
-        source,
-        ir.name,
-        options=compile_options,
-        device_id=device_id,
-        block_size=threads_per_block,
-        warn_on_spills=warn_on_spills,
-    )
-    return MatrixFreeOperator(
-        form_spec=spec,
-        ir=ir,
-        plan=plan,
-        source=source,
-        compiled=compiled,
+    gk = _generate_ir_source(
+        spec,
+        ir,
         scalar_type=scalar_type,
-        block_dim=actual_block,
-        cells_per_block=actual_cpb,
-        dofmap_layout=actual_layout,
+        device_info=dev_info,
+        max_regs_32bit=max_regs_32bit,
+        cells_per_block=cells_per_block,
+        min_blocks_per_sm=min_blocks_per_sm,
+        strategy=strategy,
+        subwarp_size=subwarp_size,
+        plan_override=plan_override,
+    )
+    return _compile_generated_kernel(
+        gk,
         device_id=device_id,
-        sum_factorization=sf_plan,
-        num_qdata_slots=ir.num_qdata_slots,
-        qdata_layout=ir.qdata_layout if ir.num_qdata_slots > 0 else None,
+        compile_options=compile_options,
+        warn_on_spills=warn_on_spills,
     )
 
 
@@ -1114,75 +1103,24 @@ def _compile_single_integral(
     cache_jacobian_data: bool = False,
     use_active_cells: bool = False,
 ) -> MatrixFreeOperator:
-    from dataclasses import replace
-
-    scalar_bits = 32 if scalar_type == "float32" else 64
-    ir = lower_integral_to_ir(
+    dev_info = get_device_info(device_id)
+    gk = _generate_single_integral_source(
         spec,
-        integral_index=integral_index,
-        name=kernel_name,
-        scalar_bytes=scalar_bits // 8,
-    )
-    if use_active_cells and ir.integral_type == "cell" and ir.subdomain_id == "everywhere":
-        ir = replace(ir, name=f"{ir.name}_sub", use_active_cells=True)
-    if cache_jacobian_data and ir.mode == "action" and ir.integral_type == "cell":
-        split = split_jacobian_qdata(ir)
-        if split is not None:
-            dev_info = get_device_info(device_id)
-            action_plan = select_launch_plan(
-                split.action_ir,
-                scalar_bits=scalar_bits,
-                device_info=dev_info,
-                max_regs_32bit=max_regs_32bit,
-                strategy_override=strategy,
-                subwarp_size_override=subwarp_size,
-            )
-            qd_layout = (
-                QDataLayout.CELL_SOA
-                if action_plan.strategy == ExecutionStrategy.ONE_THREAD_PER_CELL
-                else QDataLayout.QPOINT_SOA
-            )
-            split = with_qdata_layout(split, qd_layout)
-            setup_op = _compile_ir_to_operator(
-                spec,
-                split.setup_ir,
-                scalar_type=scalar_type,
-                device_id=device_id,
-                max_regs_32bit=max_regs_32bit,
-                cells_per_block=None,
-                min_blocks_per_sm=None,
-                strategy=None,
-                subwarp_size=None,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
-            )
-            action_op = _compile_ir_to_operator(
-                spec,
-                split.action_ir,
-                scalar_type=scalar_type,
-                device_id=device_id,
-                max_regs_32bit=max_regs_32bit,
-                cells_per_block=cells_per_block,
-                min_blocks_per_sm=min_blocks_per_sm,
-                strategy=strategy,
-                subwarp_size=subwarp_size,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
-                plan_override=action_plan,
-            )
-            action_op.qdata_setup_op = setup_op
-            return action_op
-
-    return _compile_ir_to_operator(
-        spec,
-        ir,
+        integral_index,
         scalar_type=scalar_type,
-        device_id=device_id,
+        device_info=dev_info,
         max_regs_32bit=max_regs_32bit,
         cells_per_block=cells_per_block,
         min_blocks_per_sm=min_blocks_per_sm,
         strategy=strategy,
         subwarp_size=subwarp_size,
+        kernel_name=kernel_name,
+        cache_jacobian_data=cache_jacobian_data,
+        use_active_cells=use_active_cells,
+    )
+    return _compile_generated_kernel(
+        gk,
+        device_id=device_id,
         compile_options=compile_options,
         warn_on_spills=warn_on_spills,
     )
