@@ -109,7 +109,6 @@ def solve_cufem(
     problem: dict[str, Any],
     *,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Solve 2D SIPG DG Poisson GPU-resident via ``cufem.dolfinx.LinearProblem``."""
     import cufem.dolfinx as cdx
@@ -121,28 +120,25 @@ def solve_cufem(
         problem["L"],
         bcs=[],
         u=u_gpu,
-        petsc_options={
-            "ksp_type": "cg",
-            "pc_type": "jacobi",
-            "ksp_rtol": 1e-12,
-            "ksp_atol": 1e-14,
-            "ksp_max_it": 4000,
-        },
+        solver="cg",
+        pc="jacobi",
+        rtol=1e-12,
+        atol=1e-14,
+        max_it=4000,
         compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
     ) as prob:
         t_compile = time.perf_counter() - t0
         t1 = time.perf_counter()
-        prob.solve()
+        prob.solve(check_convergence=False)
         t_solve = time.perf_counter() - t1
-        its = int(prob.ksp.getIterationNumber())
-        reason = int(prob.ksp.getConvergedReason())
+        assert prob.result is not None
+        its = prob.result.iterations
+        reason = prob.result.reason
 
     err_sq = float(
         cdx.assemble_scalar(
             (u_gpu - problem["u_ex"]) ** 2 * problem["dx_q"],
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         )
     )
     return u_gpu, {
@@ -196,7 +192,6 @@ def run(
     backend: str = "cufem",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 2D SIPG DG Poisson example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -210,9 +205,7 @@ def run(
     u_gpu = u_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, cufem_info = solve_cufem(problem, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
 

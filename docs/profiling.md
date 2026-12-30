@@ -12,7 +12,7 @@ This guide covers **external NVIDIA and PETSc CLI workflows** (`compute-sanitize
 
 - `CompileOptions(lineinfo=True)` (default) embeds line mapping for `nsys`, `ncu`, and `compute-sanitizer` with negligible runtime overhead.
 - Never benchmark with `CompileOptions(debug=True)` (disables device optimizations).
-- Pass `warn_on_spills=True` (default) so `inspect_kernel()` prints register counts and flags any `LOCAL_SIZE_BYTES > 0`.
+- Pass `compile_options=CompileOptions(warn_on_spills=True)` (default) so `inspect_kernel()` prints register counts and flags any `LOCAL_SIZE_BYTES > 0`.
 
 To inspect SASS instructions (e.g., `LDL`/`STL` spill instructions or load widths) of any compiled kernel cached in `$CUFEM_CACHE_DIR`:
 
@@ -118,5 +118,5 @@ Key sections in `ncu-ui` (or `--print-summary per-kernel`):
 1. **Validate correctness & safety**: Run `compute-sanitizer` (`memcheck` + `racecheck` when touching shared memory/barriers) with `--report-api-errors no --error-exitcode 1`.
 2. **Verify zero unintended copies**: Confirm `CpuToGpu == 0` and `GpuToCpu == 0` in `-log_view`.
 3. **Check timeline bottlenecks**: Run `nsys profile` to separate kernel time, Python overhead, and MPI halo/collective stalls.
-4. **Tune the kernel**: Inspect `op.compiled.stats` / `nvdisasm` / `ncu --set full` and keep `warn_on_spills=True` enabled.
+4. **Tune the kernel**: Inspect `prob.kernel_stats()` / `prob.result` (`SolveResult`) / `nvdisasm` / `ncu --set full` and keep `CompileOptions(warn_on_spills=True)` enabled.
 5. **Re-benchmark cleanly**: Measure final wall time without `debug=True`, `CUDA_LAUNCH_BLOCKING`, or `-log_view_gpu_time`.

@@ -332,7 +332,7 @@ def test_ts_qdata_caching_shift_and_bdf_history() -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
-    """cufem.dolfinx NonlinearProblem and ts_problem forward cache_jacobian_data cleanly."""
+    """cufem.dolfinx NonlinearProblem and TransientProblem forward cache_jacobian_data cleanly."""
     dfem = pytest.importorskip("dolfinx.fem")
     dmesh = pytest.importorskip("dolfinx.mesh")
     mpi = pytest.importorskip("mpi4py.MPI")

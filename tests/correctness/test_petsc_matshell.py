@@ -738,7 +738,7 @@ def test_block_snes_mismatched_device_id_raises() -> None:
 
 @pytest.mark.gpu
 def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
-    """Verify pre-bound P_form matches Jacobian action/diag with coeff, const, and owned_meshes."""
+    """Verify pre-bound P matches Jacobian action/diag with coeff, const, and owned_meshes."""
     from cufem.petsc.snes import SNESProblem
     from cufem.petsc.ts import TSProblem
 
@@ -787,7 +787,7 @@ def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
             np.testing.assert_allclose(yp.getArray(readonly=True), yj.getArray(readonly=True))
             np.testing.assert_allclose(dp.getArray(readonly=True), dj.getArray(readonly=True))
             assert prob._bound_p is not None and prob._bound_p_diag is not None
-            # Update coeff + constant and verify pre-bound P_form stays synchronized.
+            # Update coeff + constant and verify pre-bound P stays synchronized.
             prob.update_coefficient(kappa, kappa_np * 1.7)
             prob.update_constants({alpha: 3.5})
             prob.jac_mat.mult(dxv, yj)

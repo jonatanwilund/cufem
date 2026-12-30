@@ -118,47 +118,13 @@ def _energy_form(u_sol: Any, mu: float, lam: float) -> ufl.Form:
     return 0.5 * ufl.inner(_stress(u_sol, mu, lam), ufl.grad(u_sol)) * ufl.dx
 
 
-def _rigid_body_modes_3d(V: Any, bcs: list[Any] | None = None) -> list[Any]:
-    modes = []
-    for k in range(3):
-        fn = fem.Function(V)
-
-        def _trans(x: Any, _k: int = k) -> Any:
-            out = np.zeros((3, x.shape[1]), dtype=np.float64)
-            out[_k] = 1.0
-            return out
-
-        fn.interpolate(_trans)
-        modes.append(fn)
-    rot_specs = (
-        lambda x: np.vstack([np.zeros_like(x[0]), -x[2], x[1]]),
-        lambda x: np.vstack([x[2], np.zeros_like(x[0]), -x[0]]),
-        lambda x: np.vstack([-x[1], x[0], np.zeros_like(x[0])]),
-    )
-    for fn_expr in rot_specs:
-        fn = fem.Function(V)
-        fn.interpolate(fn_expr)
-        modes.append(fn)
-    if bcs:
-        for bc in bcs:
-            dofs_raw, _ = bc.dof_indices()
-            for fn in modes:
-                fn.x.array[dofs_raw] = 0.0
-        for fn in modes:
-            fn.x.scatter_forward()
-    return modes
-
-
 def solve_cufem(
     problem: dict[str, Any],
     *,
     pc: str = "block_jacobi",
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
-    """Solve 3D linear elasticity GPU-resident using CG + BlockJacobiPC, Jacobi, or PMG."""
-    import contextlib
-
+    """Solve 3D linear elasticity GPU-resident using CG + BlockJacobi, Jacobi, or PMG."""
     import cufem.dolfinx as cdx
 
     if pc not in ("block_jacobi", "jacobi", "pmg"):
@@ -168,81 +134,43 @@ def solve_cufem(
         raise ValueError("p-multigrid (--pc pmg) requires --degree >= 2.")
 
     u_gpu = fem.Function(problem["V"], name="u")
-    ksp_opts: dict[str, Any] = {
-        "ksp_type": "cg",
-        "ksp_rtol": 1e-12,
-        "ksp_atol": 1e-14,
-        "ksp_max_it": 2000,
-    }
-    if pc == "jacobi":
-        ksp_opts["pc_type"] = "jacobi"
+    pc_cfg: Any
+    if pc == "pmg":
+        pc_cfg = cdx.PMG(
+            smoother=cdx.Smoother(pc=cdx.BlockJacobi()),
+            coarse="gamg",
+            coarse_near_nullspace="rigid_body",
+        )
+    elif pc == "block_jacobi":
+        pc_cfg = cdx.BlockJacobi()
+    else:
+        pc_cfg = "jacobi"
 
     t0 = time.perf_counter()
-    with (
-        contextlib.ExitStack() as stack,
-        cdx.LinearProblem(
-            problem["a"],
-            problem["L"],
-            bcs=problem["bcs"],
-            u=u_gpu,
-            petsc_options=ksp_opts,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        ) as prob,
-    ):
-        if pc == "block_jacobi":
-            prob.shell.attach_block_jacobi(prob.ksp.getPC())
-        elif pc == "pmg":
-            msh = problem["msh"]
-            mu, lam = problem["mu"], problem["lam"]
-            clamp_facets, fdim = problem["clamp_facets"], problem["fdim"]
-            degrees = [1, degree] if degree <= 3 else [1, 2, degree]
-            spaces = []
-            a_levels = []
-            bcs_levels = []
-            u_zero = np.zeros(3, dtype=np.float64)
-            for p_lvl in degrees:
-                if p_lvl == degree:
-                    V_l = problem["V"]
-                    a_l = problem["a"]
-                    bcs_l = problem["bcs"]
-                else:
-                    V_l = fem.functionspace(msh, ("Lagrange", p_lvl, (3,)))
-                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
-                    a_l = ufl.inner(_stress(ul, mu, lam), ufl.grad(vl)) * ufl.dx
-                    dofs_l = fem.locate_dofs_topological(V_l, fdim, clamp_facets)
-                    bcs_l = [fem.dirichletbc(u_zero, dofs_l, V_l)]
-                spaces.append(V_l)
-                a_levels.append(a_l)
-                bcs_levels.append(bcs_l)
-            rbm = _rigid_body_modes_3d(spaces[0], bcs=bcs_levels[0])
-            pmg = stack.enter_context(
-                cdx.p_multigrid(
-                    a_levels,
-                    spaces,
-                    bcs=bcs_levels,
-                    fine_shell=prob.shell,
-                    assemble_coarse=True,
-                    smoother_pc_type="block_jacobi",
-                    coarse_pc_type="gamg",
-                    coarse_near_nullspace=rbm,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
-                )
-            )
-            pmg.configure_pc(prob.ksp.getPC())
+    with cdx.LinearProblem(
+        problem["a"],
+        problem["L"],
+        bcs=problem["bcs"],
+        u=u_gpu,
+        solver="cg",
+        pc=pc_cfg,
+        rtol=1e-12,
+        atol=1e-14,
+        max_it=2000,
+        compile_options=compile_options,
+    ) as prob:
         t_compile = time.perf_counter() - t0
         t1 = time.perf_counter()
-        prob.solve()
+        prob.solve(check_convergence=False)
         t_solve = time.perf_counter() - t1
-        its = int(prob.ksp.getIterationNumber())
-        reason = int(prob.ksp.getConvergedReason())
+        assert prob.result is not None
+        its = prob.result.iterations
+        reason = prob.result.reason
 
     energy = float(
         cdx.assemble_scalar(
             _energy_form(u_gpu, problem["mu"], problem["lam"]),
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         )
     )
     return u_gpu, {
@@ -300,7 +228,6 @@ def run(
     pc: str = "block_jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 3D linear elasticity example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -315,9 +242,7 @@ def run(
     u_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, cufem_info = solve_cufem(
-            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, cufem_info = solve_cufem(problem, pc=pc, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
 

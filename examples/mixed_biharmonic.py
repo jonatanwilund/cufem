@@ -2,8 +2,8 @@
 
 Solves the fourth-order biharmonic equation ``Delta^2 u = f`` with clamped BCs
 (``u = 0, du/dn = 0`` on the boundary) by introducing ``w = -Delta u`` as a symmetric
-2-field ``BlockMatShell`` (``MatNest``) solved with ``MINRES`` + ``PCFIELDSPLIT`` using
-the block-diagonal SPD preconditioner ``P = diag(M, K)``.
+2-field blocked ``cufem.dolfinx.LinearProblem`` (``MatNest``) solved with ``MINRES`` +
+``FieldSplit`` using the block-diagonal SPD preconditioner ``P = diag(M, K)``.
 
 Examples:
     # 2D Q2 mixed biharmonic solve on GPU (default)
@@ -23,7 +23,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import basix.ufl
 import numpy as np
 import ufl
 from dolfinx import fem, io, mesh
@@ -104,96 +103,55 @@ def solve_cufem(
     problem: dict[str, Any],
     *,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, Any, dict[str, Any]]:
-    """Solve mixed biharmonic GPU-resident via ``BlockMatShell`` + ``MINRES``."""
-    from petsc4py import PETSc
-
+    """Solve mixed biharmonic GPU-resident via blocked ``LinearProblem`` + ``MINRES``."""
     import cufem.dolfinx as cdx
 
-    msh = problem["msh"]
     V_w = problem["V_w"]
     V_u = problem["V_u"]
-    comm = msh.comm
-
-    W = ufl.FunctionSpace(
-        msh.ufl_domain(),
-        basix.ufl.mixed_element([V_w.ufl_element(), V_u.ufl_element()]),
-    )
-    w_m, u_m = ufl.TrialFunctions(W)
-    q_m, v_m = ufl.TestFunctions(W)
-    a_mix = (
-        w_m * q_m
-        - ufl.inner(ufl.grad(u_m), ufl.grad(q_m))
-        - ufl.inner(ufl.grad(w_m), ufl.grad(v_m))
-    ) * ufl.dx
-    P_mix = (w_m * q_m + ufl.inner(ufl.grad(u_m), ufl.grad(v_m))) * ufl.dx
-    L_u = -problem["f_rhs"] * ufl.TestFunction(V_u) * ufl.dx
+    w_tr, u_tr = ufl.TrialFunction(V_w), ufl.TrialFunction(V_u)
+    q_te, v_te = ufl.TestFunction(V_w), ufl.TestFunction(V_u)
+    a00 = w_tr * q_te * ufl.dx
+    a01 = -ufl.inner(ufl.grad(u_tr), ufl.grad(q_te)) * ufl.dx
+    a10 = -ufl.inner(ufl.grad(w_tr), ufl.grad(v_te)) * ufl.dx
+    a11_p = ufl.inner(ufl.grad(u_tr), ufl.grad(v_te)) * ufl.dx
+    L_u = -problem["f_rhs"] * v_te * ufl.dx
 
     w_gpu = fem.Function(V_w, name="w")
     u_gpu = fem.Function(V_u, name="u")
 
     t0 = time.perf_counter()
-    with cdx.block_mat_shell(
-        a_mix,
-        [V_w, V_u],
-        P=P_mix,
+    with cdx.LinearProblem(
+        [[a00, a01], [a10, None]],
+        [None, L_u],
+        P=[[a00, None], [None, a11_p]],
         bcs=[[], problem["bcs_u"]],
+        u=[w_gpu, u_gpu],
+        solver="minres",
+        pc=cdx.FieldSplit(
+            kind="additive",
+            blocks={
+                "w": cdx.Krylov("cg", pc="jacobi", rtol=1e-7),
+                "u": cdx.Krylov("cg", pc="jacobi", rtol=1e-7),
+            },
+        ),
+        rtol=1e-11,
+        atol=1e-13,
+        max_it=1500,
         compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
-    ) as bshell:
-        b_nest = bshell.create_nest_vec()
-        x_nest = bshell.create_nest_vec()
-        ksp = PETSc.KSP().create(comm=comm)
-        try:
-            ksp.setOperators(bshell.mat, bshell.p_mat)
-            ksp.setType("minres")
-            ksp.setTolerances(rtol=1e-11, atol=1e-13, max_it=1500)
-            pc = ksp.getPC()
-            pc.setType("fieldsplit")
-            is_w, is_u = bshell.get_fieldsplit_is()
-            pc.setFieldSplitIS(("w", is_w), ("u", is_u))
-            pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
-            pc.setUp()
-            sub_w, sub_u = pc.getFieldSplitSubKSP()
-            sub_w.setType("cg")
-            sub_w.getPC().setType("jacobi")
-            sub_w.setTolerances(rtol=1e-7)
-            sub_u.setType("cg")
-            sub_u.getPC().setType("jacobi")
-            sub_u.setTolerances(rtol=1e-7)
-
-            b_w, b_u = b_nest.getNestSubVecs()
-            b_w.set(0.0)
-            cdx.assemble_vector(
-                L_u,
-                out=b_u,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
-            )
-            t_compile = time.perf_counter() - t0
-
-            t1 = time.perf_counter()
-            bshell.lift_rhs(b_nest)
-            x_nest.set(0.0)
-            ksp.solve(b_nest, x_nest)
-            t_solve = time.perf_counter() - t1
-            its = int(ksp.getIterationNumber())
-            reason = int(ksp.getConvergedReason())
-
-            w_sol, u_sol = x_nest.getNestSubVecs()
-            cdx.cuda_vec_to_function(w_sol, w_gpu, scatter_forward=True)
-            cdx.cuda_vec_to_function(u_sol, u_gpu, scatter_forward=True)
-        finally:
-            ksp.destroy()
-            b_nest.destroy()
-            x_nest.destroy()
+    ) as prob:
+        t_compile = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        prob.solve(check_convergence=False)
+        t_solve = time.perf_counter() - t1
+        assert prob.result is not None
+        its = prob.result.iterations
+        reason = prob.result.reason
 
     err_sq = float(
         cdx.assemble_scalar(
             (u_gpu - problem["u_ex"]) ** 2 * ufl.dx,
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         )
     )
     return (
@@ -285,7 +243,6 @@ def run(
     backend: str = "cufem",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 2D mixed biharmonic example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -300,9 +257,7 @@ def run(
     w_ref = u_ref = None
 
     if backend in ("cufem", "both"):
-        w_gpu, u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        w_gpu, u_gpu, cufem_info = solve_cufem(problem, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         w_ref, u_ref, dolfinx_info = solve_dolfinx(problem)
 

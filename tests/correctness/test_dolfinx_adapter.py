@@ -347,7 +347,6 @@ def test_vector_and_scalar_constants_flat_offsets() -> None:
             mesh,
             constants={beta_c: beta_val, sigma_c: sigma_val},
             compile_options=opts,
-            warn_on_spills=False,
         ) as ts_p:
             u_v = ts_p.create_vec()
             udot_v = ts_p.create_vec()
@@ -609,7 +608,7 @@ def test_dolfinx_assemble_vector_and_scalar() -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 def test_dolfinx_snes_and_ts_problems() -> None:
-    """Verify snes_problem (nonlinear p-Laplacian) and ts_problem (heat + GPU bc_updater)."""
+    """Verify NonlinearProblem (p-Laplacian) and TransientProblem (heat + GPU bc_updater)."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
     msh = FakeMesh(coords, cells, "quadrilateral")
@@ -704,8 +703,8 @@ extern "C" __global__ void test_dx_time_bc(
 
 @pytest.mark.gpu
 @pytest.mark.petsc
-def test_dolfinx_block_mat_shell_and_p_multigrid() -> None:
-    """Verify block_mat_shell (Q2-Q1 Stokes) and p_multigrid (Q1->Q2 Poisson)."""
+def test_dolfinx_block_mat_shell_and_pmg() -> None:
+    """Verify block_mat_shell (Q2-Q1 Stokes) and LinearProblem(pc=PMG) (Q1->Q2 Poisson)."""
     skip_unless_float64()
     coords, cells = rect_mesh(6, 6, "quadrilateral")
     msh = FakeMesh(coords, cells, "quadrilateral")
@@ -715,7 +714,7 @@ def test_dolfinx_block_mat_shell_and_p_multigrid() -> None:
     dom = msh.ufl_domain()
     opts = CompileOptions()
 
-    # --- 1. p_multigrid Q1 -> Q2 Poisson ---
+    # --- 1. PMG Q1 -> Q2 Poisson ---
     a_levels = []
     bcs_levels = []
     for V_l in (V_q1, V_q2):
@@ -961,7 +960,7 @@ def test_compiled_vector_scalar_and_sync_device_to_function() -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 def test_tier1_nullspace_constants_and_pform() -> None:
-    """Verify keyed MatShell constants, nullspaces, P/P_form, shift_constant, and Block P."""
+    """Verify keyed MatShell constants, nullspaces, P, shift_constant, and Block P."""
     import numpy as np
     import ufl
     from dolfinx import fem, mesh
@@ -999,7 +998,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
             d1.destroy()
             d2.destroy()
 
-    # 2. Pure-Neumann LinearProblem with constant nullspace and P=P_form
+    # 2. Pure-Neumann LinearProblem with constant nullspace and P=
     x_sp = ufl.SpatialCoordinate(msh)
     a_neu = ufl.inner(ufl.grad(u_t), ufl.grad(v)) * ufl.dx
     P_neu = (ufl.inner(ufl.grad(u_t), ufl.grad(v)) + 0.1 * u_t * v) * ufl.dx
@@ -1023,7 +1022,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
         u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts_nw)
         assert abs(u_mean) < 1e-7
 
-    # 3. Single-field NonlinearProblem with P=P_form
+    # 3. Single-field NonlinearProblem with P=
     u_nl = fem.Function(V)
     f_rhs = fem.Constant(msh, np.float64(1.0))
     bcs_nl = [
@@ -1090,7 +1089,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
         assert prob.result is not None and prob.result.converged
         assert np.isclose(prob.shift, 20.0, rtol=1e-12)
 
-    # 5. block_mat_shell(..., P=P_form)
+    # 5. block_mat_shell(..., P=...)
     import basix.ufl
 
     Q = fem.functionspace(msh, ("Lagrange", 1))

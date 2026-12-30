@@ -34,10 +34,8 @@ from examples import (  # noqa: E402
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_poisson_equivalence() -> None:
-    opts = CompileOptions()
-    res = poisson.run(
-        dim=2, n=8, degree=2, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = poisson.run(dim=2, n=8, degree=2, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-10
@@ -49,10 +47,8 @@ def test_example_poisson_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_linear_elasticity_equivalence() -> None:
-    opts = CompileOptions()
-    res = linear_elasticity.run(
-        n=3, degree=1, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = linear_elasticity.run(n=3, degree=1, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-10
@@ -64,10 +60,8 @@ def test_example_linear_elasticity_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_hyperelasticity_equivalence() -> None:
-    opts = CompileOptions()
-    res = hyperelasticity.run(
-        n=2, degree=1, steps=2, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = hyperelasticity.run(n=2, degree=1, steps=2, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-9
@@ -78,10 +72,8 @@ def test_example_hyperelasticity_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_stokes_equivalence() -> None:
-    opts = CompileOptions()
-    res = stokes.run(
-        dim=2, n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = stokes.run(dim=2, n=6, degree=2, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["u_rel_err"] < 1e-8
@@ -93,10 +85,8 @@ def test_example_stokes_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_cahn_hilliard_equivalence() -> None:
-    opts = CompileOptions()
-    res = cahn_hilliard.run(
-        n=8, steps=3, dt=5e-6, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = cahn_hilliard.run(n=8, steps=3, dt=5e-6, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-8
@@ -107,10 +97,8 @@ def test_example_cahn_hilliard_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_sipg_dg_poisson_equivalence() -> None:
-    opts = CompileOptions()
-    res = sipg_dg_poisson.run(
-        n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = sipg_dg_poisson.run(n=6, degree=2, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-8
@@ -121,9 +109,9 @@ def test_example_sipg_dg_poisson_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_supg_convection_diffusion_equivalence() -> None:
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     res = supg_convection_diffusion.run(
-        n=8, degree=1, nu=1e-3, backend="both", compile_options=opts, warn_on_spills=False
+        n=8, degree=1, nu=1e-3, backend="both", compile_options=opts
     )
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
@@ -136,10 +124,8 @@ def test_example_supg_convection_diffusion_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_allen_cahn_equivalence() -> None:
-    opts = CompileOptions()
-    res = allen_cahn.run(
-        n=8, steps=3, dt=0.01, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = allen_cahn.run(n=8, steps=3, dt=0.01, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-8
@@ -151,10 +137,8 @@ def test_example_allen_cahn_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_mixed_biharmonic_equivalence() -> None:
-    opts = CompileOptions()
-    res = mixed_biharmonic.run(
-        n=6, degree=2, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = mixed_biharmonic.run(n=6, degree=2, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-7
@@ -165,10 +149,8 @@ def test_example_mixed_biharmonic_equivalence() -> None:
 @pytest.mark.dolfinx
 @pytest.mark.problem
 def test_example_helmholtz_equivalence() -> None:
-    opts = CompileOptions()
-    res = helmholtz.run(
-        n=8, degree=2, k=5.0, backend="both", compile_options=opts, warn_on_spills=False
-    )
+    opts = CompileOptions(warn_on_spills=False)
+    res = helmholtz.run(n=8, degree=2, k=5.0, backend="both", compile_options=opts)
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0
     assert res["rel_err"] < 1e-9
@@ -180,14 +162,13 @@ def test_example_helmholtz_equivalence() -> None:
 @pytest.mark.problem
 @pytest.mark.parametrize("discontinuous", [False, True])
 def test_example_curved_geometry_equivalence(discontinuous: bool) -> None:
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     res = curved_geometry.run(
         n=6,
         degree=2,
         discontinuous=discontinuous,
         backend="both",
         compile_options=opts,
-        warn_on_spills=False,
     )
     assert res["cufem"]["converged_reason"] > 0
     assert res["dolfinx"]["converged_reason"] > 0

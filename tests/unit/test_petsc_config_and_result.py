@@ -442,3 +442,59 @@ def test_petsc_classes_idempotent_close_and_kernel_stats() -> None:
     tp.close()
     tp.close()
     assert tp_ts.destroy_calls == 1
+
+
+def test_petsc_vec_not_misclassified_as_cuda_buffer(monkeypatch: Any) -> None:
+    """PETSc Vec objects expose .handle and .size (elements); never treat as cuda.core.Buffer."""
+    from contextlib import contextmanager
+
+    import numpy as np
+
+    from cufem.petsc import vec_interop
+
+    class _FakePetscCudaVec:
+        handle = 1234
+        size = 81  # element count, NOT 648 bytes
+
+        def getType(self) -> str:
+            return "seqcuda"
+
+        def getLocalSize(self) -> int:
+            return 81
+
+        def getCUDAHandle(self, mode: str) -> int:
+            return 0xDEAD
+
+        def restoreCUDAHandle(self, handle: int, mode: str) -> None:
+            return None
+
+    class _FakeBuf:
+        def __init__(self, size: int) -> None:
+            self.handle = 0xBEEF
+            self.size = size
+            self.copied_from: Any = None
+
+        def copy_from(self, src: Any, *, stream: Any) -> None:
+            self.copied_from = src
+
+    vec = _FakePetscCudaVec()
+    assert vec_interop.is_petsc_cuda_vec(vec) is True
+    assert vec_interop.is_cuda_buffer(vec) is False
+
+    src_buf = _FakeBuf(648)
+    dst_buf = _FakeBuf(648)
+    used_petsc_ctx = {"called": False}
+
+    @contextmanager
+    def _fake_petsc_vec_buffer(v: Any, mode: str) -> Any:
+        used_petsc_ctx["called"] = True
+        assert v is vec
+        assert mode == "r"
+        yield src_buf
+
+    monkeypatch.setattr(vec_interop, "petsc_vec_buffer", _fake_petsc_vec_buffer)
+    vec_interop.copy_value_to_device_buffer(
+        dst_buf, vec, dtype=np.float64, stream=None, label="coeff"
+    )
+    assert used_petsc_ctx["called"] is True
+    assert dst_buf.copied_from is src_buf

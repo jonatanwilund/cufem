@@ -708,3 +708,100 @@ def test_compiled_vector_apply_bc_mask_no_mutation_and_idempotent_close(
         ev.update_coefficients(None)
     ev.close()
     assert recorded["closed"] == 0  # externally owned mesh_gpu is not closed
+
+
+def test_linear_problem_kernel_stats_dedupes_shared_pmg_fine_shell() -> None:
+    """Shared fine-level PMG shells are reported once via LinearProblem.kernel_stats()."""
+    from cufem.petsc.pmultigrid import PMultigrid
+
+    class _FakeShell:
+        def __init__(self, stats: dict[str, Any]) -> None:
+            self._stats = stats
+
+        def kernel_stats(self) -> dict[str, Any]:
+            return dict(self._stats)
+
+    class _FakeTransfer:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def kernel_stats(self) -> dict[str, Any]:
+            return {"prolong": f"{self._tag}_p", "restrict": f"{self._tag}_r"}
+
+    def _make_pmg(shells: list[Any], transfers: list[Any]) -> PMultigrid:
+        p = object.__new__(PMultigrid)
+        p.level_shells = shells
+        p.transfers = transfers
+        return p
+
+    fine = _FakeShell({"action": "fine_a", "block_diag_asm": "fine_bj"})
+    mid = _FakeShell({"action": "mid_a"})
+    pmg_2 = _make_pmg([None, fine], [_FakeTransfer("t0")])
+    pmg_3 = _make_pmg([None, mid, fine], [_FakeTransfer("t0"), _FakeTransfer("t1")])
+
+    # Standalone PMG still reports all non-None level shells
+    assert set(pmg_2.kernel_stats()) == {
+        "level_1_action",
+        "level_1_block_diag_asm",
+        "transfer_0_prolong",
+        "transfer_0_restrict",
+    }
+
+    # Single-field 2-level LinearProblem: fine shell once, no pmg_level_1_*
+    lp2 = object.__new__(cdx.LinearProblem)
+    lp2._is_blocked = False
+    lp2.shell = fine  # type: ignore[assignment]
+    lp2.p_shell = None
+    lp2.rhs_op = None
+    lp2._rhs_ops = []
+    lp2._pmg = pmg_2
+    lp2._fieldsplit_pmgs = {}
+    assert set(lp2.kernel_stats()) == {
+        "action",
+        "block_diag_asm",
+        "pmg_transfer_0_prolong",
+        "pmg_transfer_0_restrict",
+    }
+
+    # Single-field 3-level LinearProblem: keeps intermediate level_1, excludes shared level_2
+    lp3 = object.__new__(cdx.LinearProblem)
+    lp3._is_blocked = False
+    lp3.shell = fine  # type: ignore[assignment]
+    lp3.p_shell = None
+    lp3.rhs_op = None
+    lp3._rhs_ops = []
+    lp3._pmg = pmg_3
+    lp3._fieldsplit_pmgs = {}
+    assert set(lp3.kernel_stats()) == {
+        "action",
+        "block_diag_asm",
+        "pmg_level_1_action",
+        "pmg_transfer_0_prolong",
+        "pmg_transfer_0_restrict",
+        "pmg_transfer_1_prolong",
+        "pmg_transfer_1_restrict",
+    }
+
+    # Blocked LinearProblem: excludes shared diagonal sub-shell from fieldsplit_0_pmg_*
+    class _FakeBlockShell:
+        def __init__(self, u_sh: Any) -> None:
+            self.sub_shells = [[u_sh, None], [None, None]]
+            self.p_shell = None
+
+        def kernel_stats(self) -> dict[str, Any]:
+            return {"block_00_action": "u_a", "block_00_block_diag_asm": "u_bj"}
+
+    lp_blk = object.__new__(cdx.LinearProblem)
+    lp_blk._is_blocked = True
+    lp_blk.shell = _FakeBlockShell(fine)  # type: ignore[assignment]
+    lp_blk.p_shell = None
+    lp_blk.rhs_op = None
+    lp_blk._rhs_ops = []
+    lp_blk._pmg = None
+    lp_blk._fieldsplit_pmgs = {0: pmg_2}
+    assert set(lp_blk.kernel_stats()) == {
+        "block_00_action",
+        "block_00_block_diag_asm",
+        "fieldsplit_0_pmg_transfer_0_prolong",
+        "fieldsplit_0_pmg_transfer_0_restrict",
+    }

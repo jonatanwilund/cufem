@@ -1,8 +1,9 @@
 """Taylor-Hood incompressible Stokes lid-driven cavity example (cufem vs. DOLFINx).
 
-Demonstrates mixed saddle-point ``BlockMatShell`` (``MatNest``) with a pressure mass-matrix
-Schur preconditioner ``P``, exact constant-pressure ``MatNullSpace``, ``MINRES`` +
-``PCFIELDSPLIT`` on GPU, and comparison against nested ``dolfinx.fem.petsc.LinearProblem``.
+Demonstrates a blocked ``cufem.dolfinx.LinearProblem`` (``MatNest``) with a pressure
+mass-matrix Schur preconditioner ``P``, declarative constant-pressure ``Nullspace``,
+``MINRES`` + ``FieldSplit`` (with optional auto-derived ``PMG`` on the velocity block)
+on GPU, and comparison against nested ``dolfinx.fem.petsc.LinearProblem``.
 
 Examples:
     # 2D Q2/Q1 lid-driven cavity on GPU (default)
@@ -25,7 +26,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import basix.ufl
 import numpy as np
 import ufl
 from dolfinx import fem, io, mesh
@@ -156,138 +156,53 @@ def solve_cufem(
     *,
     pc: str = "jacobi",
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, Any, dict[str, Any]]:
-    """Solve Stokes GPU-resident via ``BlockMatShell`` + ``MINRES`` + ``PCFIELDSPLIT``."""
-    import contextlib
-
-    from petsc4py import PETSc
-
+    """Solve Stokes GPU-resident via blocked ``LinearProblem`` + ``MINRES`` + ``FieldSplit``."""
     import cufem.dolfinx as cdx
-    from cufem.petsc import set_pc_jacobi_fix_diagonal
 
     if pc not in ("jacobi", "pmg"):
         raise ValueError(f"Invalid pc={pc!r}; choose 'jacobi' or 'pmg'.")
 
-    msh = problem["msh"]
     V_u = problem["V_u"]
     V_p = problem["V_p"]
-    comm = msh.comm
-    dim = int(problem["dim"])
-    degree = int(problem["degree"])
-
-    W = ufl.FunctionSpace(
-        msh.ufl_domain(),
-        basix.ufl.mixed_element([V_u.ufl_element(), V_p.ufl_element()]),
-    )
-    u_m, p_m = ufl.TrialFunctions(W)
-    v_m, q_m = ufl.TestFunctions(W)
-    a_stokes = (
-        ufl.inner(ufl.grad(u_m), ufl.grad(v_m)) - p_m * ufl.div(v_m) - q_m * ufl.div(u_m)
-    ) * ufl.dx
-    P_stokes = (ufl.inner(ufl.grad(u_m), ufl.grad(v_m)) + p_m * q_m) * ufl.dx
+    u_tr, p_tr = ufl.TrialFunction(V_u), ufl.TrialFunction(V_p)
+    v_te, q_te = ufl.TestFunction(V_u), ufl.TestFunction(V_p)
+    a00 = ufl.inner(ufl.grad(u_tr), ufl.grad(v_te)) * ufl.dx
+    a01 = -p_tr * ufl.div(v_te) * ufl.dx
+    a10 = -q_te * ufl.div(u_tr) * ufl.dx
+    a_pmass = p_tr * q_te * ufl.dx
 
     u_gpu = fem.Function(V_u, name="u")
     p_gpu = fem.Function(V_p, name="p")
+    u_block_pc: Any = (
+        cdx.PMG(coarse="gamg") if pc == "pmg" else cdx.Krylov("cg", pc="jacobi", rtol=1e-7)
+    )
 
     t0 = time.perf_counter()
-    with (
-        contextlib.ExitStack() as stack,
-        cdx.block_mat_shell(
-            a_stokes,
-            [V_u, V_p],
-            P=P_stokes,
-            bcs=[problem["bcs_u"], []],
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        ) as bshell,
-    ):
-        ns_vec = bshell.create_nest_vec()
-        b_nest = bshell.create_nest_vec()
-        x_nest = bshell.create_nest_vec()
-        ksp = PETSc.KSP().create(comm=comm)
-        try:
-            u_ns, p_ns = ns_vec.getNestSubVecs()
-            u_ns.set(0.0)
-            p_ns.set(1.0)
-            ns_vec.normalize()
-            ns = bshell.set_nullspace([ns_vec], transpose=True)
-
-            ksp.setOperators(bshell.mat, bshell.p_mat)
-            ksp.setType("minres")
-            ksp.setTolerances(rtol=1e-11, atol=1e-13, max_it=500)
-            ksp_pc = ksp.getPC()
-            ksp_pc.setType("fieldsplit")
-            is_u, is_p = bshell.get_fieldsplit_is()
-            ksp_pc.setFieldSplitIS(("u", is_u), ("p", is_p))
-            ksp_pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
-            if pc == "pmg":
-                assert bshell.p_shell is not None
-                u_fine_shell = bshell.p_shell.sub_shells[0][0]
-                assert u_fine_shell is not None
-                all_bdry = np.concatenate([problem["lid_facets"], problem["wall_facets"]])
-                fdim = problem["fdim"]
-                u_zero = np.zeros(dim, dtype=np.float64)
-                degrees = [1, degree] if degree <= 3 else [1, 2, degree]
-                u_spaces = []
-                a_u_levels = []
-                bcs_u_levels = []
-                for p_lvl in degrees:
-                    V_l = (
-                        V_u
-                        if p_lvl == degree
-                        else fem.functionspace(msh, ("Lagrange", p_lvl, (dim,)))
-                    )
-                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
-                    a_u_levels.append(ufl.inner(ufl.grad(ul), ufl.grad(vl)) * ufl.dx)
-                    dofs_l = fem.locate_dofs_topological(V_l, fdim, all_bdry)
-                    bcs_u_levels.append([fem.dirichletbc(u_zero, dofs_l, V_l)])
-                    u_spaces.append(V_l)
-                pmg_u = stack.enter_context(
-                    cdx.p_multigrid(
-                        a_u_levels,
-                        u_spaces,
-                        bcs=bcs_u_levels,
-                        fine_shell=u_fine_shell,
-                        assemble_coarse=True,
-                        coarse_pc_type="gamg",
-                        compile_options=compile_options,
-                        warn_on_spills=warn_on_spills,
-                    )
-                )
-                pmg_u.attach_to_fieldsplit(ksp_pc, split=0, sub_ksp_type="preonly")
-                _, sub_p = ksp_pc.getFieldSplitSubKSP()
-            else:
-                ksp_pc.setUp()
-                sub_u, sub_p = ksp_pc.getFieldSplitSubKSP()
-                sub_u.setType("cg")
-                sub_u.getPC().setType("jacobi")
-                set_pc_jacobi_fix_diagonal(sub_u.getPC(), False)
-                sub_u.setTolerances(rtol=1e-7)
-            sub_p.setType("cg")
-            sub_p.getPC().setType("jacobi")
-            set_pc_jacobi_fix_diagonal(sub_p.getPC(), False)
-            sub_p.setTolerances(rtol=1e-7)
-            t_compile = time.perf_counter() - t0
-
-            t1 = time.perf_counter()
-            b_nest.set(0.0)
-            bshell.lift_rhs(b_nest)
-            ns.remove(b_nest)
-            x_nest.set(0.0)
-            ksp.solve(b_nest, x_nest)
-            t_solve = time.perf_counter() - t1
-            its = int(ksp.getIterationNumber())
-            reason = int(ksp.getConvergedReason())
-
-            u_sol, p_sol = x_nest.getNestSubVecs()
-            cdx.cuda_vec_to_function(u_sol, u_gpu, scatter_forward=True)
-            cdx.cuda_vec_to_function(p_sol, p_gpu, scatter_forward=True)
-        finally:
-            ksp.destroy()
-            ns_vec.destroy()
-            b_nest.destroy()
-            x_nest.destroy()
+    with cdx.LinearProblem(
+        [[a00, a01], [a10, None]],
+        [None, None],
+        P=[[a00, None], [None, a_pmass]],
+        bcs=[problem["bcs_u"], []],
+        u=[u_gpu, p_gpu],
+        solver="minres",
+        pc=cdx.FieldSplit(
+            kind="additive",
+            blocks={"u": u_block_pc, "p": cdx.Krylov("cg", pc="jacobi", rtol=1e-7)},
+        ),
+        nullspace=cdx.Nullspace(constant_blocks=(False, True), transpose=True),
+        rtol=1e-11,
+        atol=1e-13,
+        max_it=500,
+        compile_options=compile_options,
+    ) as prob:
+        t_compile = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        prob.solve(check_convergence=False)
+        t_solve = time.perf_counter() - t1
+        assert prob.result is not None
+        its = prob.result.iterations
+        reason = prob.result.reason
 
     return (
         u_gpu,
@@ -396,7 +311,6 @@ def run(
     pc: str = "jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the Taylor-Hood Stokes lid-driven cavity example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -411,9 +325,7 @@ def run(
     u_ref = p_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, p_gpu, cufem_info = solve_cufem(
-            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, p_gpu, cufem_info = solve_cufem(problem, pc=pc, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, p_ref, dolfinx_info = solve_dolfinx(problem)
 

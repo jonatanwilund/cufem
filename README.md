@@ -21,13 +21,14 @@
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, broadcasts the winning config from rank 0 under MPI (`comm=`), and caches cubins both in-process (`clear_kernel_cache()`) and on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
-- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem`, `NonlinearProblem`, `block_snes_problem`, `mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, `CompiledScalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, and `p_multigrid`, with optional preconditioner forms (`P`), `set_nullspace()`/`set_near_nullspace()`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `LinearProblem.solve(warm_start=True)` (see [docs/dolfinx.md](docs/dolfinx.md)).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem` (single-field & blocked `MatNest`), `NonlinearProblem` (single-field & blocked `MatNest`), `TransientProblem`, `mat_shell`, `block_mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, and `CompiledScalar`, configured with typed solver/PC/nullspace dataclasses (`Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace`), `SolveResult`/`ConvergenceError`, GPU-resident `sync=False`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, `.kernel_stats()`, and idempotent `.close()` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
-  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, in-place `update_coefficient`/`update_constants`, unified serial + multi-GPU MPI via ghost-only double-overlapped `VecScatter` and rank-0 CUBIN-broadcasting `mpi_compile_guard`)
-  - `SNESProblem` & `BlockSNESProblem` (single-field and nested `MatNest`/`PCFIELDSPLIT` nonlinear Newton–Krylov `SNES` with optional `P_form`/`p_mat`, `set_update`, dynamic GPU BC DOF-set updates, and multi-GPU MPI)
-  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P_form`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
+  - Typed configs & diagnostics (`config.py`, `result.py`): `Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace`, `SolveResult`, and `ConvergenceError`
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, unified host/GPU `update_coefficient`/`update_constants`, `mark_coefficients_dirty()`, unified serial + multi-GPU MPI via ghost-only double-overlapped `VecScatter` and rank-0 CUBIN-broadcasting `mpi_compile_guard`)
+  - `SNESProblem` & `BlockSNESProblem` (single-field and nested `MatNest`/`PCFIELDSPLIT` nonlinear Newton–Krylov `SNES` with optional `P`/`p_mat`, `set_update`, dynamic GPU BC DOF-set updates, and multi-GPU MPI)
+  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, optional `P`/`p_mat`, public `shift`/`shift_constant`, GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`, and multi-GPU MPI)
   - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner with MPI block-halo assembly)
-  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with optional `P_form`/`p_shell`, `set_nullspace()`/`set_near_nullspace()`, and MPI-collective GPU `lift_rhs`)
+  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` accepting list-of-lists or mixed UFL forms, optional `P`/`p_shell`, `set_nullspace()`/`set_near_nullspace()`, and MPI-collective GPU `lift_rhs`)
   - `PMultigrid` (scalable $p$-multigrid with sum-factorized SoA `PTransferMat`, optional `MATAIJCUSPARSE` + `PCGAMG` coarse solves, `BlockJacobiPC` smoothers, non-SPD `FGMRES`/`GMRES`, `fine_shell` reuse, and `PCFIELDSPLIT` integration)
 - **Standalone CUDA Graph Replay (`cufem.runtime`)**: `CapturedOperatorGraph` records multi-stage operators for single-launch CUDA Graph replay (standalone runtime primitive, not wired into active `cufem.petsc` MPI hot paths).
 
@@ -108,7 +109,7 @@ with MeshGPU(coords, coord_dofmap, test_dofmap, num_dofs=n_dofs) as mesh:
 ### 2. GPU-Resident Implicit Time Stepping (`TSProblem`)
 
 ```python
-from cufem.petsc import TSProblem
+from cufem.petsc import BlockJacobi, BDF, TSProblem
 
 # Define DAE residual F(t, u, u_dot; v) = 0 in UFL
 with TSProblem(
@@ -116,11 +117,11 @@ with TSProblem(
     u,
     u_dot,
     mesh,
-    ts_type="bdf",
-    bdf_order=2,
-    autotune=True,  # Empirically tunes & caches IFunction + IJacobian on target GPU
+    P=p_form,                # Optional distinct preconditioner form
+    method=BDF(2),
+    pc=BlockJacobi(),        # Optional nodal b x b block-Jacobi PC
+    autotune=True,           # Empirically tunes & caches IFunction + IJacobian on target GPU
 ) as prob:
-    prob.attach_block_jacobi(prob.ksp.getPC())  # Optional nodal b x b block-Jacobi PC
     u_vec = prob.create_vec()
     # ... set initial condition on u_vec ...
     prob.ts.solve(u_vec)

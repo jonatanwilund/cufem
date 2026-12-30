@@ -39,17 +39,36 @@ with cdx.LinearProblem(
     L,
     bcs=bcs,
     u=uh,
-    petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-11},
+    solver="gmres",
+    pc="jacobi",
+    rtol=1e-11,
 ) as prob:
-    prob.solve()  # 100% GPU-resident lifting + Krylov solve; copies result into uh + scatter_forward()
+    prob.solve()  # 100% GPU-resident lifting + Krylov solve; populates prob.result & copies into uh
 
-    # Zero-reallocation continuation / parameter sweeps (also supports warm_start=True)
+    # Zero-reallocation continuation / parameter sweeps (also supports warm_start=True, sync=False)
     beta.value = np.array([0.5, -0.1], dtype=np.float64)
     kappa.interpolate(lambda x: 2.0 + 0.5 * x[0])
     prob.update_constants()
     prob.update_coefficients()
     prob.update_bcs()
     prob.solve(warm_start=True)
+
+# Blocked/mixed linear solve (e.g., Taylor-Hood Stokes with declarative Nullspace & PMG)
+with cdx.LinearProblem(
+    [[a00, a01], [a10, None]],
+    [None, None],
+    P=[[a00, None], [None, a_pmass]],
+    bcs=[bcs_u, []],
+    u=[uh, ph],
+    solver="minres",
+    pc=cdx.FieldSplit(
+        kind="additive",
+        blocks={"u": cdx.PMG(coarse="gamg"), "p": cdx.Krylov("cg", pc="jacobi", rtol=1e-7)},
+    ),
+    nullspace=cdx.Nullspace(constant_blocks=(False, True), transpose=True),
+    rtol=1e-11,
+) as stokes_prob:
+    stokes_prob.solve()
 
 # Rank-0 GPU scalar functional evaluation (supports dx, ds, dS, MeshTags, and MPI allreduce)
 energy = cdx.assemble_scalar(ufl.inner(ufl.grad(uh), ufl.grad(uh)) * ufl.dx)
@@ -61,9 +80,9 @@ with io.VTXWriter(msh.comm, "solution.bp", [uh]) as vtx:
 
 ---
 
-## 2. Nonlinear (`NonlinearProblem` / `snes_problem`) and Time-Dependent (`ts_problem`) Solves
+## 2. Nonlinear (`NonlinearProblem`) and Time-Dependent (`TransientProblem`) Solves
 
-### Nonlinear Newton–Krylov (`NonlinearProblem` & `SNES`)
+### Nonlinear Newton–Krylov (`NonlinearProblem` — single-field & blocked)
 
 ```python
 u = fem.Function(V)
@@ -76,23 +95,25 @@ with cdx.NonlinearProblem(
     F,
     u,
     bcs=bcs,
-    petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
+    solver=cdx.Newton("newtonls", rtol=1e-11, atol=1e-12, max_it=25),
+    linear_solver=cdx.Krylov("cg", rtol=1e-10),
+    pc=cdx.BlockJacobi(),  # Or "jacobi" / PMG(...)
 ) as prob:
-    # Optional for coupled vector PDEs: prob.attach_block_jacobi()
     prob.solve()
 
-    # Zero-reallocation continuation updates
+    # Zero-reallocation continuation updates (sync=False skips both entry H->D and exit D->H)
     alpha.value = 3.0
     lam.value = 0.5
     prob.update_constants()
     prob.update_coefficients()
     prob.update_bcs()
-    prob.solve()
+    prob.solve(sync=False)
+    prob.sync_to_host()
 ```
 
-For lower-level control over the PETSc `SNES` object and `VECCUDA` vectors, `cdx.snes_problem(F, u, bcs=bcs)` returns the underlying `SNESProblem` directly (with per-operator constant mapping via `info.constants_map`).
+For coupled multi-field nonlinear problems (e.g., Cahn–Hilliard), pass lists `[F0, F1], [c, mu]` and `pc=cdx.FieldSplit(...)` directly to `NonlinearProblem`. Live GPU sub-vectors are accessed via `prob.solution_vec(block)` and can be passed directly into `prob.update_coefficients({c_prev: prob.solution_vec(0)})` with zero host round trips.
 
-### Implicit & IMEX Time Integration (`TS`)
+### Implicit & IMEX Time Integration (`TransientProblem`)
 
 ```python
 u, u_dot = fem.Function(V), fem.Function(V)
@@ -101,44 +122,62 @@ nu = fem.Constant(msh, 0.05)
 F = (u_dot * v + nu * ufl.inner(ufl.grad(u), ufl.grad(v))) * ufl.dx
 
 # For 100% GPU-resident time-dependent Dirichlet BCs, pass bc_updater(t, d_g_bc, stream)
-with cdx.ts_problem(
+with cdx.TransientProblem(
     F,
     u,
     u_dot,
     bcs=bcs,
     time_constant=t_const,
     bc_updater=my_gpu_bc_kernel,  # Optional zero-host-sync GPU BC updater
-    ts_type="bdf",
-    bdf_order=2,
+    method=cdx.BDF(2, adapt="none"),
+    solver=cdx.Newton("newtonls", rtol=1e-10, atol=1e-12),
+    linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+    pc="jacobi",
 ) as prob:
-    u_vec = cdx.function_to_cuda_vec(u)
-    prob.ts.solve(u_vec)
-    cdx.cuda_vec_to_function(u_vec, u)
-    u_vec.destroy()
+    prob.solve(t0=0.0, t_end=1.0, dt=0.01)  # Populates prob.result; raises ConvergenceError on failure
 ```
+
+Callbacks can be passed at construction (`pre_step=`, `post_step=`, `monitor=`) or registered post-construction via `prob.set_pre_step(...)`, `prob.set_post_step(...)`, and `prob.set_monitor(...)` (useful when callbacks capture `prob.coefficient_buffer(...)`).
 
 ---
 
-## 3. Composable Builders & Preconditioners
+## 3. Composable Builders, Configs & Preconditioners
 
-| Helper | Returns | Purpose |
+| Helper / Config | Returns | Purpose |
 | --- | --- | --- |
+| `LinearProblem(a, L, ...)` | Context manager | End-to-end single-field or blocked (`MatNest`) GPU linear solve with optional `P`, declarative `nullspace=`/`near_nullspace=`, typed `solver=`/`pc=`, auto-derived `PMG` (including inside `FieldSplit` blocks), `warm_start=True`, `sync=False`, `assemble_rhs=False`, `SolveResult`/`ConvergenceError`, `.solution_vec(block=None)`, `.kernel_stats()`, and idempotent `.close()`. |
+| `NonlinearProblem(F, u, ...)` | Context manager | End-to-end single-field (`SNESProblem`, optional `P`, `cache_jacobian_data=True`) or blocked (`BlockSNESProblem` with `MatNest`/`FieldSplit`) GPU nonlinear solve, typed `solver=Newton(...)`/`linear_solver=Krylov(...)`/`pc=`, `sync=False`, `.solution_vec(block=None)`, `.coefficient_buffer()`, `mark_coefficients_dirty()`, `.kernel_stats()`, and idempotent `.close()`. |
+| `TransientProblem(F, u, u_dot, ...)` | Context manager | End-to-end implicit/IMEX PETSc `TS` (`method=BDF(2)` / `TimeMethod(...)`), optional `G=`, `P=`, `shift_constant=`, `time_constant=`, `bc_updater=`, constructor or setter `pre_step`/`post_step`/`monitor`, `sync=False`, `.solution_vec()`, `.coefficient_buffer()`, `.kernel_stats()`, and idempotent `.close()`. |
+| `Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace` | Frozen dataclasses | Re-exported typed configs from `cufem.petsc` with fail-fast compatibility checks (`validate=True`) and `petsc_options` escape hatch (always applied last). |
+| `SolveResult`, `ConvergenceError` | Dataclass / Exception | Structured solve telemetry (`converged`, `reason`, `iterations`, `solve_time`, `compile_time`, `residual_norm`, `linear_iterations`, `nonlinear_iterations`, `final_time`, `h2d_bytes`, `d2h_bytes`); `err.result` attached on failure. |
 | `mesh_from_dolfinx(V, ...)` | `MeshGPU` | Converts DOLFINx `Mesh` (`(N, 3) -> (N, gdim)`), owned-cell `dofmap`, exterior/interior facets, `MeshTags`, and `DirichletBC`s (`dolfinx.fem.set_bc`). |
-| `mat_shell(a, bcs=...)` | `MatShell` | GPU matrix-free linear operator with auto-extracted `Function` coefficients, cross-space `coeff_dofmaps`, `Constant`s, and `MeshTags`. |
+| `mat_shell(a, bcs=...)` | `MatShell` | Low-level GPU matrix-free linear operator with auto-extracted `Function` coefficients, cross-space `coeff_dofmaps`, `Constant`s, and `MeshTags`. |
+| `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Low-level mixed-space PETSc `MatNest` accepting list-of-lists or mixed UFL forms with optional `P` blocks. |
 | `assemble_vector(L, ...)` | `PETSc.Vec` (`VECCUDA`) | GPU assembly of rank-1 linear form `L(v)` (unmasked by default to match `dolfinx.fem.assemble_vector`). |
-| `CompiledVector(L, ...)` | Context manager | Reusable GPU-resident assembler for `L(v)` accepting live `VECCUDA`, `Function`, or raw `Buffer` coefficients/targets and in-place `Constant` updates (serial & MPI). |
+| `CompiledVector(L, ...)` | Context manager | Reusable GPU-resident assembler for `L(v)` with unified `update_constants()`/`update_coefficients()`, `apply_bc_mask=False`, `.kernel_stats()`, and idempotent `.close()`. |
 | `assemble_scalar(J, ...)` | `float` | GPU `mode="scalar"` reduction across `dx`/`ds`/`dS` + `MeshTags` with `MPI_SUM` across ranks. |
-| `CompiledScalar(J, ...)` | Context manager | Reusable GPU-resident rank-0 scalar functional evaluator accepting live `VECCUDA`, `Function`, or raw `Buffer` coefficients and in-place `Constant` updates (with `MPI_SUM`). |
-| `LinearProblem(a, L, ...)` | Context manager | End-to-end GPU linear solve with optional preconditioner form `P`, `set_nullspace()`/`set_near_nullspace()`, automatic `lift_rhs`, isolated PETSc options prefix, `warm_start=True`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, and `cuda_vec_to_function`. |
-| `NonlinearProblem(F, u, ...)` | Context manager | End-to-end single-field (`SNESProblem`, optional `P`, `cache_jacobian_data=True`) or nested multi-field (`BlockSNESProblem` with `MatNest`/`PCFIELDSPLIT`) GPU nonlinear solve, with `set_update()`, per-operator constants, `update_coefficients()`/`update_constants()`, and mutable `.bcs` / `update_bcs()` supporting BC DOF-set changes. |
-| `block_snes_problem(F, u, ...)` | `BlockSNESProblem` | Lower-level nested multi-field nonlinear Newton–Krylov solver with automatic cross-space state DOF maps and flat or per-block BC routing. |
-| `block_mat_shell(a, spaces, bcs=...)` | `BlockMatShell` | Mixed-space PETSc `MatNest` (e.g., Taylor–Hood Stokes) with optional `P` preconditioner blocks for `PCFIELDSPLIT` and `coeff_arrays`/`coeff_dofmaps` forwarding in `lift_rhs()`. |
-| `assemble_coarse_matrix(a_coarse, ...)` | `PETSc.Mat` | Assembles a $p=1$ coarse bilinear form on CPU via DOLFINx and converts it to GPU-resident `MATAIJCUSPARSE` (with optional near-nullspace, zeroing clamped Dirichlet BC DOFs before orthonormalization) for `PMultigrid`. |
-| `p_multigrid(a_levels, spaces, bcs=...)` | `PMultigrid` | GPU $p$-multigrid V/W-cycle hierarchy from coarse-to-fine DOLFINx spaces, forwarding per-level coefficients/constants, optional `fine_shell` reuse, opt-in `assemble_coarse=True` (`PCGAMG`/`PCHYPRE`/direct coarse; `PCGAMG` applies GPU-tuned defaults `mg_coarse_pc_gamg_threshold=0.02`, `process_eq_limit=1000`, `coarse_eq_limit=500`, overridable via `petsc_options`), `smoother_pc_type="block_jacobi"`, and `coarse_near_nullspace` (BC DOFs zeroed before orthonormalization; when `assemble_coarse=False` and `coarse_mat=None`, attaches to the coarse `MatShell` or raises `ValueError` if unsupported for `coarse_pc_type`). |
-| `snes_problem(F, u, bcs=...)` | `SNESProblem` | Nonlinear Newton–Krylov solver with exact symbolic `ufl.derivative` Jacobians, optional `P_form` preconditioner operator (`p_mat`), `cache_jacobian_data=True`, and per-operator constant tables on GPU (serial & multi-GPU MPI). |
-| `ts_problem(F, u, u_dot, ...)` | `TSProblem` | Implicit/IMEX PETSc `TS` with live `time_constant`, public `shift`/`shift_constant`, optional `P_form` preconditioner operator (`p_mat`), `cache_jacobian_data=True`, and GPU `bc_updater` (serial & multi-GPU MPI). |
+| `CompiledScalar(J, ...)` | Context manager | Reusable GPU-resident rank-0 scalar functional evaluator with unified `update_constants()`/`update_coefficients()`, `.kernel_stats()`, and idempotent `.close()`. |
+| `assemble_coarse_matrix(a_coarse, ...)` | `PETSc.Mat` | Assembles a $p=1$ coarse bilinear form on CPU via DOLFINx and converts it to GPU-resident `MATAIJCUSPARSE` (zeroing clamped Dirichlet BC DOFs before orthonormalizing any near-nullspace) for `PMultigrid`. |
 | `function_to_cuda_vec` / `cuda_vec_to_function` | `PETSc.Vec` / `Function` | Explicit host↔GPU transfers at setup and I/O boundaries (with `u.x.scatter_forward()`). |
 | `sync_bcs_to_gpu` / `sync_function_to_device` / `sync_device_to_function` | `None` / `Function` | Push updated DOLFINx `DirichletBC`s or auxiliary `Function`s to GPU, or copy a raw GPU `Buffer` back into a `Function` (with `scatter_forward()`). |
+
+---
+
+## 3.5 Migrating from `v0.4.x` to `v0.5.0`
+
+| `v0.4.x` | `v0.5.0` |
+| --- | --- |
+| `cdx.p_multigrid(a_levels, spaces, ...)` | `cdx.LinearProblem(a, L, ..., pc=cdx.PMG(...))` |
+| `cdx.snes_problem(F, u, ...)` / `cdx.block_snes_problem(...)` | `cdx.NonlinearProblem(F, u, ...)` (single-field or `[F0, F1], [u0, u1]`) |
+| `cdx.ts_problem(F, u, u_dot, ...)` | `cdx.TransientProblem(F, u, u_dot, ..., method=cdx.BDF(2))` |
+| `cdx.block_mat_shell` + manual `KSP` / `MatNullSpace` | `cdx.LinearProblem([[a00, a01], [a10, None]], ..., pc=cdx.FieldSplit(...), nullspace=cdx.Nullspace(...))` |
+| `P_form=...` (`SNESProblem`, `TSProblem`) | `P=...` everywhere |
+| `options_prefix=...` | `petsc_options_prefix=...` |
+| `warn_on_spills=...` / `max_regs_32bit=...` wrapper kwargs | `compile_options=CompileOptions(warn_on_spills=..., max_regs_32bit=...)` |
+| `sync_constants()` / `sync_coefficients()` / `update_coefficient_device()` | `update_constants()` / `update_coefficients()` (accepts host arrays, `Function`s, or live GPU buffers/vecs) |
+| `prob.attach_block_jacobi()` | `pc=cdx.BlockJacobi()` |
+| `obj.destroy()` on `cufem` objects | `obj.close()` (idempotent; prefer `with ... as ...:`) |
+| `prob.shell._block_jacobi_pc` / `op.compiled.stats` scraping | `prob.kernel_stats()` and `prob.result` (`SolveResult`) |
 
 ---
 
@@ -146,7 +185,7 @@ with cdx.ts_problem(
 
 - **Supported elements**: All identity-mapped scalar, vector, and tensor Lagrange (`CG`) and Discontinuous Galerkin (`DG`) elements on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, and `hexahedron` (including curved isoparametric and DOLFINx 0.12 discontinuous `fem.interpolate_geometry` meshes). Because DOLFINx applies entity-orientation DOF permutations directly to `V.dofmap.list` for higher-order Lagrange elements at `FunctionSpace` construction time, `V.dofmap.list` maps directly onto `cufem.cufc`'s reference Basix tables with zero runtime permutation overhead.
 - **Explicit guards**: Non-identity Piola elements ($H(\text{div})$ Raviart–Thomas/BDM, $H(\text{curl})$ Nédélec) and monolithic `MixedElement` spaces raise clear `NotImplementedError`s (use separate `[V, Q]` spaces with `block_mat_shell`).
-- **MPI**: Every `cufem.dolfinx` builder (`LinearProblem`, `NonlinearProblem`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`) supports both serial (`MPI.COMM_SELF`) and multi-rank MPI (`MPI.COMM_WORLD`) natively via PETSc's GPU-aware `VecScatter` (`HaloExchange`).
+- **MPI**: Every `cufem.dolfinx` builder (`LinearProblem`, `NonlinearProblem`, `TransientProblem`, `mat_shell`, `block_mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, `CompiledScalar`) supports both serial (`MPI.COMM_SELF`) and multi-rank MPI (`MPI.COMM_WORLD`) natively via PETSc's GPU-aware `VecScatter` (`HaloExchange`).
   - **Device selection**: `device_id` defaults to `None` across all builders, resolving via `resolve_device_id(comm, device_id)` (queries PETSc's active `DeviceContext` CUDA device first, falling back to `local_rank % num_gpus` under multi-rank MPI or `cuCtxGetDevice()` in serial; pass an explicit `int` to override).
   - **Interior facets (`dS`) under MPI**: Multi-rank DG/interior-facet forms require a mesh created with `dolfinx.mesh.GhostMode.shared_facet` so seam facets can read neighbor ghost cells (otherwise `mesh_from_dolfinx` raises `ValueError`).
   - **Cross-space coefficients & localized BCs**: `extract_form_data` and `update_coefficients()` call `c.x.scatter_forward()` on auxiliary functions under MPI, and `lift_rhs()` is MPI-collective across all ranks even when some ranks have zero local Dirichlet BC DOFs.

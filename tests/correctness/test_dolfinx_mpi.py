@@ -500,7 +500,7 @@ def test_dolfinx_mpi_nonlinear_problem(tmp_path: Path) -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
-    """2-rank TS (BDF2 + GPU bc_updater), 3D p_multigrid, and 2D Stokes block_mat_shell."""
+    """2-rank TS (BDF2 + GPU bc_updater), 3D PMG, and 2D Stokes block_mat_shell."""
     _run_mpi_worker(
         tmp_path,
         "mpi_ts_pmg_stokes",
@@ -595,7 +595,7 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
         expected_t = 0.2 + pts[:, 0] + 2.0 * pts[:, 1]
         np.testing.assert_allclose(u_t.x.array[:n_owned], expected_t, rtol=1e-10, atol=1e-10)
 
-        # Part B: 3D Q1->Q2 p_multigrid + exact distributed PTransferMat adjointness
+        # Part B: 3D Q1->Q2 PMG + exact distributed PTransferMat adjointness
         msh3 = mesh.create_unit_cube(comm, 4, 4, 4, mesh.CellType.hexahedron)
         msh3.topology.create_connectivity(2, 3)
         V_q1 = fem.functionspace(msh3, ("Lagrange", 1))
@@ -668,7 +668,7 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
         rel3 = np.sqrt(comm.allreduce(float(np.dot(diff3, diff3)), op=MPI.SUM)) / max(
             np.sqrt(comm.allreduce(float(np.dot(ref3, ref3)), op=MPI.SUM)), 1e-30
         )
-        assert rel3 < 1e-9, f"3D p_multigrid MPI rel_err={rel3:.3e}"
+        assert rel3 < 1e-9, f"3D PMG MPI rel_err={rel3:.3e}"
 
         # Part C: 2D Q2-Q1 Stokes block_mat_shell (Poiseuille) under 2-rank MPI
         V_u = fem.functionspace(msh, ("Lagrange", 2, (2,)))
@@ -954,7 +954,7 @@ def test_mpi_compiled_evaluators_and_sync_device(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
-    """Verify 2-GPU shared cold-cache mpi_compile_guard, nullspace LinearProblem, and TS P_form."""
+    """Verify 2-GPU shared cold-cache mpi_compile_guard, nullspace LinearProblem, and TS P."""
     _run_mpi_worker(
         tmp_path,
         "mpi_tier1_nullspace_and_pform",
@@ -982,7 +982,7 @@ def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
         u_t, v = ufl.TrialFunction(V), ufl.TestFunction(V)
         x_sp = ufl.SpatialCoordinate(msh)
 
-        # 1. Pure-Neumann LinearProblem with constant nullspace and P=P_form
+        # 1. Pure-Neumann LinearProblem with constant nullspace and P=
         a_neu = ufl.inner(ufl.grad(u_t), ufl.grad(v)) * ufl.dx
         P_neu = (ufl.inner(ufl.grad(u_t), ufl.grad(v)) + 0.1 * u_t * v) * ufl.dx
         L_neu = ufl.cos(np.pi * x_sp[0]) * v * ufl.dx
@@ -1062,7 +1062,7 @@ def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
 
         comm = MPI.COMM_WORLD
         assert comm.size == 2
-        opts = CompileOptions()
+        opts = CompileOptions(warn_on_spills=False)
 
         # Part A: 3D Q1->Q2 Poisson with assembled mpiaijcusparse + PCGAMG
         msh3 = mesh.create_unit_cube(comm, 4, 4, 4, mesh.CellType.hexahedron)
@@ -1129,7 +1129,6 @@ def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
             backend="both",
             pc="pmg",
             compile_options=opts,
-            warn_on_spills=False,
         )
         assert r_s["cufem"]["converged_reason"] > 0
         assert r_s["u_rel_err"] < 1e-8

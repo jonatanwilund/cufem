@@ -20,7 +20,6 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import socket
 import statistics
@@ -37,6 +36,7 @@ from mpi4py import MPI
 
 import cufem
 import cufem.dolfinx as cdx
+from cufem import CompileOptions
 from cufem.cufc.jit.introspection import KernelStats, get_device_info
 from cufem.petsc.vec_interop import _import_petsc
 
@@ -44,37 +44,6 @@ from cufem.petsc.vec_interop import _import_petsc
 def _stress(w: Any, mu: float, lam: float) -> Any:
     eps = ufl.sym(ufl.grad(w))
     return 2.0 * mu * eps + lam * ufl.tr(eps) * ufl.Identity(3)
-
-
-def _rigid_body_modes_3d(V: Any, bcs: list[Any] | None = None) -> list[Any]:
-    modes = []
-    for k in range(3):
-        fn = fem.Function(V)
-
-        def _trans(x: Any, _k: int = k) -> Any:
-            out = np.zeros((3, x.shape[1]), dtype=np.float64)
-            out[_k] = 1.0
-            return out
-
-        fn.interpolate(_trans)
-        modes.append(fn)
-    rot_specs = (
-        lambda x: np.vstack([np.zeros_like(x[0]), -x[2], x[1]]),
-        lambda x: np.vstack([x[2], np.zeros_like(x[0]), -x[0]]),
-        lambda x: np.vstack([-x[1], x[0], np.zeros_like(x[0])]),
-    )
-    for fn_expr in rot_specs:
-        fn = fem.Function(V)
-        fn.interpolate(fn_expr)
-        modes.append(fn)
-    if bcs:
-        for bc in bcs:
-            dofs_raw, _ = bc.dof_indices()
-            for fn in modes:
-                fn.x.array[dofs_raw] = 0.0
-        for fn in modes:
-            fn.x.scatter_forward()
-    return modes
 
 
 def _build_problem(n: int, degree: int) -> dict[str, Any]:
@@ -170,27 +139,16 @@ def _stats_dict(label: str, stats: KernelStats) -> dict[str, Any]:
     }
 
 
-def _collect_kernel_stats(prob: Any, pmg: Any | None) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    records.append(_stats_dict("fine_action", prob.shell.action_op.compiled.stats))
-    bj = prob.shell._block_jacobi_pc
-    if bj is not None:
-        records.append(_stats_dict("block_diag_asm", bj.block_diag_op.compiled.stats))
-        records.append(_stats_dict("block_diag_inv", bj._invert_ker.stats))
-        records.append(_stats_dict("block_diag_apply", bj._apply_ker.stats))
-    if pmg is not None and pmg.transfers:
-        tr = pmg.transfers[-1]
-        records.append(_stats_dict("p_prolong", tr.prolong_kernel.stats))
-        records.append(_stats_dict("p_restrict", tr.restrict_kernel.stats))
-    return records
+def _collect_kernel_stats(prob: Any) -> list[dict[str, Any]]:
+    return [_stats_dict(label, st) for label, st in prob.kernel_stats().items()]
 
 
 def _run_split(
     prob: Any,
-    pmg: Any | None,
     dev: Any,
     comm: Any,
 ) -> dict[str, float]:
+    pmg = prob.pmg
     x_f, y_f = prob.shell.create_vecs()
     x_c = y_c = None
     try:
@@ -311,90 +269,74 @@ def run(args: argparse.Namespace) -> None:
 
     problem = _build_problem(args.n, args.degree)
     u_gpu = fem.Function(problem["V"], name="u")
-    ksp_opts: dict[str, Any] = {
-        "ksp_type": args.ksp,
-        "ksp_rtol": args.rtol,
-        "ksp_atol": args.atol,
-        "ksp_max_it": args.max_it,
-    }
-
-    pmg: Any | None = None
-    with contextlib.ExitStack() as stack:
-        t_build0 = time.perf_counter()
-        prob = stack.enter_context(
-            cdx.LinearProblem(
-                problem["a"],
-                problem["L"],
-                bcs=problem["bcs"],
-                u=u_gpu,
-                petsc_options=ksp_opts,
-                warn_on_spills=True,
-            )
+    pc_cfg: Any
+    if args.pc == "block_jacobi":
+        pc_cfg = cdx.BlockJacobi()
+    else:
+        pc_cfg = cdx.PMG(
+            degrees=(1, args.degree),
+            smoother=cdx.Smoother(pc=cdx.BlockJacobi(), steps=args.smoother_its),
+            coarse="gamg",
+            coarse_near_nullspace="rigid_body",
         )
+
+    t_build0 = time.perf_counter()
+    with cdx.LinearProblem(
+        problem["a"],
+        problem["L"],
+        bcs=problem["bcs"],
+        u=u_gpu,
+        solver=args.ksp,
+        pc=pc_cfg,
+        rtol=args.rtol,
+        atol=args.atol,
+        max_it=args.max_it,
+        compile_options=CompileOptions(warn_on_spills=True),
+    ) as prob:
         dev = prob.shell.mesh.device
-        if args.pc == "block_jacobi":
-            prob.shell.attach_block_jacobi(prob.ksp.getPC())
-        else:
-            msh = problem["msh"]
-            mu, lam = problem["mu"], problem["lam"]
-            clamp_facets, fdim = problem["clamp_facets"], problem["fdim"]
-            V_c = fem.functionspace(msh, ("Lagrange", 1, (3,)))
-            uc, vc = ufl.TrialFunction(V_c), ufl.TestFunction(V_c)
-            a_c = ufl.inner(_stress(uc, mu, lam), ufl.grad(vc)) * ufl.dx
-            dofs_c = fem.locate_dofs_topological(V_c, fdim, clamp_facets)
-            bcs_c = [fem.dirichletbc(np.zeros(3, dtype=np.float64), dofs_c, V_c)]
-            rbm = _rigid_body_modes_3d(V_c, bcs=bcs_c)
-            pmg = stack.enter_context(
-                cdx.p_multigrid(
-                    [a_c, problem["a"]],
-                    [V_c, problem["V"]],
-                    bcs=[bcs_c, problem["bcs"]],
-                    fine_shell=prob.shell,
-                    assemble_coarse=True,
-                    smoother_its=args.smoother_its,
-                    smoother_pc_type="block_jacobi",
-                    coarse_pc_type="gamg",
-                    coarse_near_nullspace=rbm,
-                    warn_on_spills=True,
-                )
-            )
-            pmg.configure_pc(prob.ksp.getPC())
         prob.ksp.setUp()
         dev.sync()
         comm.Barrier()
         build_s = float(comm.allreduce(time.perf_counter() - t_build0, op=MPI.MAX))
 
-        # Warmup (first prob.solve() populates lifted b_vec on GPU)
+        # Warmup (first solve populates lifted b_vec on GPU with zero host copies)
         if args.warmup >= 1:
-            prob.solve()
+            prob.solve(sync=False, assemble_rhs=True, check_convergence=False)
             for _ in range(args.warmup - 1):
-                prob.x_vec.zeroEntries()
-                prob.ksp.solve(prob.b_vec, prob.x_vec)
+                prob.solve(sync=False, assemble_rhs=False, check_convergence=False)
             dev.sync()
             comm.Barrier()
 
-        # Clean timed end-to-end solves (no per-component syncs)
+        # Clean timed end-to-end solves (zero H<->D transfers inside loop)
         solve_times: list[float] = []
         for _ in range(args.repeats):
             if args.warmup >= 1:
-
-                def _solve_once() -> None:
-                    prob.x_vec.zeroEntries()
-                    prob.ksp.solve(prob.b_vec, prob.x_vec)
-
-                solve_times.append(_sync_time(_solve_once, dev, comm))
+                solve_times.append(
+                    _sync_time(
+                        lambda: prob.solve(sync=False, assemble_rhs=False, check_convergence=False),
+                        dev,
+                        comm,
+                    )
+                )
             else:
-                solve_times.append(_sync_time(prob.solve, dev, comm))
+                solve_times.append(
+                    _sync_time(
+                        lambda: prob.solve(sync=False, assemble_rhs=True, check_convergence=False),
+                        dev,
+                        comm,
+                    )
+                )
 
+        assert prob.result is not None
         solve_s = float(statistics.median(solve_times))
-        its = int(prob.ksp.getIterationNumber())
-        reason = int(prob.ksp.getConvergedReason())
+        its = int(prob.result.iterations)
+        reason = int(prob.result.reason)
         n_dofs = int(problem["n_dofs"])
         ms_per_iter = (solve_s / max(its, 1)) * 1e3
         mdofs_s = (n_dofs / max(solve_s, 1e-12)) / 1e6
 
-        split = _run_split(prob, pmg, dev, comm) if args.split else None
-        kstats = _collect_kernel_stats(prob, pmg) if (args.kernel_stats and rank == 0) else None
+        split = _run_split(prob, dev, comm) if args.split else None
+        kstats = _collect_kernel_stats(prob) if (args.kernel_stats and rank == 0) else None
         dev_id = int(prob.shell.mesh.device_id)
 
     if rank == 0:

@@ -110,20 +110,23 @@ cufem/
 │   │   ├── _bc.py                  # Shared SNES/TS/BlockSNES GPU Dirichlet BC residual helpers
 │   │   ├── _constants.py           # Shared per-operator GPU constant buffer table (MatShell/SNES/TS)
 │   │   ├── _halo.py                # Shared GPU PETSc VecScatter halo exchange (MPI)
+│   │   ├── config.py               # Typed Krylov/Newton/BDF/PMG/FieldSplit/Nullspace configs + validation
+│   │   ├── result.py               # SolveResult telemetry dataclass & ConvergenceError exception
 │   │   ├── vec_interop.py          # Zero-copy VECCUDA handles, vec_stride_minmax, device resolution, mpi_compile_guard
 │   │   ├── matshell.py             # MatShell (KSP: mult, transpose, diagonal, lift_rhs, set_nullspace, update_*)
-│   │   ├── snes.py                 # SNESProblem (GPU Newton-Krylov SNES + P_form, serial & MPI)
+│   │   ├── snes.py                 # SNESProblem (GPU Newton-Krylov SNES + P, serial & MPI)
 │   │   ├── block_snes.py           # BlockSNESProblem (nested MatNest/PCFIELDSPLIT SNES, serial & MPI)
-│   │   ├── ts.py                   # TSProblem (implicit/IMEX TS + P_form + shift_constant, serial & MPI)
+│   │   ├── ts.py                   # TSProblem (implicit/IMEX TS + P + shift_constant, serial & MPI)
 │   │   ├── block_jacobi.py         # BlockJacobiPC (0 B spill shmem Gauss-Jordan b×b PC, serial & MPI)
-│   │   ├── block_matshell.py       # BlockMatShell (mixed MatNest/PCFIELDSPLIT + P_form + coeff forwarding)
+│   │   ├── block_matshell.py       # BlockMatShell (mixed MatNest/PCFIELDSPLIT + P + coeff forwarding)
 │   │   └── pmultigrid.py           # PMultigrid & sum-fact SoA PTransferMat (GPU-tuned PCGAMG defaults, serial & MPI)
 │   └── dolfinx/                    # Optional DOLFINx adapter (zero import impact on cufem core)
+│       ├── _pmg.py                 # Auto-derived PMG hierarchy, per-component BC projection, rigid-body modes
 │       ├── mesh.py                 # mesh_from_dolfinx, facets, MeshTags, DirichletBC extraction
 │       ├── vectors.py              # function_to_cuda_vec, cuda_vec_to_function, sync_device_to_function
 │       ├── forms.py                # Auto-discovery of Function coeffs, dofmaps, Constants, MeshTags
 │       ├── evaluators.py           # CompiledVector, CompiledScalar reusable GPU evaluators
-│       └── solvers.py              # LinearProblem, NonlinearProblem, P, set_nullspace, block_snes_problem, ...
+│       └── solvers.py              # LinearProblem, NonlinearProblem, TransientProblem, mat_shell, block_mat_shell
 ├── tests/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
@@ -131,7 +134,8 @@ cufem/
 │   ├── convergence/                # Nonlinear SNES, mixed MatNest/FieldSplit, ds/dS SIPG DG
 │   └── problems/                   # 8 canonical end-to-end PDE problem verification suites
 ├── benchmarks/
-│   └── ceed_bp.py                  # CEED BP1–BP6 GPU throughput & roofline benchmarks
+│   ├── ceed_bp.py                  # CEED BP1–BP6 GPU throughput & roofline benchmarks
+│   └── pmg_elasticity_scaling.py   # MPI 3D PMultigrid linear elasticity strong-scaling benchmark
 ├── spack/
 │   └── spack.yaml                  # Portable Spack env (DOLFINx 0.11+ / 0.12 + CUDA PETSc)
 └── examples/
@@ -144,7 +148,7 @@ cufem/
     ├── cahn_hilliard.py            # 2D blocked [c, mu] phase separation (BlockSNESProblem)
     ├── sipg_dg_poisson.py          # 2D SIPG DG Poisson (dS + ds, GhostMode.shared_facet)
     ├── supg_convection_diffusion.py # 2D SUPG boundary layer (CellDiameter, CompiledScalar)
-    ├── allen_cahn.py               # 2D transient Allen-Cahn (ts_problem TSBEULER + P_form)
+    ├── allen_cahn.py               # 2D transient Allen-Cahn (TransientProblem TSBEULER + P)
     ├── mixed_biharmonic.py         # 2D clamped mixed biharmonic (MatNest + MINRES)
     ├── helmholtz.py                # 2D real indefinite Helmholtz (shifted-Laplacian P)
     ├── curved_geometry.py          # 2D curved quarter-annulus (DOLFINx 0.12 interpolate_geometry)
@@ -176,11 +180,11 @@ cufem/
 
 ### Implemented (`v0.4.15`: 416 Passed / 6 Skipped on GH200; Live 2-Rank MPI DOLFINx 0.12 + `compute-sanitizer`)
 - Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags, scalar/vector/tensor `ufl.Constant`s, cross-space coefficient DOF maps, and UFL geometric quantities (`CellDiameter`, `CellVolume`, `FacetArea`, `Circumradius`, `MinCellEdgeLength`, `MaxCellEdgeLength`, including non-affine quads/hexes and restricted `dS` usage) — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine, curved/non-affine, and DOLFINx 0.12 discontinuous geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
-- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, `LinearProblem` with `P`/`set_nullspace`/`warm_start` & zero-reallocation `update_*`, `NonlinearProblem` supporting single-field and nested `BlockSNESProblem`/`MatNest` solves with `P`/`attach_block_jacobi`/mutable BC DOF sets & zero-reallocation `update_*`, `block_snes_problem`, `CompiledVector`, `CompiledScalar`, `mat_shell`, `assemble_vector`, `assemble_scalar`, `assemble_coarse_matrix`, `snes_problem`, `ts_problem`, `block_mat_shell`, `p_multigrid`, and explicit `Function` ↔ `VECCUDA`/raw `Buffer` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
+- Optional **`cufem.dolfinx`** adapter layer (`mesh_from_dolfinx`, unified single-field and blocked `LinearProblem` with `P`/declarative `Nullspace`/auto-derived `PMG`/`warm_start`/`sync=False`, unified single-field and nested `NonlinearProblem` with `P`/`BlockJacobi`/`FieldSplit`/`sync=False`, `TransientProblem` with `BDF`/`TimeMethod`/`P`/`shift_constant`/callbacks/`sync=False`, `CompiledVector`, `CompiledScalar`, `mat_shell`, `block_mat_shell`, `assemble_vector`, `assemble_scalar`, `assemble_coarse_matrix`, typed configs & `SolveResult`/`ConvergenceError`, `.kernel_stats()`, idempotent `.close()`, and explicit `Function` ↔ `VECCUDA`/raw `Buffer` transfers — all serial & multi-GPU MPI; see [dolfinx.md](./dolfinx.md)).
 - Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, bounds-checked via `0 <= bc_idx < total_dofs`, owned/ghost-aware via `d_owned_bc_indices`) with compact `O(num_bc_dofs)` / `O(num_owned_bc_dofs)` BC enforcement helpers (shared SNES/TS/BlockSNES residual glue in `cufem.petsc._bc`), zero-host-sync `set_bc_values_device` / `apply_bc_values`, MPI-collective `MatShell.lift_rhs` / `BlockMatShell.lift_rhs` (forwarding `coeff_arrays`/`coeff_dofmaps`), `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), warp-lane-efficiency & multi-batch cost model (`strategy.py`), 3D block-planar natural-thread-order layout with compact `P × P × Q` slabs (FP64 `P % 4 == 0` multi-cell `+P` pad via `slab_slice_3d`), Stage 4 barrier fusion, block-level `__shared__` 1D table staging for `qz`-loop `tx`/`ty` reads (`shared_table_specs_3d`, eliminating `LDC` serialization with 0 extra barriers), unified `compute_sumfact_smem` + 48 KB static `__shared__` guard (`STATIC_SMEM_LIMIT_BYTES`), compact 3D `block_diagonal` staging (`s_out_q` + `s_y`, `0 B` spills including `bs > 3`), `0 B`-spill `BlockJacobiPC` (shared-memory Gauss–Jordan), sum-factorized SoA `PTransferMat` (2D quad & 3D hex, `0 B` spills), direct 1-thread/cell and sub-warp cooperative execution on all cell types, and opt-in automatic Jacobian linearization caching (`cache_jacobian_data=True` via exact Edmonds–Karp min-vertex-cut DAG splitting in `cufem.cufc.ir.qdata_split`).
 - PEP 561 `py.typed` marker, hardened in-process & disk JIT kernel/CUBIN cache (`clear_kernel_cache()`, `record_compiled_cubins()`, `preload_cubin_cache()`, stats keyed on `(block_size, dynamic_shared_bytes)`, NVRTC/CUDA version in cache key, explicit `cache_dir` isolation, corrupt-`.cubin` atomic recompile recovery), deadlock-safe rank-0 CUBIN-broadcasting `mpi_compile_guard(comm, fn)`, unified `MeshGPU.bind_stream()` stream ownership, interior/boundary cell split with double-overlapped `HaloExchange.execute_overlapped()` (low-priority interior stream, high-priority boundary pack/kernel stream, and reusable `CU_EVENT_DISABLE_TIMING` events across `MatShell`, `SNESProblem`, and `TSProblem`), register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()` with MPI rank-0 broadcast.
-- Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell` (`set_nullspace`/`set_near_nullspace`), `SNESProblem` (`P_form`), `BlockSNESProblem`, `TSProblem` (`P_form`, public `shift`/`shift_constant`, `autotune=True`), `BlockJacobiPC`, `BlockMatShell` (`P_form`, `set_nullspace`/`set_near_nullspace`), `PMultigrid` (GPU-tuned `PCGAMG` defaults, sum-factorized SoA `PTransferMat`), and NaN-safe `vec_stride_minmax`. `CapturedOperatorGraph` lives in `cufem.runtime` as a standalone CUDA Graph replay primitive.
+- Full GPU-resident PETSc stack (unified serial & multi-GPU MPI via `HaloExchange`): `MatShell` (`set_nullspace`/`set_near_nullspace`), `SNESProblem` (`P`), `BlockSNESProblem`, `TSProblem` (`P`, public `shift`/`shift_constant`, `autotune=True`), `BlockJacobiPC`, `BlockMatShell` (`P`, `set_nullspace`/`set_near_nullspace`), `PMultigrid` (GPU-tuned `PCGAMG` defaults, sum-factorized SoA `PTransferMat`), typed configs/results (`config.py`, `result.py`), and NaN-safe `vec_stride_minmax`. `CapturedOperatorGraph` lives in `cufem.runtime` as a standalone CUDA Graph replay primitive.
 - End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`, DOLFINx + VTX) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
 
 ### Potential Future Extensions

@@ -1,14 +1,14 @@
-"""2D transient nonlinear Allen-Cahn example (cufem TSProblem vs. DOLFINx).
+"""2D transient nonlinear Allen-Cahn example (cufem TransientProblem vs. DOLFINx).
 
-Demonstrates GPU-resident PETSc ``TS`` (Backward Euler via ``cufem.dolfinx.ts_problem``),
-``P_form`` + ``shift_constant``, double-well free energy differentiation via
+Demonstrates GPU-resident PETSc ``TS`` (Backward Euler via ``cufem.dolfinx.TransientProblem``),
+``P`` + ``shift_constant``, double-well free energy differentiation via
 ``ufl.variable`` / ``ufl.diff``, free-energy dissipation tracking, and optional VTX output.
 
 Examples:
-    # GPU solve with cufem TSProblem (default)
+    # GPU solve with cufem TransientProblem (default)
     python examples/allen_cahn.py --n 32 --steps 5
 
-    # Compare cufem GPU TSProblem vs. plain DOLFINx Backward Euler
+    # Compare cufem GPU TransientProblem vs. plain DOLFINx Backward Euler
     python examples/allen_cahn.py --n 16 --steps 4 --backend both
 
     # Multi-GPU MPI comparison
@@ -91,9 +91,8 @@ def solve_cufem(
     problem: dict[str, Any],
     *,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
-    """Solve Allen-Cahn GPU-resident via ``cufem.dolfinx.ts_problem`` (Backward Euler)."""
+    """Solve Allen-Cahn GPU-resident via ``cufem.dolfinx.TransientProblem`` (Backward Euler)."""
     import cufem.dolfinx as cdx
 
     msh = problem["msh"]
@@ -119,38 +118,32 @@ def solve_cufem(
     P_form = (shift_c * u_tr * v + eps**2 * ufl.inner(ufl.grad(u_tr), ufl.grad(v))) * ufl.dx
 
     t0 = time.perf_counter()
-    with cdx.ts_problem(
+    with cdx.TransientProblem(
         F_ifunc,
         u_gpu,
         u_dot,
-        P_form=P_form,
+        P=P_form,
         shift_constant=shift_c,
         bcs=[],
-        ts_type="beuler",
-        adapt_type="none",
+        method=cdx.TimeMethod("beuler", adapt="none"),
+        solver=cdx.Newton("newtonls", rtol=1e-11, atol=1e-13, max_it=25),
+        linear_solver=cdx.Krylov("gmres", rtol=1e-11, max_it=500),
+        pc="jacobi",
         compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
     ) as prob:
-        prob.snes.setTolerances(rtol=1e-11, atol=1e-13, max_it=25)
-        prob.ksp.setType("gmres")
-        prob.ksp.getPC().setType("jacobi")
-        prob.ksp.setTolerances(rtol=1e-11, max_it=500)
-        prob.ts.setTime(0.0)
-        prob.ts.setTimeStep(dt)
-        prob.ts.setMaxSteps(steps)
-        prob.ts.setMaxTime(1e30)
-        u_vec = prob.create_vec()
         t_compile = time.perf_counter() - t0
-        try:
-            cdx.function_to_cuda_vec(u_gpu, u_vec)
-            t1 = time.perf_counter()
-            prob.ts.solve(u_vec)
-            t_solve = time.perf_counter() - t1
-            cdx.cuda_vec_to_function(u_vec, u_gpu, scatter_forward=True)
-            reason = int(prob.ts.getConvergedReason())
-            n_steps = int(prob.ts.getStepNumber())
-        finally:
-            u_vec.destroy()
+        t1 = time.perf_counter()
+        prob.solve(
+            t0=0.0,
+            dt=dt,
+            max_steps=steps,
+            exact_final_time=None,
+            check_convergence=False,
+        )
+        t_solve = time.perf_counter() - t1
+        assert prob.result is not None
+        reason = prob.result.reason
+        n_steps = prob.result.iterations
 
     e_final = _free_energy(comm, u_gpu, eps)
     return u_gpu, {
@@ -241,7 +234,6 @@ def run(
     backend: str = "cufem",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 2D transient Allen-Cahn example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -255,9 +247,7 @@ def run(
     u_gpu = u_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, cufem_info = solve_cufem(problem, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
 
@@ -289,7 +279,7 @@ def run(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="2D transient Allen-Cahn (cufem TSProblem vs. DOLFINx)"
+        description="2D transient Allen-Cahn (cufem TransientProblem vs. DOLFINx)"
     )
     parser.add_argument("--n", type=int, default=32, help="Mesh subdivisions per axis")
     parser.add_argument("--steps", type=int, default=5, help="Number of Backward Euler steps")

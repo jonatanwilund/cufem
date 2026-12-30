@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1201,11 +1201,12 @@ class PMultigrid:
         self.configure_pc(ksp.getPC())
         return ksp
 
-    def kernel_stats(self) -> dict[str, KernelStats]:
+    def kernel_stats(self, *, exclude_shells: Collection[Any] = ()) -> dict[str, KernelStats]:
         """Return compiled ``KernelStats`` across all MG level shells and transfer operators."""
+        excluded_ids = {id(s) for s in exclude_shells if s is not None}
         stats: dict[str, KernelStats] = {}
         for idx, sh in enumerate(self.level_shells):
-            if sh is None:
+            if sh is None or id(sh) in excluded_ids:
                 continue
             for k, v in sh.kernel_stats().items():
                 stats[f"level_{idx}_{k}"] = v

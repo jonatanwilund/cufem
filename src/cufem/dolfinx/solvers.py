@@ -1771,10 +1771,11 @@ class LinearProblem:
             if op_i is not None:
                 stats.update(collect_operator_kernel_stats(f"rhs_{i}", op_i))
         if self._pmg is not None:
-            for k, v in self._pmg.kernel_stats().items():
+            for k, v in self._pmg.kernel_stats(exclude_shells=(self.shell, self.p_shell)).items():
                 stats[f"pmg_{k}"] = v
         for idx, pmg_i in self._fieldsplit_pmgs.items():
-            for k, v in pmg_i.kernel_stats().items():
+            diag_sh = self._get_block_diag_shell(idx)
+            for k, v in pmg_i.kernel_stats(exclude_shells=(diag_sh,)).items():
                 stats[f"fieldsplit_{idx}_pmg_{k}"] = v
         return stats
 

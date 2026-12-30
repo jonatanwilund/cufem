@@ -109,7 +109,6 @@ def solve_cufem(
     problem: dict[str, Any],
     *,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Solve 3D Neo-Hookean load-stepping continuation via ``cufem.dolfinx.NonlinearProblem``."""
     import cufem.dolfinx as cdx
@@ -128,31 +127,26 @@ def solve_cufem(
         F_res,
         u_gpu,
         bcs=problem["bcs"],
-        petsc_options={
-            "snes_type": "newtonls",
-            "snes_rtol": 1e-10,
-            "snes_atol": 1e-12,
-            "snes_max_it": 25,
-            "ksp_type": "cg",
-            "ksp_rtol": 1e-10,
-            "ksp_max_it": 1000,
-        },
+        solver=cdx.Newton("newtonls", rtol=1e-10, atol=1e-12, max_it=25),
+        linear_solver=cdx.Krylov("cg", rtol=1e-10, max_it=1000),
+        pc=cdx.BlockJacobi(),
         compile_options=compile_options,
-        warn_on_spills=warn_on_spills,
     ) as prob:
-        prob.attach_block_jacobi()
         t_compile = time.perf_counter() - t0
         total_its = 0
         reason = 0
+        prob.sync_to_device()
         t1 = time.perf_counter()
         for step in range(1, steps + 1):
             load_scale.value = np.float64(step / steps)
             prob.update_constants()
-            prob.solve()
-            total_its += int(prob.snes.getIterationNumber())
-            reason = int(prob.snes.getConvergedReason())
-            if reason <= 0:
+            prob.solve(sync=False, check_convergence=False)
+            assert prob.result is not None
+            total_its += prob.result.iterations
+            reason = prob.result.reason
+            if not prob.result.converged:
                 break
+        prob.sync_to_host()
         t_solve = time.perf_counter() - t1
 
     return u_gpu, {
@@ -225,7 +219,6 @@ def run(
     backend: str = "cufem",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 3D Neo-Hookean hyperelasticity example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -240,9 +233,7 @@ def run(
     u_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, cufem_info = solve_cufem(
-            problem, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, cufem_info = solve_cufem(problem, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
 

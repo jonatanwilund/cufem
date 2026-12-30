@@ -214,7 +214,7 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
 @pytest.mark.petsc
 @pytest.mark.dolfinx
 def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
-    """Verify snes_problem, ts_problem (BDF2 + GPU bc_updater), and 3D Q1->Q2 p_multigrid."""
+    """Verify NonlinearProblem, TransientProblem (BDF2 + GPU bc_updater), and 3D Q1->Q2 PMG."""
     opts = CompileOptions(warn_on_spills=False)
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 1))
@@ -234,7 +234,7 @@ def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
     )
     bc_dofs = fem.locate_dofs_topological(V, fdim, bdry_facets)
 
-    # Part A: Nonlinear p-Laplacian via cdx.snes_problem (exact linear solution u = 1 + 2x - y)
+    # Part A: Nonlinear p-Laplacian via cdx.NonlinearProblem (exact linear solution u = 1 + 2x - y)
     u_nl = fem.Function(V)
     v = ufl.TestFunction(V)
     u_D = fem.Function(V)
@@ -254,7 +254,7 @@ def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
 
     np.testing.assert_allclose(u_nl.x.array, u_D.x.array, rtol=1e-10, atol=1e-10)
 
-    # Part B: Transient heat equation via cdx.ts_problem (u(x, y, t) = t + x + 2y)
+    # Part B: Transient heat equation via cdx.TransientProblem (u(x, y, t) = t + x + 2y)
     u_t = fem.Function(V)
     udot_t = fem.Function(V)
     t_c = fem.Constant(msh, 0.0)
@@ -307,7 +307,7 @@ extern "C" __global__ void test_dx_real_time_bc(
     expected_t = 0.2 + pts[:, 0] + 2.0 * pts[:, 1]
     np.testing.assert_allclose(u_t.x.array, expected_t, rtol=1e-10, atol=1e-10)
 
-    # Part C: 3D Q2 hex Poisson with cdx.p_multigrid (Q1 -> Q2) vs DOLFINx direct solve
+    # Part C: 3D Q2 hex Poisson with cdx.LinearProblem(pc=cdx.PMG()) vs DOLFINx direct solve
     msh3 = mesh.create_unit_cube(MPI.COMM_SELF, 4, 4, 4, mesh.CellType.hexahedron)
     V_q1 = fem.functionspace(msh3, ("Lagrange", 1))
     V_q2 = fem.functionspace(msh3, ("Lagrange", 2))
@@ -1141,24 +1141,18 @@ def test_dolfinx_examples_pmg_mode() -> None:
     import examples.poisson as ex_pois
     import examples.stokes as ex_stokes
 
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
 
-    r_p = ex_pois.run(
-        dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
-    )
+    r_p = ex_pois.run(dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts)
     assert r_p["cufem"]["converged_reason"] > 0
     assert r_p["rel_err"] < 1e-10
 
-    r_e = ex_elast.run(
-        n=3, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
-    )
+    r_e = ex_elast.run(n=3, degree=2, backend="both", pc="pmg", compile_options=opts)
     assert r_e["cufem"]["converged_reason"] > 0
     assert r_e["rel_err"] < 1e-10
     assert r_e["energy_rel_err"] < 1e-10
 
-    r_s = ex_stokes.run(
-        dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts, warn_on_spills=False
-    )
+    r_s = ex_stokes.run(dim=2, n=8, degree=2, backend="both", pc="pmg", compile_options=opts)
     assert r_s["cufem"]["converged_reason"] > 0
     assert r_s["u_rel_err"] < 1e-8
     assert r_s["p_rel_err"] < 1e-7
@@ -1170,6 +1164,7 @@ def test_dolfinx_examples_pmg_mode() -> None:
 def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     """Verify clamped BC DOFs are zeroed in near-nullspace modes and matrix-free PMG keeps them."""
     import examples.linear_elasticity as ex_elast
+    from cufem.dolfinx._pmg import build_rigid_body_modes
 
     prob = ex_elast.build_problem(n=2, degree=2)
     msh = prob["msh"]
@@ -1187,7 +1182,7 @@ def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     owned_bc = cdx.extract_bcs(V1, bcs1, dtype=np.float64).owned_dofs
     assert owned_bc.size > 0
 
-    rbm = ex_elast._rigid_body_modes_3d(V1)
+    rbm = build_rigid_body_modes(V1)
     assert any(np.any(fn.x.array[owned_bc] != 0.0) for fn in rbm)
     rbm_orig = [np.array(fn.x.array[:n_owned], copy=True) for fn in rbm]
 
@@ -1234,8 +1229,20 @@ def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     finally:
         A_c.destroy()
 
-    # 3. Example helper zeroes clamped BC DOFs when bcs are passed
-    rbm_clamped = ex_elast._rigid_body_modes_3d(V1, bcs=bcs1)
-    assert len(rbm_clamped) == 6
-    for fn in rbm_clamped:
-        assert np.all(fn.x.array[owned_bc] == 0.0)
+    # 3. Auto-derived PMG with coarse_near_nullspace="rigid_body" zeroes clamped BC DOFs
+    with cdx.LinearProblem(
+        prob["a"],
+        L_dummy,
+        bcs=prob["bcs"],
+        solver="cg",
+        pc=cdx.PMG(coarse="gamg", coarse_near_nullspace="rigid_body"),
+        compile_options=CompileOptions(warn_on_spills=False),
+    ) as lp_auto:
+        assert lp_auto.pmg is not None
+        ns_auto = lp_auto.pmg.coarse_mat.getNearNullSpace()
+        assert ns_auto is not None
+        vecs_auto = ns_auto.getVecs()
+        assert len(vecs_auto) == 6
+        for v in vecs_auto:
+            arr = v.getArray(readonly=True)
+            assert np.all(arr[owned_bc] == 0.0)

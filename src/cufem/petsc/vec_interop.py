@@ -186,6 +186,8 @@ def is_petsc_cuda_vec(obj: Any) -> bool:
 
 def is_cuda_buffer(obj: Any) -> bool:
     """Return True if ``obj`` looks like a ``cuda.core.Buffer`` device buffer."""
+    if is_petsc_cuda_vec(obj) or hasattr(obj, "getType"):
+        return False
     return hasattr(obj, "handle") and hasattr(obj, "size")
 
 
@@ -198,14 +200,6 @@ def copy_value_to_device_buffer(
     label: str = "coefficient",
 ) -> None:
     """Copy a host array, ``cuda.core.Buffer``, or PETSc ``VECCUDA`` into ``dst_buf``."""
-    if is_cuda_buffer(value):
-        if int(value.size) != int(dst_buf.size):
-            raise ValueError(
-                f"{label} GPU buffer size ({int(value.size)} bytes) does not match "
-                f"target buffer ({int(dst_buf.size)} bytes)."
-            )
-        dst_buf.copy_from(value, stream=stream)
-        return
     if is_petsc_cuda_vec(value):
         validate_cuda_vec(value)
         with petsc_vec_buffer(value, "r") as d_src:
@@ -215,6 +209,14 @@ def copy_value_to_device_buffer(
                     f"target buffer ({int(dst_buf.size)} bytes)."
                 )
             dst_buf.copy_from(d_src, stream=stream)
+        return
+    if is_cuda_buffer(value):
+        if int(value.size) != int(dst_buf.size):
+            raise ValueError(
+                f"{label} GPU buffer size ({int(value.size)} bytes) does not match "
+                f"target buffer ({int(dst_buf.size)} bytes)."
+            )
+        dst_buf.copy_from(value, stream=stream)
         return
     host = np.ascontiguousarray(value, dtype=dtype)
     if host.nbytes != int(dst_buf.size):

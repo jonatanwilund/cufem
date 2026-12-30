@@ -133,9 +133,10 @@ def run_sod_simulation(
     import dolfinx.mesh as dmesh
     import ufl
     from mpi4py import MPI
-    from petsc4py import PETSc  # type: ignore[import-untyped]
 
     import cufem.dolfinx as cdx
+    from cufem import CompileOptions
+    from cufem.petsc import vec_stride_minmax
 
     comm = MPI.COMM_WORLD
     rank, n_ranks = int(comm.rank), int(comm.size)
@@ -177,7 +178,6 @@ def run_sod_simulation(
     rho0 = np.where(x_c < 0.5 - 1e-12, 1.0, np.where(x_c > 0.5 + 1e-12, 0.125, 0.5625))
     p0 = np.where(x_c < 0.5 - 1e-12, 1.0, np.where(x_c > 0.5 + 1e-12, 0.1, 0.55))
     U0_local = prim_to_cons(rho0, np.zeros_like(rho0), np.zeros_like(rho0), p0)
-    U0_owned = U0_local[:n_owned_nodes]
 
     # Weak Euler formulation: IBP volume flux + Lax-Friedrichs far-field & slip-wall BCs
     def _euler_flux(q: Any) -> Any:
@@ -194,6 +194,7 @@ def run_sod_simulation(
         )
 
     U = dfem.Function(V_U)
+    U.x.array[:] = U0_local.ravel()
     U_dot = dfem.Function(V_U)
     U_b = dfem.Function(V_U)
     U_b.x.array[:] = U0_local.ravel()
@@ -254,72 +255,67 @@ def run_sod_simulation(
         f"({n_cells_global} cells, {n_nodes_global} nodes, {n_dofs_global} DOFs)"
     )
 
+    copts = CompileOptions(warn_on_spills=False)
     t0_compile = time.perf_counter()
     with (
         cdx.mesh_from_dolfinx(V_U, include_exterior_facets=True) as mesh,
         cdx.mesh_from_dolfinx(V_eps) as mesh_eps,
-        cdx.ts_problem(
+        cdx.TransientProblem(
             ifunction_form,
             U,
             U_dot,
-            P_form=P_form,
+            P=P_form,
             shift_constant=shift_c,
             mesh_gpu=mesh,
-            ts_type="bdf",
-            bdf_order=2,
-            adapt_type="none",
-            warn_on_spills=False,
+            method=cdx.BDF(2, adapt="none"),
+            solver=cdx.Newton(
+                "newtonls",
+                line_search="basic",
+                rtol=1e-3,
+                atol=1e-11,
+                max_it=20,
+                eisenstat_walker=True,
+            ),
+            linear_solver=cdx.Krylov("bcgs", rtol=1e-3, atol=1e-12, max_it=120),
+            pc="jacobi",
+            compile_options=copts,
         ) as prob,
+        cdx.CompiledVector((h_K / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, compile_options=copts) as (
+            hk_eval
+        ),
         cdx.CompiledVector(
-            (h_K / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, warn_on_spills=False
-        ) as hk_eval,
-        cdx.CompiledVector(
-            (lam_p / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, warn_on_spills=False
+            (lam_p / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, compile_options=copts
         ) as lam_eval,
+        cdx.CompiledVector((p_p / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, compile_options=copts) as (
+            p_eval
+        ),
         cdx.CompiledVector(
-            (p_p / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, warn_on_spills=False
-        ) as p_eval,
-        cdx.CompiledVector(
-            (eps_expr / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, warn_on_spills=False
+            (eps_expr / vol) * q_dg0 * dx1, mesh_gpu=mesh_eps, compile_options=copts
         ) as eps_eval,
-        cdx.CompiledScalar(U[0] * dx_q, mesh_gpu=mesh, warn_on_spills=False) as mass_eval,
-        cdx.CompiledScalar(U[3] * dx_q, mesh_gpu=mesh, warn_on_spills=False) as energy_eval,
+        cdx.CompiledScalar(U[0] * dx_q, mesh_gpu=mesh, compile_options=copts) as mass_eval,
+        cdx.CompiledScalar(U[3] * dx_q, mesh_gpu=mesh, compile_options=copts) as energy_eval,
     ):
-        ts, snes, ksp = prob.ts, prob.snes, prob.ksp
-        snes.setType(PETSc.SNES.Type.NEWTONLS)
-        snes.getLineSearch().setType("basic")
-        snes.setTolerances(rtol=1e-3, atol=1e-11, max_it=20)
-        snes.setUseEW(True)
-        ksp.setType("bcgs")
-        ksp.setTolerances(rtol=1e-3, atol=1e-12, max_it=120)
-        ksp.getPC().setType(PETSc.PC.Type.JACOBI)
-        from cufem.petsc import set_pc_jacobi_fix_diagonal, vec_stride_minmax
 
-        set_pc_jacobi_fix_diagonal(ksp.getPC(), False)
-
-        def _op_stat(op: Any) -> str:
-            s = f"{op.compiled.stats.num_regs}r/{op.compiled.stats.local_size_bytes}B"
-            if op.extra_operators:
-                es = op.extra_operators[0].compiled.stats
-                s += f"+ds:{es.num_regs}r/{es.local_size_bytes}B"
-            return s
+        def _fmt_stats(stats_map: dict[str, Any]) -> str:
+            parts = [
+                f"{label}:{st.num_regs}r/{st.local_size_bytes}B" for label, st in stats_map.items()
+            ]
+            return ", ".join(parts)
 
         _r0_print(
             f"Compiled GPU kernels in {time.perf_counter() - t0_compile:.2f}s | "
-            f"ifunc: {_op_stat(prob.ifunction_op)}, ijac: {_op_stat(prob.ijac_action_op)}, "
-            f"diag: {_op_stat(prob.ijac_p_diag_op or prob.ijac_diag_op)}, "
-            f"eps: {_op_stat(eps_eval.op)}"
+            f"{_fmt_stats(prob.kernel_stats())} | eps: {_fmt_stats(eps_eval.kernel_stats())}"
         )
 
         # Persistent GPU vectors and live viscosity coefficient buffer
-        u_vec = prob.create_vec()
-        u_vec.setArray(U0_owned.ravel())
-        u_prev_vec = prob.create_vec()
+        prob.sync_to_device()
+        u_vec = prob.solution_vec()
+        u_prev_vec = u_vec.duplicate()
         u_vec.copy(u_prev_vec)
-        du_dt_vec = prob.create_vec()
+        du_dt_vec = u_vec.duplicate()
         du_dt_vec.zeroEntries()
         dg0_vec = hk_eval.create_vec()
-        d_eps = prob.get_coefficient_buffer(eps_coeff)
+        d_eps = prob.coefficient_buffer(eps_coeff)
 
         hk_eval.assemble(dg0_vec)
         _, h_min = dg0_vec.min()
@@ -371,7 +367,7 @@ def run_sod_simulation(
                 coeffs={U_prev: vec, U_dot_prev: du_dt_vec},
                 constants={rv_params: (norm_rho, norm_mom, norm_E, 1.0 if use_rv else 0.0)},
             )
-            prob.jac_mat.stateIncrease()
+            prob.mark_coefficients_dirty()
             return float(max_speed), float(min_rho), float(min_p)
 
         state: dict[str, float | int] = {
@@ -453,13 +449,10 @@ def run_sod_simulation(
                     f"min(rho)={float(state['min_rho']):.4f}  min(p)={float(state['min_p']):.4f}"
                 )
 
-        ts.setPreStep(_pre_step)
-        ts.setPostStep(_post_step)
+        prob.set_pre_step(_pre_step)
+        prob.set_post_step(_post_step)
         if save_every > 0:
-            ts.setMonitor(_monitor)
-        ts.setTime(0.0)
-        ts.setMaxTime(t_end)
-        ts.setTimeStep(cfl * h_min / float(np.sqrt(GAMMA)))
+            prob.set_monitor(_monitor)
 
         mass0 = mass_eval.evaluate(coeffs={U: u_vec})
         energy0 = energy_eval.evaluate(coeffs={U: u_vec})
@@ -468,19 +461,22 @@ def run_sod_simulation(
             comm.barrier()
         t_start = time.perf_counter()
         try:
-            ts.solve(u_vec)
-            reason = ts.getConvergedReason()
-            if reason <= 0:
-                raise RuntimeError(
-                    f"PETSc TS failed at step {ts.getStepNumber()} "
-                    f"(t={ts.getTime():.5f}, reason={reason})"
-                )
+            prob.solve(
+                t0=0.0,
+                t_end=t_end,
+                dt=cfl * h_min / float(np.sqrt(GAMMA)),
+                exact_final_time=None,
+                sync=False,
+            )
             if n_ranks > 1:
                 comm.barrier()
+            assert prob.result is not None
             io_s = float(state["io_s"])
             elapsed = max((time.perf_counter() - t_start) - io_s, 1e-9)
-            t_curr = float(ts.getTime())
-            steps_taken = int(ts.getStepNumber())
+            t_curr = float(prob.result.final_time)
+            steps_taken = int(prob.result.iterations)
+            n_snes_its = int(prob.result.nonlinear_iterations)
+            n_ksp_its = int(prob.result.linear_iterations)
             mdof_steps_s = (n_dofs_global * steps_taken) / (elapsed * 1e6)
 
             massT = mass_eval.evaluate(coeffs={U: u_vec})
@@ -488,7 +484,8 @@ def run_sod_simulation(
             rel_dm = abs(massT - mass0) / max(abs(mass0), 1e-30)
             rel_dE = abs(energyT - energy0) / max(abs(energy0), 1e-30)
 
-            U_owned = u_vec.getArray(readonly=True).reshape(n_owned_nodes, 4).copy()
+            prob.sync_to_host()
+            U_owned = U.x.array[: n_owned_nodes * 4].reshape(n_owned_nodes, 4).copy()
             owned_coords = dof_coords[:n_owned_nodes]
             mid_y = np.abs(owned_coords[:, 1] - 0.1) < (0.2 / ny) * 0.6
             local_line = (owned_coords[mid_y, 0], U_owned[mid_y])
@@ -514,8 +511,8 @@ def run_sod_simulation(
                 )
                 print(
                     f"\nDone in {elapsed:.3f}s ({steps_taken} steps, "
-                    f"{int(ts.getSNESIterations())} Newton its, "
-                    f"{int(ts.getKSPIterations())} BCGS its | "
+                    f"{n_snes_its} Newton its, "
+                    f"{n_ksp_its} BCGS its | "
                     f"{elapsed * 1e3 / max(steps_taken, 1):.2f} ms/step, "
                     f"{mdof_steps_s:.2f} MDoF-steps/s{io_note})."
                 )
@@ -531,7 +528,7 @@ def run_sod_simulation(
         finally:
             if vtx is not None:
                 vtx.close()
-            for v in (u_vec, u_prev_vec, du_dt_vec, dg0_vec):
+            for v in (u_prev_vec, du_dt_vec, dg0_vec):
                 v.destroy()
 
 

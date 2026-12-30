@@ -165,11 +165,8 @@ def solve_cufem(
     *,
     pc: str = "jacobi",
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Solve the problem GPU-resident using ``cufem.dolfinx.LinearProblem``."""
-    import contextlib
-
     import cufem.dolfinx as cdx
 
     if pc not in ("jacobi", "pmg"):
@@ -180,80 +177,38 @@ def solve_cufem(
 
     V = problem["V"]
     u_gpu = fem.Function(V, name="u")
-    ksp_opts: dict[str, Any] = (
-        {"ksp_type": "fgmres", "ksp_rtol": 1e-12, "ksp_max_it": 500}
+    solver = "fgmres" if pc == "pmg" else "bcgs"
+    pc_cfg: Any = (
+        cdx.PMG(smoother=cdx.Smoother(method="gmres", pc="jacobi"), coarse="gamg")
         if pc == "pmg"
-        else {"ksp_type": "bcgs", "pc_type": "jacobi", "ksp_rtol": 1e-12, "ksp_max_it": 2000}
+        else "jacobi"
     )
+    max_it = 500 if pc == "pmg" else 2000
+
     t0 = time.perf_counter()
-    with (
-        contextlib.ExitStack() as stack,
-        cdx.LinearProblem(
-            problem["a"],
-            problem["L"],
-            bcs=problem["bcs"],
-            u=u_gpu,
-            petsc_options=ksp_opts,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        ) as prob,
-    ):
-        if pc == "pmg":
-            msh = problem["msh"]
-            dx, ds = problem["dx"], problem["ds"]
-            kappa, beta, robin_alpha = problem["kappa"], problem["beta"], problem["robin_alpha"]
-            dir_facets, fdim = problem["dir_facets"], problem["fdim"]
-            degrees = [1, degree] if degree <= 3 else [1, 2, degree]
-            spaces = []
-            a_levels = []
-            bcs_levels = []
-            for p_lvl in degrees:
-                if p_lvl == degree:
-                    V_l = V
-                    a_l = problem["a"]
-                    bcs_l = problem["bcs"]
-                else:
-                    V_l = fem.functionspace(msh, ("Lagrange", p_lvl))
-                    ul, vl = ufl.TrialFunction(V_l), ufl.TestFunction(V_l)
-                    a_l = (
-                        kappa * ufl.inner(ufl.grad(ul), ufl.grad(vl)) * dx(1)
-                        + 2.0 * kappa * ufl.inner(ufl.grad(ul), ufl.grad(vl)) * dx(2)
-                        + ufl.dot(beta, ufl.grad(ul)) * vl * dx
-                        + robin_alpha * ul * vl * ds(10)
-                    )
-                    dofs_l = fem.locate_dofs_topological(V_l, fdim, dir_facets)
-                    bcs_l = [fem.dirichletbc(np.float64(0.0), dofs_l, V_l)]
-                spaces.append(V_l)
-                a_levels.append(a_l)
-                bcs_levels.append(bcs_l)
-            pmg = stack.enter_context(
-                cdx.p_multigrid(
-                    a_levels,
-                    spaces,
-                    bcs=bcs_levels,
-                    cell_tags=problem["cell_tags"],
-                    facet_tags=problem["facet_tags"],
-                    fine_shell=prob.shell,
-                    assemble_coarse=True,
-                    smoother_type="gmres",
-                    coarse_pc_type="gamg",
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
-                )
-            )
-            pmg.configure_pc(prob.ksp.getPC())
+    with cdx.LinearProblem(
+        problem["a"],
+        problem["L"],
+        bcs=problem["bcs"],
+        u=u_gpu,
+        solver=solver,
+        pc=pc_cfg,
+        rtol=1e-12,
+        max_it=max_it,
+        compile_options=compile_options,
+    ) as prob:
         t_compile = time.perf_counter() - t0
         t1 = time.perf_counter()
-        prob.solve()
+        prob.solve(check_convergence=False)
         t_solve = time.perf_counter() - t1
-        its = int(prob.ksp.getIterationNumber())
-        reason = int(prob.ksp.getConvergedReason())
+        assert prob.result is not None
+        its = prob.result.iterations
+        reason = prob.result.reason
 
     j_gpu = float(
         cdx.assemble_scalar(
             _functional(u_gpu, problem["dx"], problem["ds"]),
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         )
     )
     return u_gpu, {
@@ -310,7 +265,6 @@ def run(
     pc: str = "jacobi",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the Poisson advection-diffusion-reaction example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -325,9 +279,7 @@ def run(
     u_ref = None
 
     if backend in ("cufem", "both"):
-        u_gpu, cufem_info = solve_cufem(
-            problem, pc=pc, compile_options=compile_options, warn_on_spills=warn_on_spills
-        )
+        u_gpu, cufem_info = solve_cufem(problem, pc=pc, compile_options=compile_options)
     if backend in ("dolfinx", "both"):
         u_ref, dolfinx_info = solve_dolfinx(problem)
 

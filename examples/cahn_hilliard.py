@@ -126,7 +126,6 @@ def solve_cufem(
     *,
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Solve Cahn-Hilliard GPU-resident via nested ``cufem.dolfinx.NonlinearProblem``."""
     import cufem.dolfinx as cdx
@@ -164,39 +163,31 @@ def solve_cufem(
             [F0, F1],
             [c, mu],
             bcs=[],
-            petsc_options={
-                "snes_type": "newtonls",
-                "snes_rtol": 1e-10,
-                "snes_atol": 1e-12,
-                "snes_max_it": 25,
-                "ksp_type": "gmres",
-                "ksp_rtol": 1e-10,
-                "ksp_max_it": 500,
-                "pc_type": "fieldsplit",
-                "pc_fieldsplit_type": "multiplicative",
-                "fieldsplit_0_pc_type": "jacobi",
-                "fieldsplit_1_pc_type": "jacobi",
-            },
+            solver=cdx.Newton("newtonls", rtol=1e-10, atol=1e-12, max_it=25),
+            linear_solver=cdx.Krylov("gmres", rtol=1e-10, max_it=500),
+            pc=cdx.FieldSplit(kind="multiplicative", blocks=["jacobi", "jacobi"]),
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         ) as prob:
             t_compile = time.perf_counter() - t0
             total_its = 0
             reason = 0
+            prob.sync_to_device()
             t1 = time.perf_counter()
             for step in range(1, int(problem["steps"]) + 1):
-                prob.solve()
-                total_its += int(prob.snes.getIterationNumber())
-                reason = int(prob.snes.getConvergedReason())
-                if reason <= 0:
+                prob.solve(sync=False, check_convergence=False)
+                assert prob.result is not None
+                total_its += prob.result.iterations
+                reason = prob.result.reason
+                if not prob.result.converged:
                     break
-                c_prev.x.array[:] = c.x.array
-                mu_prev.x.array[:] = mu.x.array
-                c_prev.x.scatter_forward()
-                mu_prev.x.scatter_forward()
-                prob.update_coefficients()
+                prob.update_coefficients(
+                    {c_prev: prob.solution_vec(0), mu_prev: prob.solution_vec(1)}
+                )
                 if vtx is not None:
+                    prob.sync_to_host()
                     vtx.write(step * problem["dt"])
+            if vtx is None:
+                prob.sync_to_host()
             t_solve = time.perf_counter() - t1
     finally:
         if vtx is not None:
@@ -322,7 +313,6 @@ def run(
     backend: str = "cufem",
     output: str | None = None,
     compile_options: Any | None = None,
-    warn_on_spills: bool = True,
 ) -> dict[str, Any]:
     """Build and solve the 2D Cahn-Hilliard example."""
     if backend not in ("cufem", "dolfinx", "both"):
@@ -349,7 +339,6 @@ def run(
             problem,
             output=output,
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
         )
     if backend in ("dolfinx", "both"):
         c_ref, mu_ref, dolfinx_info = solve_dolfinx(
