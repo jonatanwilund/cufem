@@ -21,7 +21,7 @@
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, broadcasts the winning config from rank 0 under MPI (`comm=`), and caches cubins both in-process (`clear_kernel_cache()`) and on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
-- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem` (single-field & blocked `MatNest`), `NonlinearProblem` (single-field & blocked `MatNest`), `TransientProblem`, `mat_shell`, `block_mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, and `CompiledScalar`, configured with typed solver/PC/nullspace dataclasses (`Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace`), `SolveResult`/`ConvergenceError`, GPU-resident `sync=False`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, `.kernel_stats()`, and idempotent `.close()` (see [docs/dolfinx.md](docs/dolfinx.md)).
+- **Optional DOLFINx Adapter (`cufem.dolfinx`)**: Zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `Function`, `Constant`, `MeshTags`, and `DirichletBC` directly into GPU-resident, MPI-ready `LinearProblem` (single-field & blocked `MatNest`), `NonlinearProblem` (single-field & blocked `MatNest`), `TransientProblem`, `mat_shell`, `block_mat_shell`, `assemble_vector`, `CompiledVector`, `assemble_scalar`, and `CompiledScalar`, configured with typed solver/PC/nullspace dataclasses (`Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace`), `SolveResult`/`ConvergenceError`, GPU-resident `sync=False`, zero-reallocation `update_coefficients()`/`update_constants()`/`update_bcs()`, `.kernel_stats()`, and idempotent `.close()`. Also includes an explicit opt-in CPU-only **`dry_run`** pre-flight mode (`CUFEM_DEVICE=dry_run` or `device="dry_run"`) backed by pure-Python `cufem.cufc.generate_form_sources()` for validating scripts on laptops with no GPU, `cuda-core`, or `petsc4py` (see [docs/dolfinx.md](docs/dolfinx.md)).
 - **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
   - Typed configs & diagnostics (`config.py`, `result.py`): `Krylov`, `Newton`, `BDF`, `TimeMethod`, `Smoother`, `BlockJacobi`, `PMG`, `FieldSplit`, `Nullspace`, `SolveResult`, and `ConvergenceError`
   - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`, `set_nullspace()`/`set_near_nullspace()`, unified host/GPU `update_coefficient`/`update_constants`, `mark_coefficients_dirty()`, unified serial + multi-GPU MPI via ghost-only double-overlapped `VecScatter` and rank-0 CUBIN-broadcasting `mpi_compile_guard`)
@@ -72,6 +72,22 @@ pip install --no-deps -e .
 Configure a writable Spack install tree, cache, and any site-specific externals or `cuda_arch` in your user/local Spack configuration outside the repository.
 
 See [docs/dolfinx.md](docs/dolfinx.md) for `cuda_arch` options (ADIOS2/`VTXWriter` and HDF5 are both enabled by default) and manual `.venv` build notes.
+
+### CPU-Only Pre-Flight (`dry_run`) via `uv`
+
+Researchers on laptops/workstations without an NVIDIA GPU, `cuda-core`, or `petsc4py` can validate `v0.5.0` `cufem.dolfinx` scripts (solver/PC compatibility, DOLFINx extraction, PMG derivation, and full pure-Python `cufc` CUDA C++ codegen up to NVRTC) using the PETSc-free `fenics-dolfinx` wheels on TestPyPI (`Requires-Python >= 3.11`; verified on Python 3.13 / macOS arm64 with `fenics-dolfinx==0.12.0`):
+
+```bash
+uv venv --python 3.13
+uv pip install --extra-index-url https://test.pypi.org/simple/ \
+  --index-strategy unsafe-best-match fenics-dolfinx
+uv pip install --no-deps -e .
+
+# Run scripts in explicit opt-in dry_run mode (macOS with Homebrew OpenMPI: add DYLD_LIBRARY_PATH=/opt/homebrew/lib)
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/run_all.py --backend cufem --quick
+```
+
+See [docs/dolfinx.md](docs/dolfinx.md#6-cpu-only-pre-flight-dry_run-mode) for platform MPI notes (Linux `mpich`, macOS Apple Silicon `openmpi`, Windows `impi-rt`), `dry_run_report()`, and what `dry_run` does and does not validate.
 
 ## Quickstart
 
