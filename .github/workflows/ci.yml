@@ -30,6 +30,9 @@ jobs:
       - name: Install base and dev dependencies
         run: uv sync --locked
 
+      - name: Check formatting (ruff format)
+        run: uv run ruff format --check src tests benchmarks examples
+
       - name: Lint (ruff)
         run: uv run ruff check src tests benchmarks examples
 

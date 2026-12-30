@@ -46,7 +46,8 @@ Configure disk caching via `CUFEM_CACHE_DIR` (defaults to `$XDG_CACHE_HOME/cufem
 Run these checks before opening or merging a PR:
 
 ```bash
-# Lint & static type check
+# Lint & format check (run `uv run ruff format ...` to auto-format)
+uv run ruff format --check src tests benchmarks examples
 uv run ruff check src tests benchmarks examples
 uv run mypy src
 
