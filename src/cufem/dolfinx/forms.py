@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, overload
 
 import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufem.dolfinx.mesh import mesh_from_dolfinx
+from cufem.dolfinx._dry_run import DeviceMode, DryRunMesh, resolve_device_mode
+from cufem.dolfinx.mesh import _infer_scalar_type, mesh_from_dolfinx
 from cufem.petsc.vec_interop import comm_size, petsc_scalar_type
 from cufem.runtime.mesh_gpu import MeshGPU
 
@@ -257,14 +258,49 @@ def merge_mesh_requirements(
     )
 
 
+@overload
 def mesh_for_extracted_forms(
     V: Any,
     *extracted: ExtractedFormData,
     bcs: Sequence[Any] | None = None,
     scalar_type: str | None = None,
     device_id: int | None = None,
-) -> MeshGPU:
-    """Build a ``MeshGPU`` satisfying merged tag/facet requirements of extracted forms."""
+    device: Literal["cuda"],
+) -> MeshGPU: ...
+
+
+@overload
+def mesh_for_extracted_forms(
+    V: Any,
+    *extracted: ExtractedFormData,
+    bcs: Sequence[Any] | None = None,
+    scalar_type: str | None = None,
+    device_id: int | None = None,
+    device: Literal["dry_run"],
+) -> DryRunMesh: ...
+
+
+@overload
+def mesh_for_extracted_forms(
+    V: Any,
+    *extracted: ExtractedFormData,
+    bcs: Sequence[Any] | None = None,
+    scalar_type: str | None = None,
+    device_id: int | None = None,
+    device: DeviceMode | None = None,
+) -> Any: ...
+
+
+def mesh_for_extracted_forms(
+    V: Any,
+    *extracted: ExtractedFormData,
+    bcs: Sequence[Any] | None = None,
+    scalar_type: str | None = None,
+    device_id: int | None = None,
+    device: DeviceMode | None = None,
+) -> Any:
+    """Build a ``MeshGPU`` (or ``DryRunMesh``) satisfying merged tag/facet requirements."""
+    mode = resolve_device_mode(device)
     (
         cell_tags,
         facet_tags,
@@ -274,7 +310,27 @@ def mesh_for_extracted_forms(
         ext_sd,
         int_sd,
     ) = merge_mesh_requirements(*extracted)
-    st = scalar_type if scalar_type is not None else petsc_scalar_type()
+    if scalar_type is not None:
+        st: Any = scalar_type
+    elif mode == "dry_run":
+        st = _infer_scalar_type(V, None)
+    else:
+        st = petsc_scalar_type()
+    if mode == "dry_run":
+        return mesh_from_dolfinx(
+            V,
+            bcs=bcs,
+            cell_tags=cell_tags,
+            facet_tags=facet_tags,
+            include_exterior_facets=needs_ext,
+            include_interior_facets=needs_int,
+            required_cell_tags=cell_sd,
+            required_exterior_facet_tags=ext_sd,
+            required_interior_facet_tags=int_sd,
+            scalar_type=st,
+            device_id=device_id,
+            device="dry_run",
+        )
     return mesh_from_dolfinx(
         V,
         bcs=bcs,
@@ -285,6 +341,7 @@ def mesh_for_extracted_forms(
         required_cell_tags=cell_sd,
         required_exterior_facet_tags=ext_sd,
         required_interior_facet_tags=int_sd,
-        scalar_type=st,  # type: ignore[arg-type]
+        scalar_type=st,
         device_id=device_id,
+        device="cuda",
     )

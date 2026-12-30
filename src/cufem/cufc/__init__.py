@@ -45,6 +45,7 @@ from cufem.cufc.optimize import (
     schedule_graph,
     select_launch_plan,
 )
+from cufem.cufc.pipeline import GeneratedKernel, generate_form_sources
 
 __all__ = [
     "CoeffEvalSpec",
@@ -58,6 +59,7 @@ __all__ = [
     "ExecutionStrategy",
     "FormMode",
     "FormSpec",
+    "GeneratedKernel",
     "GeometryRequirements",
     "IntegralSpec",
     "KernelIR",
@@ -76,6 +78,7 @@ __all__ = [
     "build_quadrature_rule",
     "compile_cuda_kernel",
     "extract_block_forms",
+    "generate_form_sources",
     "get_device_info",
     "lower_integral_to_ir",
     "prepare_action_form",

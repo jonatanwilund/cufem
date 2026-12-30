@@ -8,6 +8,12 @@ from typing import Any
 import numpy as np
 
 from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.dolfinx._dry_run import (
+    DryRunMesh,
+    is_dry_run_buffer,
+    is_dry_run_mesh,
+    is_dry_run_vec,
+)
 from cufem.dolfinx.mesh import extract_bcs
 from cufem.petsc.vec_interop import (
     comm_size,
@@ -33,11 +39,21 @@ def function_to_cuda_vec(
     """Copy a DOLFINx ``Function``'s owned DOFs into a GPU-resident PETSc ``VECCUDA``.
 
     If ``vec`` is omitted, allocates a compatible ``VECCUDA`` (``VECSEQCUDA`` in serial or
-    ``VECMPICUDA`` under MPI) with matching block size.
+    ``VECMPICUDA`` under MPI) with matching block size. In ``dry_run`` mode, validates sizes
+    against a :class:`DryRunVec` without touching PETSc or CUDA.
     """
     V = u.function_space
     bs = int(V.dofmap.bs)
     n_owned = _owned_dof_count(V)
+
+    if is_dry_run_vec(vec):
+        if int(vec.getLocalSize()) != n_owned:
+            raise ValueError(
+                f"DryRunVec local size {vec.getLocalSize()} does not match "
+                f"Function owned DOF count {n_owned}."
+            )
+        return vec
+
     st = petsc_scalar_type()
     np_dtype = np.float32 if st == "float32" else np.float64
 
@@ -72,10 +88,19 @@ def cuda_vec_to_function(
 
     Updates ``u.x.array[:n_owned]`` and calls ``u.x.scatter_forward()`` by default so ``u``
     is immediately consistent across MPI ghosts and ready for DOLFINx VTX/XDMF I/O or norms.
+    In ``dry_run`` mode, validates sizes against a :class:`DryRunVec` and returns ``u``.
     """
-    validate_cuda_vec(vec)
     V = u.function_space
     n_owned = _owned_dof_count(V)
+    if is_dry_run_vec(vec):
+        if int(vec.getLocalSize()) != n_owned:
+            raise ValueError(
+                f"DryRunVec local size {vec.getLocalSize()} does not match "
+                f"Function owned DOF count {n_owned}."
+            )
+        return u
+
+    validate_cuda_vec(vec)
     if int(vec.getLocalSize()) != n_owned:
         raise ValueError(
             f"PETSc Vec local size {vec.getLocalSize()} does not match "
@@ -100,7 +125,7 @@ def cuda_vec_to_function(
 
 
 def sync_bcs_to_gpu(
-    mesh_gpu: MeshGPU,
+    mesh_gpu: MeshGPU | DryRunMesh,
     V: Any,
     bcs: Sequence[Any],
     *,
@@ -109,7 +134,10 @@ def sync_bcs_to_gpu(
     """Re-evaluate DOLFINx ``DirichletBC`` values and upload them to ``mesh_gpu.d_bc_values``."""
     bc_data = extract_bcs(V, bcs, dtype=mesh_gpu.dtype)
     if bc_data.values is not None:
-        mesh_gpu.set_bc_values(bc_data.values, stream=stream)
+        if is_dry_run_mesh(mesh_gpu):
+            mesh_gpu.set_bc_values(bc_data.values)
+        else:
+            mesh_gpu.set_bc_values(bc_data.values, stream=stream)
 
 
 def sync_function_to_device(
@@ -120,6 +148,14 @@ def sync_function_to_device(
     stream: Any | None = None,
 ) -> None:
     """Copy a DOLFINx ``Function``'s local DOF array into an existing GPU ``Buffer``."""
+    if is_dry_run_buffer(d_buf):
+        host = np.ascontiguousarray(u.x.array, dtype=np.dtype(dtype))
+        if host.nbytes != int(d_buf.size):
+            raise ValueError(
+                f"Function array size ({host.nbytes} B) does not match "
+                f"DryRunBuffer size ({int(d_buf.size)} B)."
+            )
+        return
     comm = getattr(getattr(getattr(u, "function_space", None), "mesh", None), "comm", None)
     if comm_size(comm) > 1 and hasattr(u.x, "scatter_forward"):
         u.x.scatter_forward()
@@ -157,6 +193,9 @@ def sync_device_to_function(
             f"GPU buffer length ({buf_elems}) does not match Function owned ({n_owned}) "
             f"or local ({n_total}) DOF count."
         )
+
+    if is_dry_run_buffer(d_buf):
+        return u
 
     if buf_elems > 0:
         host = np.empty(buf_elems, dtype=np_dtype)

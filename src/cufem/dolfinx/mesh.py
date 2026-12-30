@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, overload
 
 import basix
 import numpy as np
 import numpy.typing as npt
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName
+from cufem.dolfinx._dry_run import DeviceMode, DryRunMesh, resolve_device_mode
 from cufem.petsc.vec_interop import comm_size, resolve_device_id
 from cufem.runtime.mesh_gpu import MeshGPU
 
@@ -241,7 +242,7 @@ def extract_bcs(
 
 
 def register_meshtags(
-    mesh_gpu: MeshGPU,
+    mesh_gpu: MeshGPU | DryRunMesh,
     topology: Any,
     *,
     cell_tags: Any | None = None,
@@ -314,6 +315,7 @@ def register_meshtags(
             mesh_gpu.set_interior_facet_subdomain(t, np.empty((0, 4), dtype=np.int32))
 
 
+@overload
 def mesh_from_dolfinx(
     V: Any,
     *,
@@ -327,8 +329,62 @@ def mesh_from_dolfinx(
     required_interior_facet_tags: Iterable[int] = (),
     scalar_type: ScalarTypeName | None = None,
     device_id: int | None = None,
-) -> MeshGPU:
-    """Build a GPU-resident ``MeshGPU`` from a DOLFINx ``FunctionSpace``.
+    device: Literal["cuda"],
+) -> MeshGPU: ...
+
+
+@overload
+def mesh_from_dolfinx(
+    V: Any,
+    *,
+    bcs: Sequence[Any] | None = None,
+    cell_tags: Any | None = None,
+    facet_tags: Any | None = None,
+    include_exterior_facets: bool = False,
+    include_interior_facets: bool = False,
+    required_cell_tags: Iterable[int] = (),
+    required_exterior_facet_tags: Iterable[int] = (),
+    required_interior_facet_tags: Iterable[int] = (),
+    scalar_type: ScalarTypeName | None = None,
+    device_id: int | None = None,
+    device: Literal["dry_run"],
+) -> DryRunMesh: ...
+
+
+@overload
+def mesh_from_dolfinx(
+    V: Any,
+    *,
+    bcs: Sequence[Any] | None = None,
+    cell_tags: Any | None = None,
+    facet_tags: Any | None = None,
+    include_exterior_facets: bool = False,
+    include_interior_facets: bool = False,
+    required_cell_tags: Iterable[int] = (),
+    required_exterior_facet_tags: Iterable[int] = (),
+    required_interior_facet_tags: Iterable[int] = (),
+    scalar_type: ScalarTypeName | None = None,
+    device_id: int | None = None,
+    device: DeviceMode | None = None,
+) -> Any: ...
+
+
+def mesh_from_dolfinx(
+    V: Any,
+    *,
+    bcs: Sequence[Any] | None = None,
+    cell_tags: Any | None = None,
+    facet_tags: Any | None = None,
+    include_exterior_facets: bool = False,
+    include_interior_facets: bool = False,
+    required_cell_tags: Iterable[int] = (),
+    required_exterior_facet_tags: Iterable[int] = (),
+    required_interior_facet_tags: Iterable[int] = (),
+    scalar_type: ScalarTypeName | None = None,
+    device_id: int | None = None,
+    device: DeviceMode | None = None,
+) -> Any:
+    """Build a GPU-resident ``MeshGPU`` (or host-only ``DryRunMesh``) from a DOLFINx space.
 
     Extracts:
       - Physical vertex coordinates sliced to ``(num_nodes, gdim)``,
@@ -340,12 +396,13 @@ def mesh_from_dolfinx(
       - Optional cell/facet ``MeshTags`` subdomains,
       - Optional Dirichlet BC masks and boundary values.
     """
+    mode = resolve_device_mode(device)
     _validate_function_space(V)
 
     msh = V.mesh
     comm = getattr(msh, "comm", None)
     n_ranks = comm_size(comm)
-    resolved_device_id = resolve_device_id(comm, device_id)
+    resolved_device_id = 0 if mode == "dry_run" else resolve_device_id(comm, device_id)
 
     topology = msh.topology
     geometry = msh.geometry
@@ -391,20 +448,37 @@ def mesh_from_dolfinx(
 
     bc_data = extract_bcs(V, bcs, dtype=np_dtype)
 
-    mesh_gpu = MeshGPU(
-        coords,
-        coord_dofmap,
-        test_dofmap,
-        num_dofs=num_scalar_dofs,
-        num_owned_cells=n_owned_cells,
-        num_owned_dofs=n_owned_scalar_dofs,
-        global_dof_indices=global_dof_indices,
-        block_size=bs,
-        bc_dofs=bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
-        bc_values=bc_data.values,
-        scalar_type=st,
-        device_id=resolved_device_id,
-    )
+    mesh_gpu: MeshGPU | DryRunMesh
+    if mode == "dry_run":
+        mesh_gpu = DryRunMesh(
+            coords,
+            coord_dofmap,
+            test_dofmap,
+            num_dofs=num_scalar_dofs,
+            num_owned_cells=n_owned_cells,
+            num_owned_dofs=n_owned_scalar_dofs,
+            global_dof_indices=global_dof_indices,
+            block_size=bs,
+            bc_dofs=bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+            bc_values=bc_data.values,
+            scalar_type=st,
+            device_id=resolved_device_id,
+        )
+    else:
+        mesh_gpu = MeshGPU(
+            coords,
+            coord_dofmap,
+            test_dofmap,
+            num_dofs=num_scalar_dofs,
+            num_owned_cells=n_owned_cells,
+            num_owned_dofs=n_owned_scalar_dofs,
+            global_dof_indices=global_dof_indices,
+            block_size=bs,
+            bc_dofs=bc_data.local_dofs if bc_data.local_dofs.size > 0 else None,
+            bc_values=bc_data.values,
+            scalar_type=st,
+            device_id=resolved_device_id,
+        )
 
     try:
         if include_exterior_facets:

@@ -11,6 +11,7 @@ from cufem.cufc.jit import (
     get_device_info,
 )
 from cufem.cufc.optimize import DofmapLayout, ExecutionStrategy
+from cufem.cufc.pipeline import GeneratedKernel, generate_form_sources
 from cufem.profiling import ProfileReport, benchmark_operator, nvtx_range
 from cufem.profiling.autotune import TuneConfig, TuneResult, autotune_form
 from cufem.runtime import (
@@ -34,6 +35,7 @@ __all__ = [
     "DeviceInfo",
     "DofmapLayout",
     "ExecutionStrategy",
+    "GeneratedKernel",
     "KernelStats",
     "MatrixFreeOperator",
     "MeshGPU",
@@ -45,6 +47,7 @@ __all__ = [
     "benchmark_operator",
     "compile_cuda_kernel",
     "compile_form",
+    "generate_form_sources",
     "get_device_info",
     "nvtx_range",
 ]

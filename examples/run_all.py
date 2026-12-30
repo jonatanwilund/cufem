@@ -128,7 +128,10 @@ def main() -> None:
         res: dict[str, Any] = mod.run(**kwargs)
 
         ok = True
-        if res["cufem"] is not None and res["cufem"]["converged_reason"] <= 0:
+        is_dry_run = bool(res["cufem"] is not None and res["cufem"].get("dry_run", False))
+        if res["cufem"] is not None and not res["cufem"].get(
+            "converged", res["cufem"]["converged_reason"] > 0
+        ):
             ok = False
         if res["dolfinx"] is not None and res["dolfinx"]["converged_reason"] <= 0:
             ok = False
@@ -137,6 +140,7 @@ def main() -> None:
         if not ok:
             any_failed = True
 
+        status = ("DRY-RUN" if is_dry_run else "PASS") if ok else "FAIL"
         di_t = res["dolfinx"]["time_s"] if res["dolfinx"] is not None else None
         ci_t = res["cufem"]["time_s"] if res["cufem"] is not None else None
         rows.append(
@@ -147,7 +151,7 @@ def main() -> None:
                 _fmt_float(di_t, ".4f"),
                 _fmt_float(ci_t, ".4f"),
                 "-" if res["speedup"] is None else f"{res['speedup']:.2f}x",
-                "PASS" if ok else "FAIL",
+                status,
             )
         )
 
