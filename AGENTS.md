@@ -75,6 +75,7 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
    ```
    - Also run `--tool racecheck` when modifying `__shared__` memory layouts, barriers, or block reductions.
    - Keep `--report-api-errors no` so benign UCX/MPI startup probes do not cause false positives.
+5. **Documentation sync**: Update affected `docs/*.md` / `README.md` files (including test counts) in the same change before committing — see Section 4.
 
 ---
 

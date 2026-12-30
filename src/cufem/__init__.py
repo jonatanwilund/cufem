@@ -24,7 +24,7 @@ from cufem.runtime import (
 try:
     __version__ = version("cufem")
 except PackageNotFoundError:  # pragma: no cover
-    __version__ = "0.4.14"
+    __version__ = "0.4.15"
 
 __all__ = [
     "BoundOperator",
