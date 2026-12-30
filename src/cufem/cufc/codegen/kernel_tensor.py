@@ -1819,6 +1819,9 @@ def generate_tensor_cuda_source(
     """Generate a two-way GPU sum-factorized CUDA C++ kernel for quad/hex ``ir``."""
     decls, coeff_map, test_perm, coord_perm = _emit_1d_tables(ir, sf, scalar_type)
     header = "\n\n".join(decls)
+    effective_cpb = (
+        cells_per_block_override if cells_per_block_override is not None else plan.cells_per_block
+    )
 
     if sf.dim == 2:
         body, block_dim, cpb = _emit_2d_quad_kernel(
@@ -1829,7 +1832,7 @@ def generate_tensor_cuda_source(
             coeff_map,
             test_perm,
             coord_perm,
-            cells_per_block_override=cells_per_block_override,
+            cells_per_block_override=effective_cpb,
             min_blocks_per_sm_override=min_blocks_per_sm_override,
         )
     else:
@@ -1841,7 +1844,7 @@ def generate_tensor_cuda_source(
             coeff_map,
             test_perm,
             coord_perm,
-            cells_per_block_override=cells_per_block_override,
+            cells_per_block_override=effective_cpb,
             min_blocks_per_sm_override=min_blocks_per_sm_override,
         )
 

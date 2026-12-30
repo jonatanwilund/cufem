@@ -246,7 +246,7 @@ def test_register_scheduler_rematerializes_under_tight_budget() -> None:
         ("quadrilateral", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
         ("quadrilateral", 2, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
         ("quadrilateral", 3, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
-        ("hexahedron", 1, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
+        ("hexahedron", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
         ("hexahedron", 4, 1, ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT, DofmapLayout.AOS),
     ],
 )
@@ -824,3 +824,136 @@ def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
     assert src_v3.count("coeff_dofmap_0[") == 3
     for iz in range(3):
         assert f"const int bdof_{iz} = coeff_dofmap_0[" in src_v3
+
+
+def test_sumfact_cost_model_warp_efficiency_and_batch_cliffs() -> None:
+    """Cost model prefers warp-multiple blocks and avoids batch_size collapse cliffs."""
+    import re
+
+    from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+    from cufem.cufc.ir.sum_factorization import (
+        STATIC_SMEM_LIMIT_BYTES,
+        compute_sumfact_smem,
+        plan_sum_factorization,
+    )
+    from cufem.cufc.jit.introspection import DeviceInfo
+
+    gh200 = DeviceInfo(
+        device_id=0,
+        name="NVIDIA GH200 120GB",
+        arch="90",
+        compute_capability=(9, 0),
+        multiprocessor_count=132,
+        warp_size=32,
+        max_threads_per_block=1024,
+        max_threads_per_multiprocessor=2048,
+        max_registers_per_block=65536,
+        max_registers_per_multiprocessor=65536,
+        max_shared_memory_per_block=49152,
+        max_shared_memory_per_block_optin=232448,
+        max_shared_memory_per_multiprocessor=233472,
+        total_constant_memory=65536,
+        clock_rate_khz=1980000,
+        memory_clock_rate_khz=2619000,
+        memory_bus_width_bits=6144,
+    )
+    dom3 = _domain("hexahedron")
+
+    def _stress(w: ufl.Argument) -> ufl.core.expr.Expr:
+        eps = ufl.sym(ufl.grad(w))
+        return 2.0 * eps + 1.25 * ufl.tr(eps) * ufl.Identity(3)
+
+    # 1. Warp-lane efficiency: Q2 Poisson FP64 & Q2 elasticity FP32 pick warp multiples
+    V_q2 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2))
+    u, v = ufl.TrialFunction(V_q2), ufl.TestFunction(V_q2)
+    ir_bp3 = lower_integral_to_ir(
+        analyze_form(ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx, mode="action"),
+        scalar_bytes=8,
+    )
+    plan_bp3 = select_launch_plan(ir_bp3, scalar_bits=64, device_info=gh200)
+    assert plan_bp3.threads_per_block % 32 == 0
+
+    V_q2v = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,)))
+    uv, vv = ufl.TrialFunction(V_q2v), ufl.TestFunction(V_q2v)
+    ir_el32 = lower_integral_to_ir(
+        analyze_form(ufl.inner(_stress(uv), ufl.grad(vv)) * ufl.dx, mode="action"),
+        scalar_bytes=4,
+    )
+    plan_el32 = select_launch_plan(ir_el32, scalar_bits=32, device_info=gh200)
+    assert plan_el32.threads_per_block % 32 == 0
+
+    # Q3 Poisson FP32 stays near-full 4-warp block (cpb=5, 125/128 lanes) instead of doubling
+    V_q3 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 3))
+    u3, v3 = ufl.TrialFunction(V_q3), ufl.TestFunction(V_q3)
+    ir_q3p = lower_integral_to_ir(
+        analyze_form(ufl.inner(ufl.grad(u3), ufl.grad(v3)) * ufl.dx, mode="action"),
+        scalar_bytes=4,
+    )
+    plan_q3p = select_launch_plan(ir_q3p, scalar_bits=32, device_info=gh200)
+    assert plan_q3p.cells_per_block == 5
+
+    # 2. Multi-batch sweep cost avoids batch_size=3 -> 1 and 5 -> 1 collapse cliffs
+    batch_cases = [
+        (
+            ufl.inner(uv, vv) * ufl.dx,
+            64,
+            3,
+        ),  # BP2 Q2 vector mass FP64
+        (
+            ufl.inner(_stress(uv), ufl.grad(vv)) * ufl.dx,
+            64,
+            3,
+        ),  # Elast Q2 default FP64
+        (
+            ufl.inner(_stress(uv), ufl.grad(vv)) * ufl.dx,
+            32,
+            3,
+        ),  # Elast Q2 default FP32
+        (
+            ufl.inner(_stress(uv), ufl.grad(vv)) * ufl.dx(metadata={"quadrature_degree": 4}),
+            64,
+            3,
+        ),  # Elast Q2 qdeg=4 FP64
+    ]
+    for form, sbits, min_batch in batch_cases:
+        ir_c = lower_integral_to_ir(analyze_form(form, mode="action"), scalar_bytes=sbits // 8)
+        sf_c = plan_sum_factorization(ir_c)
+        assert sf_c is not None
+        plan_c = select_launch_plan(ir_c, scalar_bits=sbits, device_info=gh200)
+        lay_c = compute_sumfact_smem(
+            ir_c,
+            sf_c,
+            scalar_bytes=sbits // 8,
+            cells_per_block_override=plan_c.cells_per_block,
+        )
+        assert lay_c.batch_size >= min_batch
+        st = "float32" if sbits == 32 else "float64"
+        ctype = "float" if sbits == 32 else "double"
+        src_c, bdim_c, cpb_c, _ = generate_tensor_cuda_source(ir_c, sf_c, plan_c, scalar_type=st)
+        assert cpb_c == plan_c.cells_per_block
+        assert bdim_c == plan_c.block_dim
+        m = re.search(rf"__shared__\s+{ctype}\s+smem\[(\d+)\];", src_c)
+        assert m is not None
+        assert int(m.group(1)) * (sbits // 8) == plan_c.shared_memory_bytes
+        assert plan_c.shared_memory_bytes <= STATIC_SMEM_LIMIT_BYTES
+
+    # 3. High block_size (bs=5) Q2 and Q3 remain valid, full-batch, and within 48 KB smem
+    for deg, qdeg in ((2, 4), (3, 6)):
+        V5 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", deg, shape=(5,)))
+        u5, v5 = ufl.TrialFunction(V5), ufl.TestFunction(V5)
+        f5 = (ufl.inner(ufl.grad(u5), ufl.grad(v5)) + 0.5 * ufl.inner(u5, v5)) * ufl.dx(
+            metadata={"quadrature_degree": qdeg}
+        )
+        for sbits in (64, 32):
+            ir5 = lower_integral_to_ir(analyze_form(f5, mode="action"), scalar_bytes=sbits // 8)
+            sf5 = plan_sum_factorization(ir5)
+            assert sf5 is not None
+            plan5 = select_launch_plan(ir5, scalar_bits=sbits, device_info=gh200)
+            lay5 = compute_sumfact_smem(
+                ir5,
+                sf5,
+                scalar_bytes=sbits // 8,
+                cells_per_block_override=plan5.cells_per_block,
+            )
+            assert lay5.batch_size == 5
+            assert plan5.shared_memory_bytes <= STATIC_SMEM_LIMIT_BYTES

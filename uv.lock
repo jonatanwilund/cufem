@@ -275,7 +275,7 @@ nvvm = [
 
 [[package]]
 name = "cufem"
-version = "0.4.13"
+version = "0.4.14"
 source = { editable = "." }
 dependencies = [
     { name = "fenics-basix" },
