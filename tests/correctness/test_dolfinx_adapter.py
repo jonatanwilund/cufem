@@ -316,7 +316,7 @@ def test_vector_and_scalar_constants_flat_offsets() -> None:
         (beta_val[0] * ufl.grad(u)[0] + beta_val[1] * ufl.grad(u)[1]) * v + sigma_val * u * v
     ) * ufl.dx
 
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     rng = np.random.default_rng(7)
     x_np = rng.standard_normal(int(dm.max()) + 1)
 
@@ -327,9 +327,8 @@ def test_vector_and_scalar_constants_flat_offsets() -> None:
             mesh,
             constants=np.array([beta_val[0], beta_val[1], sigma_val]),
             compile_options=opts,
-            warn_on_spills=False,
         ) as sh_c,
-        MatShell(a_lit, mesh, compile_options=opts, warn_on_spills=False) as sh_l,
+        MatShell(a_lit, mesh, compile_options=opts) as sh_l,
     ):
         x_v, y_c = sh_c.create_vecs()
         _, y_l = sh_l.create_vecs()
@@ -385,7 +384,7 @@ def test_matshell_cross_space_coeff_dofmaps() -> None:
     kappa_vals = 1.0 + 2.5 * cell_pts[:, 0] + 0.7 * cell_pts[:, 1]
 
     a = kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     rng = np.random.default_rng(13)
     n_dofs = int(dm_q2.max()) + 1
     x_np = rng.standard_normal(n_dofs)
@@ -398,7 +397,6 @@ def test_matshell_cross_space_coeff_dofmaps() -> None:
             coeff_arrays={kappa: kappa_vals},
             coeff_dofmaps={kappa: dm_dg0},
             compile_options=opts,
-            warn_on_spills=False,
         ) as shell,
     ):
         x_v, y_v = shell.create_vecs()
@@ -545,7 +543,7 @@ def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant() -
     bcs = [FakeDirichletBC(u_D, bc_dofs)]
 
     uh = FakeFunction(V)
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     with cdx.LinearProblem(
         a,
         L,
@@ -553,7 +551,6 @@ def test_dolfinx_linear_problem_mixed_bcs_subdomains_dg0_and_vector_constant() -
         u=uh,
         petsc_options={"ksp_type": "gmres", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
         compile_options=opts,
-        warn_on_spills=False,
     ) as prob:
         sol = prob.solve()
         assert sol is uh
@@ -582,11 +579,11 @@ def test_dolfinx_assemble_vector_and_scalar() -> None:
 
     w = FakeFunction(V)
     w.interpolate(lambda p: 2.0 * p[0] + 3.0 * p[1])
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
 
     # Integral of (2x + 3y) over x in [0, 0.5], y in [0, 1] is 0.5*(0.5) + 0.5*(1.5) = 1.0
     J = w * dx_t(1)
-    val = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+    val = cdx.assemble_scalar(J, compile_options=opts)
     assert val == pytest.approx(1.0, rel=1e-12)
 
     # Simulated 2-rank MPI allreduce
@@ -595,14 +592,14 @@ def test_dolfinx_assemble_vector_and_scalar() -> None:
     w_mpi = FakeFunction(V_mpi)
     w_mpi.interpolate(lambda p: 2.0 * p[0] + 3.0 * p[1])
     J_mpi = w_mpi * ufl.dx
-    val_mpi = cdx.assemble_scalar(J_mpi, compile_options=opts, warn_on_spills=False)
+    val_mpi = cdx.assemble_scalar(J_mpi, compile_options=opts)
     # Single unit square integral of (2x + 3y) = 1.0 + 1.5 = 2.5 -> x2 ranks = 5.0
     assert val_mpi == pytest.approx(5.0, rel=1e-12)
 
     # assemble_vector sum of nodal entries == integral of 1 = area = 1.0
     v = ufl.TestFunction(V)
     L_one = 1.0 * v * ufl.dx
-    b_vec = cdx.assemble_vector(L_one, compile_options=opts, warn_on_spills=False)
+    b_vec = cdx.assemble_vector(L_one, compile_options=opts)
     try:
         assert float(np.sum(b_vec.getArray())) == pytest.approx(1.0, rel=1e-12)
     finally:
@@ -744,31 +741,26 @@ def test_dolfinx_block_mat_shell_and_p_multigrid() -> None:
         )
         bcs_levels.append([FakeDirichletBC(0.0, np.where(bd)[0].astype(np.int32))])
 
-    with cdx.p_multigrid(
-        a_levels,
-        [V_q1, V_q2],
-        bcs=bcs_levels,
+    v_f = ufl.TestFunction(V_q2)
+    L_f = 1.0 * v_f * ufl.dx
+    u_pmg = FakeFunction(V_q2)
+    with cdx.LinearProblem(
+        a_levels[-1],
+        L_f,
+        bcs=bcs_levels[-1],
+        u=u_pmg,
+        solver="cg",
+        pc=cdx.PMG(
+            coarse="jacobi",
+            levels=[(a_levels[0], V_q1), (a_levels[1], V_q2)],
+            bcs=bcs_levels,
+        ),
+        rtol=1e-10,
         compile_options=opts,
-    ) as pmg:
-        v_f = ufl.TestFunction(V_q2)
-        b_vec = cdx.assemble_vector(
-            1.0 * v_f * ufl.dx,
-            mesh_gpu=pmg.fine_shell.mesh,
-            zero_bc_dofs=True,
-            compile_options=opts,
-        )
-        x_vec, _ = pmg.fine_shell.create_vecs()
-        ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
-        ksp.setOperators(pmg.fine_shell.mat)
-        ksp.setType("cg")
-        ksp.setTolerances(rtol=1e-10)
-        pmg.configure_pc(ksp.getPC())
-        ksp.solve(b_vec, x_vec)
-        assert ksp.getConvergedReason() > 0
-        assert ksp.getIterationNumber() <= 15
-        ksp.destroy()
-        x_vec.destroy()
-        b_vec.destroy()
+    ) as prob:
+        prob.solve()
+        assert prob.result is not None and prob.result.converged
+        assert prob.result.iterations <= 15
 
     # --- 2. block_mat_shell Q2-Q1 Stokes Poiseuille (exact velocity & pressure!) ---
     W = ufl.FunctionSpace(dom, basix.ufl.mixed_element([V_u.ufl_element(), V_q1.ufl_element()]))
@@ -793,15 +785,15 @@ def test_dolfinx_block_mat_shell_and_p_multigrid() -> None:
     p_bc = FakeDirichletBC(0.0, np.array([0], dtype=np.int32))
     p_tr, q_te = ufl.TrialFunction(V_q1), ufl.TestFunction(V_q1)
     a_pmass = p_tr * q_te * ufl.dx
+    opts_nw = CompileOptions(warn_on_spills=False)
     with (
         cdx.block_mat_shell(
             a_stokes,
             [V_u, V_q1],
             bcs=[[FakeDirichletBC(u_in, u_bc_dofs)], [p_bc]],
-            compile_options=opts,
-            warn_on_spills=False,
+            compile_options=opts_nw,
         ) as bshell,
-        cdx.mat_shell(a_pmass, bcs=[p_bc], compile_options=opts, warn_on_spills=False) as pm_sh,
+        cdx.mat_shell(a_pmass, bcs=[p_bc], compile_options=opts_nw) as pm_sh,
     ):
         b_nest = bshell.create_nest_vec()
         x_nest = bshell.create_nest_vec()
@@ -932,16 +924,14 @@ def test_compiled_vector_scalar_and_sync_device_to_function() -> None:
     L_dg0 = alpha * u * q * ufl.dx(metadata={"quadrature_degree": 2})
     J = alpha * u * u * ufl.dx
     eps = fem.Function(W0)
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
 
     with (
         cdx.mesh_from_dolfinx(V, bcs=[bc]) as mesh_v,
         cdx.mesh_from_dolfinx(W0) as mesh_w0,
-        cdx.CompiledVector(L, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False) as ev_v,
-        cdx.CompiledVector(
-            L_dg0, mesh_gpu=mesh_w0, compile_options=opts, warn_on_spills=False
-        ) as ev_w0,
-        cdx.CompiledScalar(J, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False) as ev_j,
+        cdx.CompiledVector(L, mesh_gpu=mesh_v, compile_options=opts) as ev_v,
+        cdx.CompiledVector(L_dg0, mesh_gpu=mesh_w0, compile_options=opts) as ev_w0,
+        cdx.CompiledScalar(J, mesh_gpu=mesh_v, compile_options=opts) as ev_j,
     ):
         b_vec = ev_v.create_vec()
         d_eps = mesh_w0.device.allocate(W0.dofmap.index_map.size_local * 8, stream=mesh_w0.stream)
@@ -991,7 +981,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
     import cufem.dolfinx as cdx
     from cufem import CompileOptions
 
-    opts = CompileOptions()
+    opts_nw = CompileOptions(warn_on_spills=False)
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
     V = fem.functionspace(msh, ("Lagrange", 1))
     u_t, v = ufl.TrialFunction(V), ufl.TestFunction(V)
@@ -1000,7 +990,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
     c1 = fem.Constant(msh, np.float64(2.0))
     c2 = fem.Constant(msh, np.float64(3.0))
     a_c = (c1 * ufl.inner(ufl.grad(u_t), ufl.grad(v)) + c2 * u_t * v) * ufl.dx
-    with cdx.mat_shell(a_c, compile_options=opts, warn_on_spills=False) as sh:
+    with cdx.mat_shell(a_c, compile_options=opts_nw) as sh:
         x, y = sh.create_vecs()
         d1, d2 = sh.create_vecs()
         try:
@@ -1031,19 +1021,21 @@ def test_tier1_nullspace_constants_and_pform() -> None:
         L_neu,
         u=u_sol,
         P=P_neu,
-        petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-10},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="cg",
+        pc="jacobi",
+        rtol=1e-10,
+        nullspace="constant",
+        compile_options=opts_nw,
     ) as lp:
-        lp.set_nullspace(constant=True)
         lp.solve()
         assert lp.p_shell is not None
-        assert lp.ksp.getConvergedReason() > 0
+        assert lp.result is not None and lp.result.converged
         # Zero-mean check via constant mode orthogonalization
-        u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts, warn_on_spills=False)
+        u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts_nw)
         assert abs(u_mean) < 1e-7
 
     # 3. Single-field NonlinearProblem with P=P_form
+    opts = CompileOptions()
     u_nl = fem.Function(V)
     f_rhs = fem.Constant(msh, np.float64(1.0))
     bcs_nl = [
@@ -1130,9 +1122,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
     v_b, q_b = ufl.TestFunctions(W_mix)
     a_blk = (ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * v_b + u_b * q_b) * ufl.dx
     P_blk = (ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * q_b) * ufl.dx
-    with cdx.block_mat_shell(
-        a_blk, [V, Q], P=P_blk, compile_options=opts, warn_on_spills=False
-    ) as bsh:
+    with cdx.block_mat_shell(a_blk, [V, Q], P=P_blk, compile_options=opts_nw) as bsh:
         assert bsh.p_shell is not None
         assert bsh.p_mat is bsh.p_shell.mat
         x_b, y_b = bsh.create_nest_vec(), bsh.create_nest_vec()

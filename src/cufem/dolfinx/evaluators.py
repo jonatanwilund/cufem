@@ -10,7 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, from_device, to_device
 from cufem.dolfinx.forms import (
     extract_form_data,
@@ -20,9 +20,13 @@ from cufem.dolfinx.forms import (
 from cufem.dolfinx.vectors import cuda_vec_to_function, sync_function_to_device
 from cufem.petsc._halo import ForwardScatter, HaloExchange
 from cufem.petsc.vec_interop import (
+    collect_operator_kernel_stats,
     comm_size,
+    copy_value_to_device_buffer,
     create_cuda_vec,
     get_petsc_stream,
+    is_cuda_buffer,
+    is_petsc_cuda_vec,
     mpi_compile_guard,
     petsc_scalar_type,
     petsc_vec_buffer,
@@ -32,16 +36,8 @@ from cufem.runtime.mesh_gpu import MeshGPU
 from cufem.runtime.operator import MatrixFreeOperator, compile_form
 
 
-def _is_petsc_cuda_vec(obj: Any) -> bool:
-    return hasattr(obj, "getCUDAHandle") and hasattr(obj, "getLocalSize")
-
-
 def _is_dolfinx_function(obj: Any) -> bool:
     return hasattr(obj, "x") and hasattr(obj, "function_space")
-
-
-def _is_cuda_buffer(obj: Any) -> bool:
-    return hasattr(obj, "handle") and hasattr(obj, "size")
 
 
 class _CompiledFormBase:
@@ -58,9 +54,7 @@ class _CompiledFormBase:
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
         scalar_type: str | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         device_id: int | None = None,
     ) -> None:
         if scalar_type is not None:
@@ -76,6 +70,8 @@ class _CompiledFormBase:
                 else "float64"
             )
 
+        self._mode = mode
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         np_dtype = np.float32 if st == "float32" else np.float64
         info = extract_form_data(
             form, V=V, cell_tags=cell_tags, facet_tags=facet_tags, dtype=np_dtype
@@ -83,7 +79,7 @@ class _CompiledFormBase:
         self.V = info.function_space
         self.comm = getattr(self.V.mesh, "comm", None)
         self._is_dist = comm_size(self.comm) > 1
-        self._destroyed = False
+        self._closed = False
 
         self._owns_mesh = mesh_gpu is None
         if mesh_gpu is None:
@@ -102,9 +98,7 @@ class _CompiledFormBase:
                     mode=mode,  # type: ignore[arg-type]
                     scalar_type=self.mesh_gpu.scalar_type,
                     device_id=self.mesh_gpu.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             if mode == "residual":
@@ -174,6 +168,41 @@ class _CompiledFormBase:
                 return idx
         raise KeyError(f"Coefficient {coeff!r} is not part of the compiled form.")
 
+    def _get_or_create_coeff_scatter(self, idx: int, c_obj: Any, val: Any) -> Any:
+        V_c = getattr(c_obj, "function_space", None)
+        if not self._is_dist or V_c is None:
+            return val
+        imap = V_c.dofmap.index_map
+        bs = int(V_c.dofmap.bs)
+        n_owned = int(imap.size_local) * bs
+        n_local = (int(imap.size_local) + int(imap.num_ghosts)) * bs
+        v_size = int(val.getLocalSize())
+        if v_size == n_owned and n_local != n_owned:
+            scatter = self._coeff_scatters.get(idx)
+            if scatter is None:
+                r_start, r_end = imap.local_range
+                scalar_g = np.concatenate(
+                    [
+                        np.arange(int(r_start), int(r_end), dtype=np.int64),
+                        np.asarray(imap.ghosts, dtype=np.int64),
+                    ]
+                )
+                scatter = ForwardScatter(
+                    scalar_g,
+                    int(imap.size_local),
+                    bs,
+                    self.comm,
+                    self.mesh_gpu.device_id,
+                )
+                self._coeff_scatters[idx] = scatter
+            return scatter.global_to_local(val)
+        if v_size not in (n_owned, n_local):
+            raise ValueError(
+                f"PETSc Vec local size ({v_size}) does not match coefficient "
+                f"owned ({n_owned}) or local ({n_local}) DOF count."
+            )
+        return val
+
     def _upload_constants_host(self) -> None:
         if self._d_constants is None or self._const_host is None or self._const_host_buf is None:
             return
@@ -186,27 +215,74 @@ class _CompiledFormBase:
         self._d_constants.copy_from(self._const_host_buf, stream=self._stream)
         self._stream.sync()
 
-    def update_constants(self, values: Mapping[Any, Any]) -> None:
-        """Update one or more UFL/DOLFINx ``Constant`` values in place on the GPU."""
-        for k, v in values.items():
-            if k not in self._const_set:
-                raise KeyError(f"Constant {k!r} is not part of the compiled form.")
-            self._constants_map[k] = np.asarray(v, dtype=self.mesh_gpu.dtype).ravel()
+    def update_constants(self, values: Mapping[Any, Any] | None = None) -> None:
+        """Update form ``Constant`` values in place on GPU (or re-read all when ``None``)."""
+        if values is None:
+            for c_obj in self._const_objs:
+                if hasattr(c_obj, "value"):
+                    self._constants_map[c_obj] = np.asarray(
+                        c_obj.value, dtype=self.mesh_gpu.dtype
+                    ).ravel()
+        else:
+            for k, v in values.items():
+                if k not in self._const_set:
+                    raise KeyError(f"Constant {k!r} is not part of the compiled form.")
+                self._constants_map[k] = np.asarray(v, dtype=self.mesh_gpu.dtype).ravel()
         self._upload_constants_host()
 
-    def sync_constants(self) -> None:
-        """Re-read ``.value`` from all form ``Constant`` objects and upload to GPU."""
-        for c_obj in self._const_objs:
-            if hasattr(c_obj, "value"):
-                self._constants_map[c_obj] = np.asarray(
-                    c_obj.value, dtype=self.mesh_gpu.dtype
-                ).ravel()
-        self._upload_constants_host()
+    def update_coefficients(
+        self,
+        values: Mapping[Any, Any] | Iterable[Any] | None = None,
+    ) -> None:
+        """Update GPU coefficient buffers from host arrays, ``Function``s, or GPU buffers."""
+        if values is None:
+            for c_obj in self._coeff_objs:
+                idx = self._resolve_coeff_idx(c_obj)
+                if _is_dolfinx_function(c_obj) and idx in self._d_coeff_bufs:
+                    sync_function_to_device(
+                        c_obj,
+                        self._d_coeff_bufs[idx],
+                        dtype=self.mesh_gpu.dtype,
+                        stream=self._stream,
+                    )
+            self._stream.sync()
+            return
 
-    def sync_coefficients(self, coeffs: Iterable[Any] | None = None) -> None:
-        """Copy host ``Function.x.array`` data into the evaluator's GPU coefficient buffers."""
-        targets = self._coeff_objs if coeffs is None else tuple(coeffs)
-        for c_obj in targets:
+        if isinstance(values, Mapping):
+            for c_obj, val in values.items():
+                idx = self._resolve_coeff_idx(c_obj)
+                if idx not in self._d_coeff_bufs:
+                    raise ValueError(f"Coefficient {c_obj!r} has no backing GPU buffer.")
+                dst = self._d_coeff_bufs[idx]
+                if _is_dolfinx_function(val):
+                    sync_function_to_device(
+                        val,
+                        dst,
+                        dtype=self.mesh_gpu.dtype,
+                        stream=self._stream,
+                    )
+                elif is_petsc_cuda_vec(val):
+                    validate_cuda_vec(val)
+                    vec_src = self._get_or_create_coeff_scatter(idx, c_obj, val)
+                    copy_value_to_device_buffer(
+                        dst,
+                        vec_src,
+                        dtype=self.mesh_gpu.dtype,
+                        stream=self._stream,
+                        label=f"coefficient[{idx}]",
+                    )
+                else:
+                    copy_value_to_device_buffer(
+                        dst,
+                        val,
+                        dtype=self.mesh_gpu.dtype,
+                        stream=self._stream,
+                        label=f"coefficient[{idx}]",
+                    )
+            self._stream.sync()
+            return
+
+        for c_obj in values:
             idx = self._resolve_coeff_idx(c_obj)
             if _is_dolfinx_function(c_obj) and idx in self._d_coeff_bufs:
                 sync_function_to_device(
@@ -215,6 +291,7 @@ class _CompiledFormBase:
                     dtype=self.mesh_gpu.dtype,
                     stream=self._stream,
                 )
+        self._stream.sync()
 
     @contextmanager
     def _bind_coeffs(self, coeffs: Mapping[Any, Any] | None) -> Iterator[dict[int, Any]]:
@@ -226,40 +303,9 @@ class _CompiledFormBase:
         with ExitStack() as stack:
             for c_obj, val in coeffs.items():
                 idx = self._resolve_coeff_idx(c_obj)
-                if _is_petsc_cuda_vec(val):
+                if is_petsc_cuda_vec(val):
                     validate_cuda_vec(val)
-                    V_c = getattr(c_obj, "function_space", None)
-                    vec_src = val
-                    if self._is_dist and V_c is not None:
-                        imap = V_c.dofmap.index_map
-                        bs = int(V_c.dofmap.bs)
-                        n_owned = int(imap.size_local) * bs
-                        n_local = (int(imap.size_local) + int(imap.num_ghosts)) * bs
-                        v_size = int(val.getLocalSize())
-                        if v_size == n_owned and n_local != n_owned:
-                            scatter = self._coeff_scatters.get(idx)
-                            if scatter is None:
-                                r_start, r_end = imap.local_range
-                                scalar_g = np.concatenate(
-                                    [
-                                        np.arange(int(r_start), int(r_end), dtype=np.int64),
-                                        np.asarray(imap.ghosts, dtype=np.int64),
-                                    ]
-                                )
-                                scatter = ForwardScatter(
-                                    scalar_g,
-                                    int(imap.size_local),
-                                    bs,
-                                    self.comm,
-                                    self.mesh_gpu.device_id,
-                                )
-                                self._coeff_scatters[idx] = scatter
-                            vec_src = scatter.global_to_local(val)
-                        elif v_size not in (n_owned, n_local):
-                            raise ValueError(
-                                f"PETSc Vec local size ({v_size}) does not match coefficient "
-                                f"owned ({n_owned}) or local ({n_local}) DOF count."
-                            )
+                    vec_src = self._get_or_create_coeff_scatter(idx, c_obj, val)
                     cbufs[idx] = stack.enter_context(petsc_vec_buffer(vec_src, "r"))
                 elif _is_dolfinx_function(val):
                     if idx not in self._d_coeff_bufs:
@@ -270,7 +316,7 @@ class _CompiledFormBase:
                         dtype=self.mesh_gpu.dtype,
                         stream=self._stream,
                     )
-                elif _is_cuda_buffer(val):
+                elif is_cuda_buffer(val):
                     cbufs[idx] = val
                 else:
                     raise TypeError(
@@ -279,10 +325,15 @@ class _CompiledFormBase:
                     )
             yield cbufs
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` for this evaluator's CUDA kernels."""
+        return collect_operator_kernel_stats(self._mode, self.op)
+
+    def close(self) -> None:
+        """Idempotently release GPU buffers, MPI scatters, and internally owned ``MeshGPU``."""
+        if self._closed:
             return
-        self._destroyed = True
+        self._closed = True
         for sc in self._coeff_scatters.values():
             sc.close()
         self._coeff_scatters.clear()
@@ -296,7 +347,7 @@ class _CompiledFormBase:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()
 
 
 class CompiledVector(_CompiledFormBase):
@@ -310,9 +361,7 @@ class CompiledVector(_CompiledFormBase):
         mesh_gpu: MeshGPU | None = None,
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         device_id: int | None = None,
     ) -> None:
         super().__init__(
@@ -322,9 +371,7 @@ class CompiledVector(_CompiledFormBase):
             mesh_gpu=mesh_gpu,
             cell_tags=cell_tags,
             facet_tags=facet_tags,
-            max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
             device_id=device_id,
         )
         self._halo: HaloExchange | None = (
@@ -364,39 +411,35 @@ class CompiledVector(_CompiledFormBase):
                 f"owned DOF count ({n_own})."
             )
 
-        saved_mask = self.mesh_gpu.d_bc_mask
-        if not zero_bc_dofs or self._halo is not None:
-            self.mesh_gpu.d_bc_mask = None
-        try:
-            if self._halo is not None:
-                with petsc_vec_buffer(self._halo.y_local, "w") as d_loc:
-                    self.op.apply_device(
-                        self.mesh_gpu,
-                        None,
-                        d_loc,
-                        stream=self._stream,
-                        coeff_buffers=cbufs or None,
-                        coeff_dofmaps=self._d_coeff_dofmaps or None,
-                        constants_buffer=self._d_constants,
-                        zero_output=True,
-                        apply_bc_identity=False,
-                    )
-                self._halo.local_to_global_add(self._halo.y_local, out, zero_output=zero_output)
-            else:
-                with petsc_vec_buffer(out, "w" if zero_output else "rw") as d_out:
-                    self.op.apply_device(
-                        self.mesh_gpu,
-                        None,
-                        d_out,
-                        stream=self._stream,
-                        coeff_buffers=cbufs or None,
-                        coeff_dofmaps=self._d_coeff_dofmaps or None,
-                        constants_buffer=self._d_constants,
-                        zero_output=zero_output,
-                        apply_bc_identity=False,
-                    )
-        finally:
-            self.mesh_gpu.d_bc_mask = saved_mask
+        if self._halo is not None:
+            with petsc_vec_buffer(self._halo.y_local, "w") as d_loc:
+                self.op.apply_device(
+                    self.mesh_gpu,
+                    None,
+                    d_loc,
+                    stream=self._stream,
+                    coeff_buffers=cbufs or None,
+                    coeff_dofmaps=self._d_coeff_dofmaps or None,
+                    constants_buffer=self._d_constants,
+                    zero_output=True,
+                    apply_bc_identity=False,
+                    apply_bc_mask=False,
+                )
+            self._halo.local_to_global_add(self._halo.y_local, out, zero_output=zero_output)
+        else:
+            with petsc_vec_buffer(out, "w" if zero_output else "rw") as d_out:
+                self.op.apply_device(
+                    self.mesh_gpu,
+                    None,
+                    d_out,
+                    stream=self._stream,
+                    coeff_buffers=cbufs or None,
+                    coeff_dofmaps=self._d_coeff_dofmaps or None,
+                    constants_buffer=self._d_constants,
+                    zero_output=zero_output,
+                    apply_bc_identity=False,
+                    apply_bc_mask=zero_bc_dofs,
+                )
 
         if (
             self._halo is not None
@@ -436,23 +479,18 @@ class CompiledVector(_CompiledFormBase):
                     f"Output GPU buffer size ({buf_bytes} B) does not match "
                     f"owned ({owned_bytes} B) or local ({total_bytes} B) DOF bytes."
                 )
-            saved_mask = self.mesh_gpu.d_bc_mask
-            if not zero_bc_dofs:
-                self.mesh_gpu.d_bc_mask = None
-            try:
-                self.op.apply_device(
-                    self.mesh_gpu,
-                    None,
-                    out_buf,
-                    stream=self._stream,
-                    coeff_buffers=cbufs or None,
-                    coeff_dofmaps=self._d_coeff_dofmaps or None,
-                    constants_buffer=self._d_constants,
-                    zero_output=zero_output,
-                    apply_bc_identity=False,
-                )
-            finally:
-                self.mesh_gpu.d_bc_mask = saved_mask
+            self.op.apply_device(
+                self.mesh_gpu,
+                None,
+                out_buf,
+                stream=self._stream,
+                coeff_buffers=cbufs or None,
+                coeff_dofmaps=self._d_coeff_dofmaps or None,
+                constants_buffer=self._d_constants,
+                zero_output=zero_output,
+                apply_bc_identity=False,
+                apply_bc_mask=zero_bc_dofs,
+            )
             self._stream.sync()
             return
 
@@ -506,7 +544,7 @@ class CompiledVector(_CompiledFormBase):
                     vec, cbufs, zero_output=True, zero_bc_dofs=zero_bc_dofs
                 )
                 return vec
-            if _is_petsc_cuda_vec(out):
+            if is_petsc_cuda_vec(out):
                 self._assemble_into_petsc_vec(
                     out, cbufs, zero_output=zero_output, zero_bc_dofs=zero_bc_dofs
                 )
@@ -521,7 +559,7 @@ class CompiledVector(_CompiledFormBase):
                     vec, cbufs, zero_output=True, zero_bc_dofs=zero_bc_dofs
                 )
                 return cuda_vec_to_function(vec, out)
-            if _is_cuda_buffer(out):
+            if is_cuda_buffer(out):
                 self._assemble_into_buffer(
                     out, cbufs, zero_output=zero_output, zero_bc_dofs=zero_bc_dofs
                 )
@@ -531,8 +569,8 @@ class CompiledVector(_CompiledFormBase):
                 "None, PETSc VECCUDA, DOLFINx Function, or cuda.core.Buffer."
             )
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def close(self) -> None:
+        if self._closed:
             return
         if self._tmp_global is not None:
             self._tmp_global.destroy()
@@ -543,7 +581,7 @@ class CompiledVector(_CompiledFormBase):
         if self._halo is not None:
             self._halo.close()
             self._halo = None
-        super().destroy()
+        super().close()
 
     def __enter__(self) -> CompiledVector:
         return self
@@ -561,9 +599,7 @@ class CompiledScalar(_CompiledFormBase):
         cell_tags: Any | None = None,
         facet_tags: Any | None = None,
         scalar_type: str | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         device_id: int | None = None,
     ) -> None:
         super().__init__(
@@ -574,9 +610,7 @@ class CompiledScalar(_CompiledFormBase):
             cell_tags=cell_tags,
             facet_tags=facet_tags,
             scalar_type=scalar_type,
-            max_regs_32bit=max_regs_32bit,
             compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
             device_id=device_id,
         )
         self._d_scalar: Any = self.mesh_gpu.device.allocate(

@@ -92,7 +92,7 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs() -> None:
 
     # GPU matrix-free cufem.dolfinx solve
     u_gpu = fem.Function(V)
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     with cdx.LinearProblem(
         a,
         L,
@@ -100,7 +100,6 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs() -> None:
         u=u_gpu,
         petsc_options={"ksp_type": "gmres", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
         compile_options=opts,
-        warn_on_spills=False,
     ) as prob:
         prob.solve()
         assert prob.ksp.getConvergedReason() > 0
@@ -110,7 +109,7 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs() -> None:
     # Compare rank-0 scalar functional assembly
     J = (ufl.inner(ufl.grad(u_gpu), ufl.grad(u_gpu)) + u_gpu * u_gpu) * dx(1) + u_gpu * ds(10)
     j_ref = float(fem.assemble_scalar(fem.form(J)))
-    j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+    j_gpu = cdx.assemble_scalar(J, compile_options=opts)
     assert j_gpu == pytest.approx(j_ref, rel=1e-12)
 
 
@@ -119,7 +118,6 @@ def test_dolfinx_equivalence_poisson_subdomains_and_inhomogeneous_bcs() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
     """Compare vector elasticity with V.sub(i) BC and SIPG DG (dS) vs DOLFINx reference."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.triangle)
     tdim = msh.topology.dim
     fdim = tdim - 1
@@ -151,16 +149,18 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
     ).solve()
 
     u_gpu = fem.Function(V)
+    opts_nw = CompileOptions(warn_on_spills=False)
     with cdx.LinearProblem(
         a,
         L,
         bcs=bcs,
         u=u_gpu,
-        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="cg",
+        pc=cdx.BlockJacobi(),
+        rtol=1e-12,
+        atol=1e-14,
+        compile_options=opts_nw,
     ) as prob:
-        prob.shell.attach_block_jacobi(prob.ksp.getPC())
         prob.solve()
         assert prob.ksp.getConvergedReason() > 0
 
@@ -198,9 +198,11 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
         a_dg,
         L_dg,
         u=u_dg_gpu,
-        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="cg",
+        pc="jacobi",
+        rtol=1e-12,
+        atol=1e-14,
+        compile_options=opts_nw,
     ) as prob_dg:
         prob_dg.solve()
         assert prob_dg.ksp.getConvergedReason() > 0
@@ -353,28 +355,20 @@ extern "C" __global__ void test_dx_real_time_bc(
         petsc_options_prefix="ref_pmg3d_",
     ).solve()
 
-    with cdx.p_multigrid(
-        a_levels,
-        [V_q1, V_q2],
-        bcs=bcs_levels,
+    u3_gpu = fem.Function(V_q2)
+    with cdx.LinearProblem(
+        a_levels[-1],
+        L3,
+        bcs=bcs_levels[-1],
+        u=u3_gpu,
+        solver="cg",
+        pc=cdx.PMG(coarse="jacobi"),
+        rtol=1e-11,
+        atol=1e-14,
         compile_options=opts,
-    ) as pmg:
-        b_vec = cdx.assemble_vector(
-            L3, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
-        )
-        x_vec, _ = pmg.fine_shell.create_vecs()
-        ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
-        ksp.setOperators(pmg.fine_shell.mat)
-        ksp.setType("cg")
-        ksp.setTolerances(rtol=1e-11, atol=1e-14)
-        pmg.configure_pc(ksp.getPC())
-        ksp.solve(b_vec, x_vec)
-        assert ksp.getConvergedReason() > 0
-        u3_gpu = fem.Function(V_q2)
-        cdx.cuda_vec_to_function(x_vec, u3_gpu)
-        ksp.destroy()
-        x_vec.destroy()
-        b_vec.destroy()
+    ) as prob_pmg:
+        prob_pmg.solve()
+        assert prob_pmg.result is not None and prob_pmg.result.converged
 
     np.testing.assert_allclose(u3_gpu.x.array, u3_ref.x.array, rtol=1e-9, atol=1e-9)
 
@@ -384,7 +378,6 @@ extern "C" __global__ void test_dx_real_time_bc(
 @pytest.mark.dolfinx
 def test_dolfinx_equivalence_stokes_block() -> None:
     """Verify Q2-Q1 Stokes block_mat_shell (Poiseuille) with MINRES + PCFIELDSPLIT."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
 
@@ -421,15 +414,15 @@ def test_dolfinx_equivalence_stokes_block() -> None:
     p_tr, q_te = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
     a_pmass = p_tr * q_te * ufl.dx
 
+    opts_nw = CompileOptions(warn_on_spills=False)
     with (
         cdx.block_mat_shell(
             a_stokes,
             [V_u, V_p],
             bcs=[bcs_u, bcs_p],
-            compile_options=opts,
-            warn_on_spills=False,
+            compile_options=opts_nw,
         ) as bshell,
-        cdx.mat_shell(a_pmass, bcs=bcs_p, compile_options=opts, warn_on_spills=False) as pm_sh,
+        cdx.mat_shell(a_pmass, bcs=bcs_p, compile_options=opts_nw) as pm_sh,
     ):
         b_nest = bshell.create_nest_vec()
         x_nest = bshell.create_nest_vec()
@@ -476,7 +469,6 @@ def test_dolfinx_equivalence_stokes_block() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_geometry_quantities_equivalence() -> None:
     """Compare cufem.dolfinx.assemble_scalar vs DOLFINx CPU for geometric quantities."""
-    opts = CompileOptions()
 
     for cell_type in (
         mesh.CellType.triangle,
@@ -507,7 +499,7 @@ def test_dolfinx_geometry_quantities_equivalence() -> None:
             )
         for J in forms:
             ref = float(fem.assemble_scalar(fem.form(J)))
-            gpu = cdx.assemble_scalar(J, V=V, compile_options=opts, warn_on_spills=False)
+            gpu = cdx.assemble_scalar(J, V=V, compile_options=CompileOptions(warn_on_spills=False))
             assert gpu == pytest.approx(ref, rel=1e-11, abs=1e-11)
 
 
@@ -516,7 +508,6 @@ def test_dolfinx_geometry_quantities_equivalence() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_linear_problem_dynamic_updates() -> None:
     """Verify zero-reallocation LinearProblem updates and warm_start=True."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 10, 10, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 2))
     msh.topology.create_connectivity(1, 2)
@@ -554,9 +545,10 @@ def test_dolfinx_linear_problem_dynamic_updates() -> None:
         L,
         bcs=bcs,
         u=u_gpu,
-        petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-12, "ksp_atol": 1e-14},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="cg",
+        rtol=1e-12,
+        atol=1e-14,
+        compile_options=CompileOptions(warn_on_spills=False),
     ) as prob:
         n_shell_bufs = len(prob.shell._owned_buffers)
         n_rhs_bufs = len(prob._owned_rhs_bufs)
@@ -724,7 +716,6 @@ def test_dolfinx_bc_dof_set_changes() -> None:
     from dolfinx import fem, mesh
     from dolfinx.fem import petsc as fem_petsc
 
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     V = fem.functionspace(msh, ("Lagrange", 2))
@@ -748,9 +739,10 @@ def test_dolfinx_bc_dof_set_changes() -> None:
         L,
         bcs=[bc_x0],
         u=uh,
-        petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="gmres",
+        pc="jacobi",
+        rtol=1e-12,
+        compile_options=CompileOptions(warn_on_spills=False),
     ) as prob:
         for idx, new_bcs in enumerate(([bc_x0], [bc_x0, bc_x1], [], [bc_y0])):
             if idx > 0:
@@ -772,6 +764,7 @@ def test_dolfinx_bc_dof_set_changes() -> None:
         + (w + 0.2 * w**3) * v * ufl.dx
         - (1.0 + x[0]) * v * ufl.dx
     )
+    opts = CompileOptions()
     with cdx.NonlinearProblem(
         F,
         w,
@@ -908,7 +901,6 @@ def test_dolfinx_discontinuous_geometry() -> None:
     from dolfinx import fem, mesh
     from dolfinx.fem import petsc as fem_petsc
 
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     cmap_dg = fem.coordinate_element(mesh.CellType.quadrilateral, 2, discontinuous=True)
     msh_dg = fem.interpolate_geometry(msh, cmap_dg)
@@ -932,14 +924,16 @@ def test_dolfinx_discontinuous_geometry() -> None:
     bcs = [fem.dirichletbc(u_D, fem.locate_dofs_topological(V, 1, bdry))]
 
     uh = fem.Function(V)
+    opts_nw = CompileOptions(warn_on_spills=False)
     with cdx.LinearProblem(
         a,
         L,
         bcs=bcs,
         u=uh,
-        petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-        compile_options=opts,
-        warn_on_spills=False,
+        solver="gmres",
+        pc="jacobi",
+        rtol=1e-12,
+        compile_options=opts_nw,
     ) as prob:
         prob.solve()
         assert prob.ksp.getConvergedReason() > 0
@@ -955,7 +949,7 @@ def test_dolfinx_discontinuous_geometry() -> None:
     assert rel_err < 1e-10
 
     J = (ufl.inner(ufl.grad(uh), ufl.grad(uh)) + uh * uh) * ufl.dx
-    j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+    j_gpu = cdx.assemble_scalar(J, compile_options=opts_nw)
     j_ref = float(fem.assemble_scalar(fem.form(J)))
     assert abs(j_gpu - j_ref) / abs(j_ref) < 1e-11
 
@@ -1090,7 +1084,6 @@ def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs() -> None:
     """Verify assembled MATAIJCUSPARSE + PCGAMG coarse h-independence and coeff forwarding."""
-    opts = CompileOptions()
 
     # Part A: 3D Q2 Poisson h-independence (n=4 vs n=8) with variable DG0 coeff & Constant
     its_by_n: dict[int, int] = {}
@@ -1134,31 +1127,24 @@ def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs() -> None:
             petsc_options_prefix=f"ref_pmg_gamg_{n}_",
         ).solve()
 
-        with cdx.p_multigrid(
-            a_levels,
-            [V1, V2],
-            bcs=bcs_levels,
-            assemble_coarse=True,
-            coarse_pc_type="gamg",
-            compile_options=opts,
-            warn_on_spills=False,
-        ) as pmg:
-            assert "cusparse" in str(pmg.coarse_mat.getType()).lower()
-            b_vec = cdx.assemble_vector(
-                L2, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
-            )
-            x_vec, _ = pmg.fine_shell.create_vecs()
-            ksp = pmg.create_ksp(ksp_type="cg", rtol=1e-10, atol=1e-13, max_it=100)
-            try:
-                ksp.solve(b_vec, x_vec)
-                assert ksp.getConvergedReason() > 0
-                its_by_n[n] = int(ksp.getIterationNumber())
-                u_gpu = fem.Function(V2)
-                cdx.cuda_vec_to_function(x_vec, u_gpu)
-            finally:
-                ksp.destroy()
-                x_vec.destroy()
-                b_vec.destroy()
+        u_gpu = fem.Function(V2)
+        with cdx.LinearProblem(
+            a_levels[-1],
+            L2,
+            bcs=bcs_levels[-1],
+            u=u_gpu,
+            solver="cg",
+            pc=cdx.PMG(coarse="gamg"),
+            rtol=1e-10,
+            atol=1e-13,
+            max_it=100,
+            compile_options=CompileOptions(warn_on_spills=False),
+        ) as prob_pmg:
+            assert prob_pmg.pmg is not None
+            assert "cusparse" in str(prob_pmg.pmg.coarse_mat.getType()).lower()
+            prob_pmg.solve()
+            assert prob_pmg.result is not None and prob_pmg.result.converged
+            its_by_n[n] = prob_pmg.result.iterations
 
         np.testing.assert_allclose(u_gpu.x.array, u_ref.x.array, rtol=1e-9, atol=1e-10)
 
@@ -1206,7 +1192,6 @@ def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     """Verify clamped BC DOFs are zeroed in near-nullspace modes and matrix-free PMG keeps them."""
     import examples.linear_elasticity as ex_elast
 
-    opts = CompileOptions()
     prob = ex_elast.build_problem(n=2, degree=2)
     msh = prob["msh"]
     V2 = prob["V"]
@@ -1217,7 +1202,6 @@ def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     a1 = ufl.inner(ex_elast._stress(u1, mu, lam), ufl.grad(v1)) * ufl.dx
     clamp_dofs = fem.locate_dofs_topological(V1, fdim, clamp_facets)
     bcs1 = [fem.dirichletbc(np.zeros(3, dtype=np.float64), clamp_dofs, V1)]
-    a_levels = [a1, prob["a"]]
     bcs_levels = [bcs1, prob["bcs"]]
 
     n_owned = int(V1.dofmap.index_map.size_local) * int(V1.dofmap.bs)
@@ -1229,16 +1213,24 @@ def test_dolfinx_pmg_coarse_near_nullspace_bc_zeroing_and_matrix_free() -> None:
     rbm_orig = [np.array(fn.x.array[:n_owned], copy=True) for fn in rbm]
 
     # 1. Matrix-free coarse PMG attaches near-nullspace with zeroed clamped BC DOFs
-    with cdx.p_multigrid(
-        a_levels,
-        [V1, V2],
-        bcs=bcs_levels,
-        assemble_coarse=False,
-        coarse_near_nullspace=rbm,
-        compile_options=opts,
-        warn_on_spills=False,
-    ) as pmg:
-        ns_mf = pmg.coarse_mat.getNearNullSpace()
+    L_dummy = ufl.inner(fem.Constant(msh, np.zeros(3, dtype=np.float64)), ufl.TestFunction(V2)) * (
+        ufl.dx
+    )
+    with cdx.LinearProblem(
+        prob["a"],
+        L_dummy,
+        bcs=prob["bcs"],
+        solver="cg",
+        pc=cdx.PMG(
+            coarse="jacobi",
+            levels=[(a1, V1), (prob["a"], V2)],
+            bcs=bcs_levels,
+            coarse_near_nullspace=rbm,
+        ),
+        compile_options=CompileOptions(warn_on_spills=False),
+    ) as lp_pmg:
+        assert lp_pmg.pmg is not None
+        ns_mf = lp_pmg.pmg.coarse_mat.getNearNullSpace()
         assert ns_mf is not None
         vecs_mf = ns_mf.getVecs()
         assert len(vecs_mf) == 6

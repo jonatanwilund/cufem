@@ -147,14 +147,16 @@ def test_dolfinx_mpi_linear_problem_and_updates(tmp_path: Path) -> None:
         bcs = [fem.dirichletbc(u_D, dir_dofs)]
 
         u_gpu = fem.Function(V)
+        opts_nw = CompileOptions(warn_on_spills=False)
         with cdx.LinearProblem(
             a,
             L,
             bcs=bcs,
             u=u_gpu,
-            petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-            compile_options=opts,
-            warn_on_spills=False,
+            solver="gmres",
+            pc="jacobi",
+            rtol=1e-12,
+            compile_options=opts_nw,
         ) as prob:
             from cufem.cufc.jit.introspection import _import_cuda_core
             from cufem.petsc import cuda_pointer_device_id
@@ -221,16 +223,16 @@ def test_dolfinx_mpi_linear_problem_and_updates(tmp_path: Path) -> None:
 
         # Verify assemble_scalar and assemble_vector (both zero_bc_dofs modes)
         J = (ufl.inner(ufl.grad(u_gpu), ufl.grad(u_gpu)) + u_gpu * u_gpu) * dx(1) + u_gpu * ds(10)
-        j_gpu = cdx.assemble_scalar(J, compile_options=opts, warn_on_spills=False)
+        j_gpu = cdx.assemble_scalar(J, compile_options=opts_nw)
         j_ref = comm.allreduce(float(fem.assemble_scalar(fem.form(J))), op=MPI.SUM)
         assert abs(j_gpu - j_ref) / max(abs(j_ref), 1.0) < 1e-11
 
         with cdx.mesh_from_dolfinx(V, bcs=bcs, facet_tags=facet_tags) as mg:
             b_raw = cdx.assemble_vector(
-                L, mesh_gpu=mg, zero_bc_dofs=False, compile_options=opts, warn_on_spills=False
+                L, mesh_gpu=mg, zero_bc_dofs=False, compile_options=opts_nw
             )
             b_z = cdx.assemble_vector(
-                L, mesh_gpu=mg, zero_bc_dofs=True, compile_options=opts, warn_on_spills=False
+                L, mesh_gpu=mg, zero_bc_dofs=True, compile_options=opts_nw
             )
             b_ref = fem.assemble_vector(fem.form(L))
             b_ref.scatter_reverse(la.InsertMode.add)
@@ -317,8 +319,9 @@ def test_dolfinx_mpi_dg_sipg_shared_facet_and_guard(tmp_path: Path) -> None:
         )
         _, a_none, L_none = _build_sipg(msh_none)
         raised = False
+        opts_nw = CompileOptions(warn_on_spills=False)
         try:
-            with cdx.LinearProblem(a_none, L_none, compile_options=opts, warn_on_spills=False):
+            with cdx.LinearProblem(a_none, L_none, compile_options=opts_nw):
                 pass
         except ValueError as exc:
             assert "GhostMode.shared_facet" in str(exc)
@@ -349,9 +352,10 @@ def test_dolfinx_mpi_dg_sipg_shared_facet_and_guard(tmp_path: Path) -> None:
             a_dg,
             L_dg,
             u=u_gpu,
-            petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-            compile_options=opts,
-            warn_on_spills=False,
+            solver="cg",
+            pc="jacobi",
+            rtol=1e-12,
+            compile_options=opts_nw,
         ) as prob:
             prob.solve()
             assert prob.ksp.getConvergedReason() > 0
@@ -633,13 +637,23 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
             petsc_options_prefix="ref_mpi_pmg3d_",
         ).solve()
 
-        with cdx.p_multigrid(
-            a_levels, [V_q1, V_q2], bcs=bcs_levels, compile_options=opts
-        ) as pmg:
+        u3_gpu = fem.Function(V_q2)
+        with cdx.LinearProblem(
+            a_levels[-1],
+            L3,
+            bcs=bcs_levels[-1],
+            u=u3_gpu,
+            solver="cg",
+            pc=cdx.PMG(coarse="jacobi"),
+            rtol=1e-11,
+            atol=1e-14,
+            compile_options=opts,
+        ) as prob_pmg:
+            assert prob_pmg.pmg is not None
             # Verify exact distributed discrete adjointness: <P u_c, v_f> == <u_c, P^T v_f>
-            tr = pmg.transfers[0]
-            xc = pmg.level_shells[0].create_vecs()[0]
-            xf = pmg.fine_shell.create_vecs()[0]
+            tr = prob_pmg.pmg.transfers[0]
+            xc = prob_pmg.pmg.level_shells[0].create_vecs()[0]
+            xf = prob_pmg.pmg.fine_shell.create_vecs()[0]
             yf = xf.duplicate()
             yc = xc.duplicate()
             rng = np.random.default_rng(17 + comm.rank)
@@ -651,22 +665,8 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
             for vtmp in (xc, xf, yf, yc):
                 vtmp.destroy()
 
-            b_vec = cdx.assemble_vector(
-                L3, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
-            )
-            x_vec, _ = pmg.fine_shell.create_vecs()
-            ksp = PETSc.KSP().create(comm=comm)
-            ksp.setOperators(pmg.fine_shell.mat)
-            ksp.setType("cg")
-            ksp.setTolerances(rtol=1e-11, atol=1e-14)
-            pmg.configure_pc(ksp.getPC())
-            ksp.solve(b_vec, x_vec)
-            assert ksp.getConvergedReason() > 0
-            u3_gpu = fem.Function(V_q2)
-            cdx.cuda_vec_to_function(x_vec, u3_gpu)
-            ksp.destroy()
-            x_vec.destroy()
-            b_vec.destroy()
+            prob_pmg.solve()
+            assert prob_pmg.result is not None and prob_pmg.result.converged
 
         diff3 = u3_gpu.x.array[:n_q2] - u3_ref.x.array[:n_q2]
         ref3 = u3_ref.x.array[:n_q2]
@@ -700,17 +700,15 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
 
         p_tr, q_te = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
         a_pmass = p_tr * q_te * ufl.dx
+        opts_nw = CompileOptions(warn_on_spills=False)
         with (
             cdx.block_mat_shell(
                 a_stokes,
                 [V_u, V_p],
                 bcs=[bcs_u, bcs_p],
-                compile_options=opts,
-                warn_on_spills=False,
+                compile_options=opts_nw,
             ) as bshell,
-            cdx.mat_shell(
-                a_pmass, bcs=bcs_p, compile_options=opts, warn_on_spills=False
-            ) as pm_sh,
+            cdx.mat_shell(a_pmass, bcs=bcs_p, compile_options=opts_nw) as pm_sh,
         ):
             b_nest = bshell.create_nest_vec()
             x_nest = bshell.create_nest_vec()
@@ -807,9 +805,10 @@ def test_dolfinx_mpi_bc_change_and_nested_nonlinear(tmp_path: Path) -> None:
             L,
             bcs=[],
             u=uh,
-            petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-            compile_options=opts,
-            warn_on_spills=False,
+            solver="gmres",
+            pc="jacobi",
+            rtol=1e-12,
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as prob:
             prob.solve()
             prob.bcs = [bc_x0]
@@ -919,18 +918,13 @@ def test_mpi_compiled_evaluators_and_sync_device(tmp_path: Path) -> None:
         J = alpha * u * u * ufl.dx
         eps = fem.Function(W0)
 
+        opts_nw = CompileOptions(warn_on_spills=False)
         with (
             cdx.mesh_from_dolfinx(V) as mesh_v,
             cdx.mesh_from_dolfinx(W0) as mesh_w0,
-            cdx.CompiledVector(
-                L, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False
-            ) as ev_v,
-            cdx.CompiledVector(
-                L_dg0, mesh_gpu=mesh_w0, compile_options=opts, warn_on_spills=False
-            ) as ev_w0,
-            cdx.CompiledScalar(
-                J, mesh_gpu=mesh_v, compile_options=opts, warn_on_spills=False
-            ) as ev_j,
+            cdx.CompiledVector(L, mesh_gpu=mesh_v, compile_options=opts_nw) as ev_v,
+            cdx.CompiledVector(L_dg0, mesh_gpu=mesh_w0, compile_options=opts_nw) as ev_w0,
+            cdx.CompiledScalar(J, mesh_gpu=mesh_v, compile_options=opts_nw) as ev_j,
         ):
             b_vec = ev_v.create_vec()
             d_eps = mesh_w0.device.allocate(n_w0_tot * 8, stream=mesh_w0.stream)
@@ -997,20 +991,22 @@ def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
         P_neu = (ufl.inner(ufl.grad(u_t), ufl.grad(v)) + 0.1 * u_t * v) * ufl.dx
         L_neu = ufl.cos(np.pi * x_sp[0]) * v * ufl.dx
         u_sol = fem.Function(V)
+        opts_nw = CompileOptions(warn_on_spills=False)
         with cdx.LinearProblem(
             a_neu,
             L_neu,
             u=u_sol,
             P=P_neu,
-            petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-10},
-            compile_options=opts,
-            warn_on_spills=False,
+            solver="cg",
+            pc="jacobi",
+            rtol=1e-10,
+            nullspace="constant",
+            compile_options=opts_nw,
         ) as lp:
-            lp.set_nullspace(constant=True)
             lp.solve()
             assert lp.p_shell is not None
-            assert lp.ksp.getConvergedReason() > 0
-            u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts, warn_on_spills=False)
+            assert lp.result is not None and lp.result.converged
+            u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts_nw)
             assert abs(u_mean) < 1e-7
 
         # 2. 2-GPU ts_problem with P_form + shift_constant and public prob.shift
@@ -1113,30 +1109,23 @@ def test_mpi_scalable_pmultigrid_and_stokes(tmp_path: Path) -> None:
             petsc_options_prefix="ref_mpi_pmg_gamg_",
         ).solve()
 
-        with cdx.p_multigrid(
-            a_levels,
-            [V1, V2],
-            bcs=bcs_levels,
-            assemble_coarse=True,
-            coarse_pc_type="gamg",
-            compile_options=opts,
-            warn_on_spills=False,
-        ) as pmg:
-            assert "cusparse" in str(pmg.coarse_mat.getType()).lower()
-            b_vec = cdx.assemble_vector(
-                L3, mesh_gpu=pmg.fine_shell.mesh, zero_bc_dofs=True, compile_options=opts
-            )
-            x_vec, _ = pmg.fine_shell.create_vecs()
-            ksp = pmg.create_ksp(ksp_type="cg", rtol=1e-11, atol=1e-14, max_it=100)
-            try:
-                ksp.solve(b_vec, x_vec)
-                assert ksp.getConvergedReason() > 0
-                u3_gpu = fem.Function(V2)
-                cdx.cuda_vec_to_function(x_vec, u3_gpu)
-            finally:
-                ksp.destroy()
-                x_vec.destroy()
-                b_vec.destroy()
+        u3_gpu = fem.Function(V2)
+        with cdx.LinearProblem(
+            a_levels[-1],
+            L3,
+            bcs=bcs_levels[-1],
+            u=u3_gpu,
+            solver="cg",
+            pc=cdx.PMG(coarse="gamg"),
+            rtol=1e-11,
+            atol=1e-14,
+            max_it=100,
+            compile_options=CompileOptions(warn_on_spills=False),
+        ) as prob_pmg:
+            assert prob_pmg.pmg is not None
+            assert "cusparse" in str(prob_pmg.pmg.coarse_mat.getType()).lower()
+            prob_pmg.solve()
+            assert prob_pmg.result is not None and prob_pmg.result.converged
 
         diff3 = u3_gpu.x.array[:n_q2] - u3_ref.x.array[:n_q2]
         ref3 = u3_ref.x.array[:n_q2]
@@ -1263,7 +1252,7 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
         A_ref.mult(x_ref, y_ref)
         A_ref.multAdd(x_ref, y_add_ref, y_add_ref)
 
-        with cdx.mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as sh:
+        with cdx.mat_shell(a, bcs=bcs, compile_options=CompileOptions(warn_on_spills=False)) as sh:
             assert sh.mesh.stream is get_petsc_stream()
             assert sh._row_halo is not None and sh._row_halo.can_overlap
             assert sh._use_overlap
@@ -1467,7 +1456,8 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
         y_ref = A_ref.createVecLeft()
         x_ref.setArray(x2_arr)
         A_ref.mult(x_ref, y_ref)
-        with cdx.mat_shell(a, bcs=bcs_2, compile_options=opts, warn_on_spills=False) as sh:
+        opts_nw = CompileOptions(warn_on_spills=False)
+        with cdx.mat_shell(a, bcs=bcs_2, compile_options=opts_nw) as sh:
             x_g, y_g = sh.create_vecs()
             x_g.setArray(x2_arr)
             sh.mat.mult(x_g, y_g)
@@ -1479,7 +1469,7 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
         b_ref = fem_petsc.assemble_vector(fem.form(L))
         b_ref.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
         b_ref.ghostUpdate(addv=PETSc.InsertMode.INSERT_VALUES, mode=PETSc.ScatterMode.FORWARD)
-        with cdx.CompiledVector(L, compile_options=opts, warn_on_spills=False) as cv:
+        with cdx.CompiledVector(L, compile_options=opts_nw) as cv:
             b_cv = cv.create_vec()
             cv.assemble(b_cv)
             assert _rel_err(b_cv.getArray(readonly=True), b_ref.getArray(readonly=True)) < 1e-10
@@ -1492,9 +1482,10 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
             L,
             bcs=bcs_2,
             u=uh_lp,
-            petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "ksp_rtol": 1e-12},
-            compile_options=opts,
-            warn_on_spills=False,
+            solver="cg",
+            pc="jacobi",
+            rtol=1e-12,
+            compile_options=opts_nw,
         ) as lp:
             lp.solve()
             assert lp.ksp.getConvergedReason() > 0
@@ -1735,8 +1726,7 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
             a_blk,
             [V2, V1],
             bcs=[bcs_nz, bcs_1_nz],
-            compile_options=opts,
-            warn_on_spills=False,
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as bsh:
             b_nest = bsh.create_nest_vec()
             b_nest.zeroEntries()
@@ -1912,7 +1902,7 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
         A_ref.mult(x_ref, y_ref)
         A_ref.multAdd(x_ref, ya_ref, ya_ref)
 
-        with cdx.mat_shell(a, bcs=bcs, compile_options=opts, warn_on_spills=False) as sh:
+        with cdx.mat_shell(a, bcs=bcs, compile_options=CompileOptions(warn_on_spills=False)) as sh:
             assert sh._use_overlap
             x_g, y_g = sh.create_vecs()
             ya_g = sh.create_vecs()[1]
@@ -2166,24 +2156,18 @@ def test_mpi_pmultigrid_petsc_options(tmp_path: Path) -> None:
 
         prefix = "mpi_pmg_opts_"
         petsc_opts = PETSc.Options()
-        # Omit pc_type so LinearProblem sets mpi_pmg_opts_pc_type = "jacobi"
         with cdx.LinearProblem(
             a2,
             L2,
             bcs=bcs2,
-            petsc_options={"ksp_type": "cg", "ksp_rtol": 1e-10, "ksp_atol": 1e-13},
-            petsc_options_prefix=prefix,
-            compile_options=opts,
-            warn_on_spills=False,
-        ) as prob:
-            with cdx.p_multigrid(
-                [a1, a2],
-                [V1, V2],
+            solver="cg",
+            rtol=1e-10,
+            atol=1e-13,
+            pc=cdx.PMG(
+                levels=[(a1, V1), (a2, V2)],
                 bcs=[bcs1, bcs2],
-                fine_shell=prob.shell,
-                assemble_coarse=True,
-                smoother_pc_type="block_jacobi",
-                coarse_pc_type="gamg",
+                smoother=cdx.Smoother(pc=cdx.BlockJacobi()),
+                coarse="gamg",
                 coarse_near_nullspace=rbm,
                 petsc_options={
                     "mg_levels_ksp_max_it": 3,
@@ -2191,65 +2175,65 @@ def test_mpi_pmultigrid_petsc_options(tmp_path: Path) -> None:
                     "mg_coarse_pc_gamg_threshold": 0.03,
                     "mg_coarse_pc_gamg_coarse_eq_limit": 50,
                 },
-                compile_options=opts,
-                warn_on_spills=False,
-            ) as pmg:
-                pc = prob.ksp.getPC()
-                pmg.configure_pc(pc)
-                # Assertions BEFORE solve
-                assert str(pc.getType()).lower() == "mg"
-                assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
-                    pc.getMGSmoother(1).getTolerances()
-                )
-                assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
-                assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
-
-                u_gpu = prob.solve()
-                # Assertions AFTER solve
-                assert str(pc.getType()).lower() == "mg"
-                assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
-                    pc.getMGSmoother(1).getTolerances()
-                )
-                assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
-                assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
-                assert prob.ksp.getConvergedReason() > 0
-                assert prob.ksp.getIterationNumber() <= 35, prob.ksp.getIterationNumber()
-
-                vdir = tempfile.mkdtemp(prefix="cufem_pmg_view_") if comm.rank == 0 else None
-                vdir = comm.bcast(vdir, root=0)
-                vpath = str(Path(vdir) / "kspview.txt")
-                try:
-                    viewer = PETSc.Viewer().createASCII(vpath, comm=comm)
-                    prob.ksp.view(viewer)
-                    viewer.destroy()
-                    comm.Barrier()
-                    if comm.rank == 0:
-                        vtxt = Path(vpath).read_text()
-                        coarse_idx = vtxt.find("Coarse grid solver -- level 0")
-                        assert coarse_idx >= 0, "Missing coarse GAMG section in ksp.view()"
-                        coarse_txt = vtxt[coarse_idx:]
-                        assert "0.03" in coarse_txt, coarse_txt[:800]
-                        assert "maximum iterations=1" in coarse_txt, coarse_txt[:1500]
-                finally:
-                    comm.Barrier()
-                    if comm.rank == 0 and vdir is not None:
-                        shutil.rmtree(vdir, ignore_errors=True)
-
-            # Confirm pmg.destroy() cleaned up all applied option keys (including GAMG defaults)
-            for k in (
-                f"{prefix}mg_levels_ksp_max_it",
-                f"{prefix}mg_coarse_mg_levels_ksp_max_it",
-                f"{prefix}mg_coarse_pc_gamg_threshold",
-                f"{prefix}mg_coarse_pc_gamg_coarse_eq_limit",
-                f"{prefix}mg_coarse_pc_gamg_process_eq_limit",
-            ):
-                assert k not in petsc_opts, f"Stale PETSc option remained: {k}"
-
-            diff = u_gpu.x.array[:n_owned] - u_ref.x.array[:n_owned]
-            ref = u_ref.x.array[:n_owned]
-            rel_err = np.sqrt(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM)) / max(
-                np.sqrt(comm.allreduce(float(np.dot(ref, ref)), op=MPI.SUM)), 1e-30
+            ),
+            petsc_options_prefix=prefix,
+            compile_options=CompileOptions(warn_on_spills=False),
+        ) as prob:
+            pc = prob.ksp.getPC()
+            # Assertions BEFORE solve
+            assert str(pc.getType()).lower() == "mg"
+            assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
+                pc.getMGSmoother(1).getTolerances()
             )
-            assert rel_err < 1e-8, f"PMultigrid petsc_options MPI rel_err={rel_err:.3e}"
+            assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
+            assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
+
+            u_gpu = prob.solve()
+            # Assertions AFTER solve
+            assert str(pc.getType()).lower() == "mg"
+            assert int(pc.getMGSmoother(1).getTolerances()[3]) == 3, (
+                pc.getMGSmoother(1).getTolerances()
+            )
+            assert str(pc.getMGSmoother(1).getPC().getType()).lower() == "python"
+            assert str(pc.getMGCoarseSolve().getPC().getType()).lower() == "gamg"
+            assert prob.result is not None and prob.result.converged
+            assert prob.result.iterations <= 35, prob.result.iterations
+
+            vdir = tempfile.mkdtemp(prefix="cufem_pmg_view_") if comm.rank == 0 else None
+            vdir = comm.bcast(vdir, root=0)
+            vpath = str(Path(vdir) / "kspview.txt")
+            try:
+                viewer = PETSc.Viewer().createASCII(vpath, comm=comm)
+                prob.ksp.view(viewer)
+                viewer.destroy()
+                comm.Barrier()
+                if comm.rank == 0:
+                    vtxt = Path(vpath).read_text()
+                    coarse_idx = vtxt.find("Coarse grid solver -- level 0")
+                    assert coarse_idx >= 0, "Missing coarse GAMG section in ksp.view()"
+                    coarse_txt = vtxt[coarse_idx:]
+                    assert "0.03" in coarse_txt, coarse_txt[:800]
+                    assert "maximum iterations=1" in coarse_txt, coarse_txt[:1500]
+            finally:
+                comm.Barrier()
+                if comm.rank == 0 and vdir is not None:
+                    shutil.rmtree(vdir, ignore_errors=True)
+
+        # Confirm prob.close() cleaned up all applied option keys (including GAMG defaults)
+        for k in (
+            f"{prefix}mg_levels_ksp_max_it",
+            f"{prefix}mg_coarse_mg_levels_ksp_max_it",
+            f"{prefix}mg_coarse_pc_gamg_threshold",
+            f"{prefix}mg_coarse_pc_gamg_coarse_eq_limit",
+            f"{prefix}mg_coarse_pc_gamg_process_eq_limit",
+        ):
+            assert k not in petsc_opts, f"Stale PETSc option remained: {k}"
+
+        diff = u_gpu.x.array[:n_owned] - u_ref.x.array[:n_owned]
+        ref = u_ref.x.array[:n_owned]
+        rel_err = np.sqrt(comm.allreduce(float(np.dot(diff, diff)), op=MPI.SUM)) / max(
+            np.sqrt(comm.allreduce(float(np.dot(ref, ref)), op=MPI.SUM)), 1e-30
+        )
+        assert rel_err < 1e-8, f"PMultigrid petsc_options MPI rel_err={rel_err:.3e}"
         """,
     )
