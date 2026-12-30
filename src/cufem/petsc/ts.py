@@ -675,6 +675,12 @@ class TSProblem:
         self._block_jacobi_pc.attach(pc)
         return self._block_jacobi_pc
 
+    def refresh_bcs(self) -> None:
+        """Rebuild cached BC kernel configs and bindings after ``MeshGPU.set_bcs()``."""
+        self._bc_state.refresh()
+        self._last_bc_t = None
+        self._invalidate_bindings()
+
     def _invalidate_bindings(self) -> None:
         self._bound_ifunc = None
         for attr in (

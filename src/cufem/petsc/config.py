@@ -213,6 +213,42 @@ def normalize_newton(spec: str | Newton) -> Newton:
     return Newton(method=spec.lower())
 
 
+def resolve_newton(
+    solver: str | Newton,
+    *,
+    rtol: float | None = None,
+    atol: float | None = None,
+    max_it: int | None = None,
+) -> Newton:
+    """Merge top-level Newton kwargs with a :class:`Newton` config, rejecting duplicates."""
+    if isinstance(solver, str):
+        return Newton(method=solver.lower(), rtol=rtol, atol=atol, max_it=max_it)
+    if not isinstance(solver, Newton):
+        raise TypeError(f"Expected Newton or str, got {type(solver).__name__}.")
+    if rtol is not None and solver.rtol is not None:
+        raise ValueError(
+            "Specify `rtol` either inside Newton(...) or as a top-level kwarg, not both."
+        )
+    if atol is not None and solver.atol is not None:
+        raise ValueError(
+            "Specify `atol` either inside Newton(...) or as a top-level kwarg, not both."
+        )
+    if max_it is not None and solver.max_it is not None:
+        raise ValueError(
+            "Specify `max_it` either inside Newton(...) or as a top-level kwarg, not both."
+        )
+    return Newton(
+        method=solver.method.lower(),
+        line_search=solver.line_search,
+        rtol=solver.rtol if solver.rtol is not None else rtol,
+        atol=solver.atol if solver.atol is not None else atol,
+        stol=solver.stol,
+        max_it=solver.max_it if solver.max_it is not None else max_it,
+        eisenstat_walker=solver.eisenstat_walker,
+        petsc_options=solver.petsc_options,
+    )
+
+
 def normalize_time_method(spec: str | TimeMethod) -> TimeMethod:
     """Normalize a time-stepping shorthand (e.g. ``'bdf2'``, ``'beuler'``) to ``TimeMethod``."""
     if isinstance(spec, TimeMethod):

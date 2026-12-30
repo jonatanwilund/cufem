@@ -638,14 +638,11 @@ def test_dolfinx_snes_and_ts_problems() -> None:
         * ufl.inner(ufl.grad(u_nl), ufl.grad(v))
         * ufl.dx
     )
-    with cdx.snes_problem(F_nl, u_nl, bcs=bcs, compile_options=opts, warn_on_spills=False) as prob:
-        u_vec = cdx.function_to_cuda_vec(u_nl)
-        prob.apply_bc_to_vec(u_vec)
-        prob.snes.setTolerances(rtol=1e-11, atol=1e-12)
-        prob.snes.solve(None, u_vec)
-        assert prob.snes.getConvergedReason() > 0
-        cdx.cuda_vec_to_function(u_vec, u_nl)
-        u_vec.destroy()
+    with cdx.NonlinearProblem(
+        F_nl, u_nl, bcs=bcs, rtol=1e-11, atol=1e-12, compile_options=opts
+    ) as prob:
+        prob.solve()
+        assert prob.result is not None and prob.result.converged
 
     np.testing.assert_allclose(u_nl.x.array, u_D.x.array, rtol=1e-10, atol=1e-10)
 
@@ -686,7 +683,7 @@ extern "C" __global__ void test_dx_time_bc(
                 stream, (n_tot + 255) // 256, 256, np.int32(n_tot), np.float64(t_val), d_base, d_g
             )
 
-        with cdx.ts_problem(
+        with cdx.TransientProblem(
             F_ts,
             u_t,
             udot_t,
@@ -694,19 +691,11 @@ extern "C" __global__ void test_dx_time_bc(
             mesh_gpu=ts_mesh,
             time_constant=t_c,
             bc_updater=_updater,
-            ts_type="bdf",
-            bdf_order=2,
+            method="bdf2",
             compile_options=opts,
-            warn_on_spills=False,
         ) as tprob:
-            u_vec = cdx.function_to_cuda_vec(u_t)
-            tprob.ts.setTime(0.0)
-            tprob.ts.setTimeStep(0.05)
-            tprob.ts.setMaxTime(0.2)
-            tprob.ts.setExactFinalTime(PETSc.TS.ExactFinalTime.MATCHSTEP)
-            tprob.ts.solve(u_vec)
-            cdx.cuda_vec_to_function(u_vec, u_t)
-            u_vec.destroy()
+            tprob.solve(t0=0.0, t_end=0.2, dt=0.05, exact_final_time="matchstep")
+            assert tprob.result is not None and tprob.result.converged
         d_base.close()
 
     expected_t = 0.2 + dof_pts[:, 0] + 2.0 * dof_pts[:, 1]
@@ -1035,7 +1024,6 @@ def test_tier1_nullspace_constants_and_pform() -> None:
         assert abs(u_mean) < 1e-7
 
     # 3. Single-field NonlinearProblem with P=P_form
-    opts = CompileOptions()
     u_nl = fem.Function(V)
     f_rhs = fem.Constant(msh, np.float64(1.0))
     bcs_nl = [
@@ -1066,50 +1054,41 @@ def test_tier1_nullspace_constants_and_pform() -> None:
         u_nl,
         P=P_nl,
         bcs=bcs_nl,
-        petsc_options={"ksp_type": "cg", "pc_type": "jacobi", "snes_rtol": 1e-8},
-        compile_options=opts,
-        warn_on_spills=False,
+        linear_solver="cg",
+        pc="jacobi",
+        rtol=1e-8,
+        compile_options=opts_nw,
     ) as nlp:
         assert nlp.problem.p_mat is not None
         nlp.solve()
-        assert nlp.snes.getConvergedReason() > 0
+        assert nlp.result is not None and nlp.result.converged
         alpha_p.value = 1.5
         nlp.update_constants()
         nlp.solve()
-        assert nlp.snes.getConvergedReason() > 0
+        assert nlp.result is not None and nlp.result.converged
 
-    # 4. ts_problem with P_form + shift_constant and public prob.shift
+    # 4. TransientProblem with P + shift_constant and public prob.shift
     u_ts = fem.Function(V)
     ud_ts = fem.Function(V)
     shift_c = fem.Constant(msh, np.float64(1.0))
     F_ts = (ud_ts * v + 0.1 * ufl.inner(ufl.grad(u_ts), ufl.grad(v))) * ufl.dx
     P_ts = shift_c * u_t * v * ufl.dx
-    with cdx.ts_problem(
+    with cdx.TransientProblem(
         F_ts,
         u_ts,
         ud_ts,
-        P_form=P_ts,
+        P=P_ts,
         shift_constant=shift_c,
         bcs=bcs_nl,
-        ts_type="bdf",
-        bdf_order=1,
-        adapt_type="none",
-        compile_options=opts,
-        warn_on_spills=False,
+        method="bdf1",
+        compile_options=opts_nw,
     ) as prob:
-        assert prob.p_mat is not None
+        assert prob.problem.p_mat is not None
         assert prob.shift_constant is shift_c
-        u_vec = prob.create_vec()
-        try:
-            u_vec.set(0.5)
-            prob.ts.setTime(0.0)
-            prob.ts.setTimeStep(0.05)
-            prob.ts.setMaxTime(0.1)
-            prob.ts.solve(u_vec)
-            assert prob.ts.getConvergedReason() > 0
-            assert np.isclose(prob.shift, 20.0, rtol=1e-12)
-        finally:
-            u_vec.destroy()
+        prob.u.x.array[:] = 0.5
+        prob.solve(t0=0.0, t_end=0.1, dt=0.05)
+        assert prob.result is not None and prob.result.converged
+        assert np.isclose(prob.shift, 20.0, rtol=1e-12)
 
     # 5. block_mat_shell(..., P=P_form)
     import basix.ufl

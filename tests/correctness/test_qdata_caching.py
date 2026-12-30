@@ -351,7 +351,7 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
     v = ufl.TestFunction(V)
     F_ref = ((1.0 + u_ref * u_ref) * ufl.inner(ufl.grad(u_ref), ufl.grad(v)) - 1.0 * v) * ufl.dx
     F_qd = ((1.0 + u_qd * u_qd) * ufl.inner(ufl.grad(u_qd), ufl.grad(v)) - 1.0 * v) * ufl.dx
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
 
     with (
         cdx.NonlinearProblem(
@@ -361,7 +361,6 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
             petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "snes_rtol": 1e-10},
             compile_options=opts,
             cache_jacobian_data=False,
-            warn_on_spills=False,
         ) as p_ref,
         cdx.NonlinearProblem(
             F_qd,
@@ -370,7 +369,6 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
             petsc_options={"ksp_type": "gmres", "pc_type": "jacobi", "snes_rtol": 1e-10},
             compile_options=opts,
             cache_jacobian_data=True,
-            warn_on_spills=False,
         ) as p_qd,
     ):
         assert p_qd.problem.jac_action_op.qdata_setup_op is not None
@@ -387,48 +385,40 @@ def test_dolfinx_qdata_caching_nonlinear_and_ts() -> None:
         udot_t_qd * v + (1.0 + u_t_qd * u_t_qd) * ufl.inner(ufl.grad(u_t_qd), ufl.grad(v)) - v
     ) * ufl.dx
     with (
-        cdx.ts_problem(
+        cdx.TransientProblem(
             F_ts_ref,
             u_t_ref,
             udot_t_ref,
             bcs=bcs,
             compile_options=opts,
             cache_jacobian_data=False,
-            warn_on_spills=False,
         ) as tsp_ref,
-        cdx.ts_problem(
+        cdx.TransientProblem(
             F_ts_qd,
             u_t_qd,
             udot_t_qd,
             bcs=bcs,
             compile_options=opts,
             cache_jacobian_data=True,
-            warn_on_spills=False,
         ) as tsp_qd,
     ):
-        assert tsp_qd.ijac_action_op.qdata_setup_op is not None
-        uv_r = tsp_ref.create_vec()
-        uv_q = tsp_qd.create_vec()
-        try:
-            for tsp, uv in ((tsp_ref, uv_r), (tsp_qd, uv_q)):
-                uv.set(0.0)
-                tsp.ksp.setType("gmres")
-                tsp.ksp.getPC().setType("jacobi")
-                tsp.ksp.setTolerances(rtol=1e-11, atol=1e-13)
-                tsp.snes.setTolerances(rtol=1e-10, atol=1e-12)
-                tsp.ts.setTimeStep(0.05)
-                tsp.ts.setMaxSteps(2)
-                tsp.ts.solve(uv)
-            assert tsp_qd.ts.getStepNumber() == 2
-            np.testing.assert_allclose(
-                uv_q.getArray(readonly=True),
-                uv_r.getArray(readonly=True),
-                rtol=1e-9,
-                atol=1e-10,
-            )
-        finally:
-            uv_r.destroy()
-            uv_q.destroy()
+        assert tsp_qd.problem.ijac_action_op.qdata_setup_op is not None
+        for tsp in (tsp_ref, tsp_qd):
+            tsp.u.x.array[:] = 0.0
+            tsp.ksp.setType("gmres")
+            tsp.ksp.getPC().setType("jacobi")
+            tsp.ksp.setTolerances(rtol=1e-11, atol=1e-13)
+            tsp.snes.setTolerances(rtol=1e-10, atol=1e-12)
+            tsp.solve(dt=0.05, max_steps=2)
+        assert tsp_qd.ts.getStepNumber() == 2
+        uv_q = tsp_qd.solution_vec()
+        uv_r = tsp_ref.solution_vec()
+        np.testing.assert_allclose(
+            uv_q.getArray(readonly=True),
+            uv_r.getArray(readonly=True),
+            rtol=1e-9,
+            atol=1e-10,
+        )
 
 
 @pytest.mark.gpu

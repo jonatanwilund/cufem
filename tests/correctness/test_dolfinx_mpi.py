@@ -425,13 +425,15 @@ def test_dolfinx_mpi_nonlinear_problem(tmp_path: Path) -> None:
             (1.0 + alpha * u * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
             - lam * f_src * v * ufl.dx
         )
+        opts_nw = CompileOptions(warn_on_spills=False)
         with cdx.NonlinearProblem(
             F,
             u,
             bcs=bcs,
-            petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-            compile_options=opts,
-            warn_on_spills=False,
+            rtol=1e-11,
+            atol=1e-12,
+            linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+            compile_options=opts_nw,
         ) as prob:
             for step, (a_val, l_val, s_f, s_g) in enumerate(
                 [(1.0, 2.0, 1.0, 1.0), (2.5, 0.7, 1.5, -0.4)]
@@ -474,13 +476,14 @@ def test_dolfinx_mpi_nonlinear_problem(tmp_path: Path) -> None:
             Fv,
             uv,
             bcs=bcs_v,
-            petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-            compile_options=opts,
-            warn_on_spills=False,
+            rtol=1e-11,
+            atol=1e-12,
+            linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+            pc=cdx.BlockJacobi(),
+            compile_options=opts_nw,
         ) as prob_v:
-            prob_v.attach_block_jacobi()
             prob_v.solve()
-            assert prob_v.snes.getConvergedReason() > 0
+            assert prob_v.result is not None and prob_v.result.converged
 
             rv = fem.assemble_vector(fem.form(Fv))
             rv.scatter_reverse(la.InsertMode.add)
@@ -573,7 +576,7 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
                     d_g,
                 )
 
-            with cdx.ts_problem(
+            with cdx.TransientProblem(
                 F_ts,
                 u_t,
                 udot_t,
@@ -581,19 +584,11 @@ def test_dolfinx_mpi_ts_pmultigrid_and_stokes(tmp_path: Path) -> None:
                 mesh_gpu=ts_mesh,
                 time_constant=t_c,
                 bc_updater=_updater,
-                ts_type="bdf",
-                bdf_order=2,
-                compile_options=opts,
-                warn_on_spills=False,
+                method="bdf2",
+                compile_options=CompileOptions(warn_on_spills=False),
             ) as tprob:
-                u_vec = cdx.function_to_cuda_vec(u_t)
-                tprob.ts.setTime(0.0)
-                tprob.ts.setTimeStep(0.05)
-                tprob.ts.setMaxTime(0.2)
-                tprob.ts.setExactFinalTime(PETSc.TS.ExactFinalTime.MATCHSTEP)
-                tprob.ts.solve(u_vec)
-                cdx.cuda_vec_to_function(u_vec, u_t)
-                u_vec.destroy()
+                tprob.solve(t0=0.0, t_end=0.2, dt=0.05, exact_final_time="matchstep")
+                assert tprob.result is not None and tprob.result.converged
             d_base.close()
 
         pts = V.tabulate_dof_coordinates()[:n_owned]
@@ -855,9 +850,10 @@ def test_dolfinx_mpi_bc_change_and_nested_nonlinear(tmp_path: Path) -> None:
             [F0, F1],
             [u0, u1],
             bcs=[bc0, bc1],
-            petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-            compile_options=opts,
-            warn_on_spills=False,
+            rtol=1e-11,
+            atol=1e-12,
+            linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as prob:
             prob.solve()
             assert prob.snes.getConvergedReason() > 0
@@ -1009,42 +1005,33 @@ def test_mpi_tier1_nullspace_and_pform(tmp_path: Path) -> None:
             u_mean = cdx.assemble_scalar(u_sol * ufl.dx, compile_options=opts_nw)
             assert abs(u_mean) < 1e-7
 
-        # 2. 2-GPU ts_problem with P_form + shift_constant and public prob.shift
+        # 2. 2-GPU TransientProblem with P + shift_constant and public prob.shift
         u_ts = fem.Function(V)
         ud_ts = fem.Function(V)
         shift_c = fem.Constant(msh, np.float64(1.0))
         F_ts = (ud_ts * v + 0.1 * ufl.inner(ufl.grad(u_ts), ufl.grad(v))) * ufl.dx
         P_ts = shift_c * u_t * v * ufl.dx
-        with cdx.ts_problem(
+        with cdx.TransientProblem(
             F_ts,
             u_ts,
             ud_ts,
-            P_form=P_ts,
+            P=P_ts,
             shift_constant=shift_c,
-            ts_type="bdf",
-            bdf_order=1,
-            adapt_type="none",
-            compile_options=opts,
-            warn_on_spills=False,
+            method="bdf1",
+            compile_options=opts_nw,
         ) as prob:
-            assert prob.p_mat is not None
+            assert prob.problem.p_mat is not None
             assert prob.shift_constant is shift_c
-            u_vec = prob.create_vec()
-            try:
-                u_vec.set(0.5)
-                prob.ts.setTime(0.0)
-                prob.ts.setTimeStep(0.05)
-                prob.ts.setMaxTime(0.1)
-                prob.ts.solve(u_vec)
-                assert prob.ts.getConvergedReason() > 0
-                assert np.isclose(prob.shift, 20.0, rtol=1e-12)
-                # Constant solution is preserved under pure Neumann BCs
-                _, u_min = u_vec.min()
-                _, u_max = u_vec.max()
-                assert abs(float(u_min) - 0.5) < 1e-10
-                assert abs(float(u_max) - 0.5) < 1e-10
-            finally:
-                u_vec.destroy()
+            prob.u.x.array[:] = 0.5
+            prob.solve(t0=0.0, t_end=0.1, dt=0.05)
+            assert prob.result is not None and prob.result.converged
+            assert np.isclose(prob.shift, 20.0, rtol=1e-12)
+            # Constant solution is preserved under pure Neumann BCs
+            u_vec = prob.solution_vec()
+            _, u_min = u_vec.min()
+            _, u_max = u_vec.max()
+            assert abs(float(u_min) - 0.5) < 1e-10
+            assert abs(float(u_max) - 0.5) < 1e-10
         """,
     )
 
@@ -1279,6 +1266,7 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
         y_add_ref.destroy()
         A_ref.destroy()
 
+        opts_nw = CompileOptions(warn_on_spills=False)
         # 2. SNESProblem: overlapped (qdata False/True) vs non-overlapped dx(1)
         def _solve_snes(meas, cache_qd: bool) -> np.ndarray:
             uh = fem.Function(V)
@@ -1288,21 +1276,17 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
                 F_nl,
                 uh,
                 bcs=bcs,
-                petsc_options={
-                    "snes_type": "newtonls",
-                    "snes_rtol": 1e-11,
-                    "ksp_type": "cg",
-                    "pc_type": "jacobi",
-                    "ksp_rtol": 1e-12,
-                },
+                solver="newtonls",
+                rtol=1e-11,
+                linear_solver=cdx.Krylov("cg", rtol=1e-12),
+                pc="jacobi",
                 cache_jacobian_data=cache_qd,
-                compile_options=opts,
-                warn_on_spills=False,
+                compile_options=opts_nw,
             ) as prob:
                 expect_ov = meas is ufl.dx
                 assert prob.problem._use_overlap is expect_ov
                 prob.solve()
-                assert prob.snes.getConvergedReason() > 0
+                assert prob.result is not None and prob.result.converged
             return uh.x.array[:n_owned].copy()
 
         s_ref = _solve_snes(dx_all(1), False)
@@ -1323,32 +1307,21 @@ def test_mpi_cubin_broadcast_and_overlap_parity(tmp_path: Path) -> None:
                 udot * v
                 + (0.05 + 0.02 * uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v))
             ) * meas
-            with cdx.ts_problem(
+            with cdx.TransientProblem(
                 F_ts,
                 uh,
                 udot,
                 bcs=bcs,
-                ts_type="bdf",
-                bdf_order=2,
-                adapt_type="none",
+                method="bdf2",
+                solver=cdx.Newton(rtol=1e-11, atol=1e-14),
+                linear_solver=cdx.Krylov("gmres", rtol=1e-12, atol=1e-14),
+                pc="jacobi",
                 cache_jacobian_data=cache_qd,
-                compile_options=opts,
-                warn_on_spills=False,
+                compile_options=opts_nw,
             ) as tsp:
-                assert tsp._use_overlap is (meas is ufl.dx)
-                tsp.snes.setTolerances(rtol=1e-11, atol=1e-14)
-                ksp = tsp.snes.getKSP()
-                ksp.setType("gmres")
-                ksp.getPC().setType("jacobi")
-                ksp.setTolerances(rtol=1e-12, atol=1e-14)
-                u_vec = tsp.create_vec()
-                cdx.function_to_cuda_vec(uh, u_vec)
-                tsp.ts.setTime(0.0)
-                tsp.ts.setTimeStep(0.02)
-                tsp.ts.setMaxSteps(5)
-                tsp.ts.solve(u_vec)
-                cdx.cuda_vec_to_function(u_vec, uh)
-                u_vec.destroy()
+                assert tsp.problem._use_overlap is (meas is ufl.dx)
+                tsp.solve(t0=0.0, dt=0.02, max_steps=5)
+                assert tsp.result is not None and tsp.result.converged
             return uh.x.array[:n_owned].copy()
 
         t_ref = _solve_ts(dx_all(1), False)
@@ -1528,9 +1501,10 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
         jy_ref = J_s_ref.createVecLeft()
         dx_ref.setArray(x2_arr)
         J_s_ref.mult(dx_ref, jy_ref)
-        with cdx.snes_problem(
-            F_s, uh_s, bcs=bcs_2, compile_options=opts, warn_on_spills=False
-        ) as sp:
+        with cdx.NonlinearProblem(
+            F_s, uh_s, bcs=bcs_2, compile_options=opts_nw
+        ) as sp_wrap:
+            sp = sp_wrap.problem
             u_g = sp.create_vec()
             r_g = sp.create_vec()
             dx_g = sp.create_vec()
@@ -1576,9 +1550,10 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
         jy_tr = J_t_ref.createVecLeft()
         dx_tr.setArray(x2_arr)
         J_t_ref.mult(dx_tr, jy_tr)
-        with cdx.ts_problem(
-            F_t, uh_t, ud_t, bcs=bcs_2, compile_options=opts, warn_on_spills=False
-        ) as tsp:
+        with cdx.TransientProblem(
+            F_t, uh_t, ud_t, bcs=bcs_2, compile_options=opts_nw
+        ) as tsp_wrap:
+            tsp = tsp_wrap.problem
             u_g = tsp.create_vec()
             ud_g = tsp.create_vec()
             r_g = tsp.create_vec()
@@ -1642,9 +1617,10 @@ def test_mpi_cross_space_coeff_dofmaps_shared_facet(tmp_path: Path) -> None:
         J11_ref.mult(v1_ref, t1b)
         y0_exp = t0a.getArray(readonly=True) + t0b.getArray(readonly=True)
         y1_exp = t1a.getArray(readonly=True) + t1b.getArray(readonly=True)
-        with cdx.block_snes_problem(
-            [F0, F1], [w2, w1], bcs=bcs_2, compile_options=opts, warn_on_spills=False
-        ) as bsp:
+        with cdx.NonlinearProblem(
+            [F0, F1], [w2, w1], bcs=bcs_2, compile_options=opts_nw
+        ) as bsp_wrap:
+            bsp = bsp_wrap.problem
             u_nest = bsp.create_nest_vec()
             r_nest = bsp.create_nest_vec()
             dx_nest = bsp.create_nest_vec()
@@ -1933,23 +1909,20 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
                 + uh * v
                 - f_src * v
             ) * meas
+            opts_nw = CompileOptions(warn_on_spills=False)
             with cdx.NonlinearProblem(
                 F_nl,
                 uh,
                 bcs=bcs,
-                petsc_options={
-                    "snes_type": "newtonls",
-                    "snes_rtol": 1e-11,
-                    "ksp_type": "cg",
-                    "pc_type": "jacobi",
-                    "ksp_rtol": 1e-12,
-                },
-                compile_options=opts,
-                warn_on_spills=False,
+                solver="newtonls",
+                rtol=1e-11,
+                linear_solver=cdx.Krylov("cg", rtol=1e-12),
+                pc="jacobi",
+                compile_options=opts_nw,
             ) as prob:
                 assert prob.problem._use_overlap is (meas is ufl.dx)
                 prob.solve()
-                assert prob.snes.getConvergedReason() > 0
+                assert prob.result is not None and prob.result.converged
             return uh.x.array[:n_owned].copy()
 
         s_ref = _solve_snes(dx_all(1))
@@ -1968,30 +1941,21 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
             F_ts = (
                 udot * v + (0.05 + 0.02 * uh * uh) * ufl.inner(ufl.grad(uh), ufl.grad(v))
             ) * meas
-            with cdx.ts_problem(
+            with cdx.TransientProblem(
                 F_ts,
                 uh,
                 udot,
                 bcs=bcs,
-                ts_type="bdf",
-                bdf_order=2,
-                adapt_type="none",
-                compile_options=opts,
-                warn_on_spills=False,
-            ) as tsp:
+                method="bdf2",
+                solver=cdx.Newton(rtol=1e-11, atol=1e-14),
+                linear_solver=cdx.Krylov("gmres", rtol=1e-12, atol=1e-14),
+                pc="jacobi",
+                compile_options=CompileOptions(warn_on_spills=False),
+            ) as tsp_wrap:
+                tsp = tsp_wrap.problem
                 assert tsp._use_overlap is (meas is ufl.dx)
-                tsp.snes.setTolerances(rtol=1e-11, atol=1e-14)
-                ksp = tsp.snes.getKSP()
-                ksp.setType("gmres")
-                ksp.getPC().setType("jacobi")
-                ksp.setTolerances(rtol=1e-12, atol=1e-14)
-                u_vec = tsp.create_vec()
-                cdx.function_to_cuda_vec(uh, u_vec)
-                tsp.ts.setTime(0.0)
-                tsp.ts.setTimeStep(0.02)
-                tsp.ts.setMaxSteps(3)
-                tsp.ts.solve(u_vec)
-                cdx.cuda_vec_to_function(u_vec, uh)
+                tsp_wrap.solve(t0=0.0, dt=0.02, max_steps=3)
+                assert tsp_wrap.result is not None and tsp_wrap.result.converged
                 if check_scale:
                     dx_v = tsp.create_vec()
                     y0_v = tsp.create_vec()
@@ -2046,7 +2010,6 @@ def test_mpi_overlap_zero_bc_and_ts_matscale(tmp_path: Path) -> None:
                     dx_v.destroy()
                     y0_v.destroy()
                     ys_v.destroy()
-                u_vec.destroy()
             return uh.x.array[:n_owned].copy()
 
         t_ref = _solve_ts(dx_all(1))

@@ -215,7 +215,7 @@ def test_dolfinx_equivalence_vector_subspace_bc_and_dg_sipg() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
     """Verify snes_problem, ts_problem (BDF2 + GPU bc_updater), and 3D Q1->Q2 p_multigrid."""
-    opts = CompileOptions()
+    opts = CompileOptions(warn_on_spills=False)
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 1))
     tdim = msh.topology.dim
@@ -246,16 +246,11 @@ def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
         * ufl.inner(ufl.grad(u_nl), ufl.grad(v))
         * ufl.dx
     )
-    with cdx.snes_problem(
-        F_nl, u_nl, bcs=bcs_nl, compile_options=opts, warn_on_spills=False
+    with cdx.NonlinearProblem(
+        F_nl, u_nl, bcs=bcs_nl, rtol=1e-11, atol=1e-12, compile_options=opts
     ) as prob:
-        u_vec = cdx.function_to_cuda_vec(u_nl)
-        prob.apply_bc_to_vec(u_vec)
-        prob.snes.setTolerances(rtol=1e-11, atol=1e-12)
-        prob.snes.solve(None, u_vec)
-        assert prob.snes.getConvergedReason() > 0
-        cdx.cuda_vec_to_function(u_vec, u_nl)
-        u_vec.destroy()
+        prob.solve()
+        assert prob.result is not None and prob.result.converged
 
     np.testing.assert_allclose(u_nl.x.array, u_D.x.array, rtol=1e-10, atol=1e-10)
 
@@ -293,7 +288,7 @@ extern "C" __global__ void test_dx_real_time_bc(
                 stream, (n_tot + 255) // 256, 256, np.int32(n_tot), np.float64(t_val), d_base, d_g
             )
 
-        with cdx.ts_problem(
+        with cdx.TransientProblem(
             F_ts,
             u_t,
             udot_t,
@@ -301,19 +296,11 @@ extern "C" __global__ void test_dx_real_time_bc(
             mesh_gpu=ts_mesh,
             time_constant=t_c,
             bc_updater=_updater,
-            ts_type="bdf",
-            bdf_order=2,
+            method="bdf2",
             compile_options=opts,
-            warn_on_spills=False,
         ) as tprob:
-            u_vec = cdx.function_to_cuda_vec(u_t)
-            tprob.ts.setTime(0.0)
-            tprob.ts.setTimeStep(0.05)
-            tprob.ts.setMaxTime(0.2)
-            tprob.ts.setExactFinalTime(PETSc.TS.ExactFinalTime.MATCHSTEP)
-            tprob.ts.solve(u_vec)
-            cdx.cuda_vec_to_function(u_vec, u_t)
-            u_vec.destroy()
+            tprob.solve(t0=0.0, t_end=0.2, dt=0.05, exact_final_time="matchstep")
+            assert tprob.result is not None and tprob.result.converged
         d_base.close()
 
     pts = V.tabulate_dof_coordinates()
@@ -595,7 +582,6 @@ def test_dolfinx_linear_problem_dynamic_updates() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_nonlinear_problem_continuation() -> None:
     """Verify NonlinearProblem with RHS-only constant, updates, and zero reallocation."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     V = fem.functionspace(msh, ("Lagrange", 1))
     msh.topology.create_connectivity(1, 2)
@@ -629,9 +615,10 @@ def test_dolfinx_nonlinear_problem_continuation() -> None:
         F,
         u,
         bcs=bcs,
-        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-        compile_options=opts,
-        warn_on_spills=False,
+        rtol=1e-11,
+        atol=1e-12,
+        linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+        compile_options=CompileOptions(warn_on_spills=False),
     ) as prob:
         n_owned = len(prob.problem._owned_buffers)
         for step, (a_val, l_val, s_f, s_g) in enumerate(
@@ -663,7 +650,6 @@ def test_dolfinx_nonlinear_problem_continuation() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_nonlinear_problem_block_jacobi() -> None:
     """Verify NonlinearProblem.attach_block_jacobi() on a coupled 2D vector nonlinear PDE."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.triangle)
     V = fem.functionspace(msh, ("Lagrange", 1, (2,)))
     msh.topology.create_connectivity(1, 2)
@@ -694,13 +680,14 @@ def test_dolfinx_nonlinear_problem_block_jacobi() -> None:
         F,
         u,
         bcs=bcs,
-        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-        compile_options=opts,
-        warn_on_spills=False,
+        rtol=1e-11,
+        atol=1e-12,
+        linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+        pc=cdx.BlockJacobi(),
+        compile_options=CompileOptions(warn_on_spills=False),
     ) as prob:
-        prob.attach_block_jacobi()
         prob.solve()
-        assert prob.snes.getConvergedReason() > 0
+        assert prob.result is not None and prob.result.converged
 
         r_ref = fem.assemble_vector(fem.form(F))
         r_arr = np.asarray(r_ref.array, dtype=np.float64).reshape(-1, 2)
@@ -764,14 +751,15 @@ def test_dolfinx_bc_dof_set_changes() -> None:
         + (w + 0.2 * w**3) * v * ufl.dx
         - (1.0 + x[0]) * v * ufl.dx
     )
-    opts = CompileOptions()
+    opts_nw = CompileOptions(warn_on_spills=False)
     with cdx.NonlinearProblem(
         F,
         w,
         bcs=[bc_x0],
-        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-        compile_options=opts,
-        warn_on_spills=False,
+        rtol=1e-11,
+        atol=1e-12,
+        linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+        compile_options=opts_nw,
     ) as prob:
         for new_bcs, active_dofs in (
             ([bc_x0], fem.locate_dofs_topological(V, 1, f_x0)),
@@ -797,7 +785,6 @@ def test_dolfinx_nested_nonlinear_problem() -> None:
     """Nested NonlinearProblem (Q2 x Q1) verifies Taylor O(h^2), set_update, and BC changes."""
     from dolfinx import fem, mesh
 
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 8, 8, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     V0 = fem.functionspace(msh, ("Lagrange", 2))
@@ -829,10 +816,19 @@ def test_dolfinx_nested_nonlinear_problem() -> None:
     bc1 = fem.dirichletbc(g1, d1)
     bc0_all = fem.dirichletbc(g0, d0_all)
 
-    # 1. Exact Jacobian Taylor remainder O(h^2) on BlockSNESProblem
-    with cdx.block_snes_problem(
-        [F0, F1], [u0, u1], bcs=[bc0, bc1], compile_options=opts, warn_on_spills=False
-    ) as bprob:
+    # 1. Exact Jacobian Taylor remainder O(h^2) on nested NonlinearProblem / BlockSNESProblem
+    update_its: list[int] = []
+    opts_nw = CompileOptions(warn_on_spills=False)
+    with cdx.NonlinearProblem(
+        [F0, F1],
+        [u0, u1],
+        bcs=[bc0, bc1],
+        rtol=1e-11,
+        atol=1e-12,
+        linear_solver=cdx.Krylov("gmres", rtol=1e-10),
+        compile_options=opts_nw,
+    ) as prob:
+        bprob = prob.problem
         rng = np.random.default_rng(7)
         u_vec = bprob.create_nest_vec()
         d_vec = bprob.create_nest_vec()
@@ -863,19 +859,10 @@ def test_dolfinx_nested_nonlinear_problem() -> None:
         for vec in (u_vec, d_vec, f_base, f_pert, jd_vec, u_pert):
             vec.destroy()
 
-    # 2. Nested NonlinearProblem: flat BCs, set_update, update_constants, and BC change
-    update_its: list[int] = []
-    with cdx.NonlinearProblem(
-        [F0, F1],
-        [u0, u1],
-        bcs=[bc0, bc1],
-        petsc_options={"snes_rtol": 1e-11, "snes_atol": 1e-12, "ksp_rtol": 1e-10},
-        compile_options=opts,
-        warn_on_spills=False,
-    ) as prob:
+        # 2. Nested NonlinearProblem: flat BCs, set_update, update_constants, and BC change
         prob.set_update(lambda _snes, it: update_its.append(it))
         prob.solve()
-        assert prob.snes.getConvergedReason() > 0
+        assert prob.result is not None and prob.result.converged
         assert len(update_its) >= 2
         for Fi, di in ((F0, d0), (F1, d1)):
             r_arr = np.asarray(fem.assemble_vector(fem.form(Fi)).array, dtype=np.float64)
@@ -886,7 +873,7 @@ def test_dolfinx_nested_nonlinear_problem() -> None:
         prob.update_constants()
         prob.bcs = [bc0_all, bc1]
         prob.solve()
-        assert prob.snes.getConvergedReason() > 0
+        assert prob.result is not None and prob.result.converged
         for Fi, di in ((F0, d0_all), (F1, d1)):
             r_arr = np.asarray(fem.assemble_vector(fem.form(Fi)).array, dtype=np.float64)
             r_arr[di] = 0.0
@@ -959,7 +946,6 @@ def test_dolfinx_discontinuous_geometry() -> None:
 @pytest.mark.dolfinx
 def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
     """Verify scalar and nested tensor ufl.variable/ufl.diff forms match DOLFINx LU."""
-    opts = CompileOptions()
     msh = mesh.create_unit_square(MPI.COMM_SELF, 6, 6, mesh.CellType.quadrilateral)
     msh.topology.create_connectivity(1, 2)
     bdry = mesh.locate_entities_boundary(
@@ -989,18 +975,15 @@ def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
 
     u_gpu = fem.Function(V)
     u_ref = fem.Function(V)
+    opts_nw = CompileOptions(warn_on_spills=False)
     with cdx.NonlinearProblem(
         _scalar_form(u_gpu),
         u_gpu,
         bcs=bcs_s,
-        petsc_options={
-            "snes_rtol": 1e-11,
-            "snes_atol": 1e-13,
-            "ksp_type": "gmres",
-            "ksp_rtol": 1e-11,
-        },
-        compile_options=opts,
-        warn_on_spills=False,
+        rtol=1e-11,
+        atol=1e-13,
+        linear_solver=cdx.Krylov("gmres", rtol=1e-11),
+        compile_options=opts_nw,
     ) as prob:
         prob.solve()
         assert prob.snes.getConvergedReason() > 0
@@ -1047,18 +1030,14 @@ def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
         _neohookean_form(w_gpu),
         w_gpu,
         bcs=bcs_v,
-        petsc_options={
-            "snes_rtol": 1e-11,
-            "snes_atol": 1e-13,
-            "ksp_type": "cg",
-            "ksp_rtol": 1e-11,
-        },
-        compile_options=opts,
-        warn_on_spills=False,
+        rtol=1e-11,
+        atol=1e-13,
+        linear_solver=cdx.Krylov("cg", rtol=1e-11),
+        pc=cdx.BlockJacobi(),
+        compile_options=opts_nw,
     ) as prob_v:
-        prob_v.attach_block_jacobi()
         prob_v.solve()
-        assert prob_v.snes.getConvergedReason() > 0
+        assert prob_v.result is not None and prob_v.result.converged
         assert prob_v.problem.residual_op.compiled.stats.local_size_bytes == 0
         assert prob_v.problem.jac_action_op.compiled.stats.local_size_bytes == 0
 

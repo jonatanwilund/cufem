@@ -502,6 +502,12 @@ class BlockSNESProblem:
         for i, bc_state in enumerate(self._bc_states):
             bc_state.apply_to_vec(sub_vecs[i], owned_only=(self._halos[i] is not None))
 
+    def get_coefficient_buffer(self, coeff: ufl.Coefficient) -> Any:
+        """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``coeff``."""
+        if coeff not in self._coeff_bufs_by_obj:
+            raise KeyError(f"Coefficient {coeff!r} was not registered in `coeff_arrays` at init.")
+        return self._coeff_bufs_by_obj[coeff]
+
     def mark_coefficients_dirty(self) -> None:
         """Bump PETSc ``stateIncrease()`` on every Jacobian sub-mat and top-level ``MatNest``."""
         for row in self._jac_sub_mats:

@@ -20,14 +20,12 @@ from cufem.dolfinx.mesh import (
 from cufem.dolfinx.solvers import (
     LinearProblem,
     NonlinearProblem,
+    TransientProblem,
     assemble_coarse_matrix,
     assemble_scalar,
     assemble_vector,
     block_mat_shell,
-    block_snes_problem,
     mat_shell,
-    snes_problem,
-    ts_problem,
 )
 from cufem.dolfinx.vectors import (
     cuda_vec_to_function,
@@ -68,11 +66,11 @@ __all__ = [
     "Smoother",
     "SolveResult",
     "TimeMethod",
+    "TransientProblem",
     "assemble_coarse_matrix",
     "assemble_scalar",
     "assemble_vector",
     "block_mat_shell",
-    "block_snes_problem",
     "cuda_vec_to_function",
     "extract_bcs",
     "extract_exterior_facets",
@@ -83,9 +81,7 @@ __all__ = [
     "mesh_from_dolfinx",
     "pack_form_constants",
     "register_meshtags",
-    "snes_problem",
     "sync_bcs_to_gpu",
     "sync_device_to_function",
     "sync_function_to_device",
-    "ts_problem",
 ]
