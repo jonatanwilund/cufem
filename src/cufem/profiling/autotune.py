@@ -324,7 +324,9 @@ def autotune_form(
         saved = json.loads(tune_file.read_text(encoding="utf-8"))
         best_cfg = TuneConfig(**saved["best_config"])
         copts = CompileOptions(
+            max_regs_32bit=best_cfg.max_regs_32bit,
             max_register_count=best_cfg.max_register_count,
+            warn_on_spills=False,
             cache_dir=root,
             use_cache=True,
         )
@@ -334,7 +336,6 @@ def autotune_form(
             action_coefficient=action_coefficient,
             scalar_type=stype,
             device_id=mesh.device_id,
-            max_regs_32bit=best_cfg.max_regs_32bit,
             cells_per_block=best_cfg.cells_per_block,
             min_blocks_per_sm=best_cfg.min_blocks_per_sm,
             strategy=(
@@ -342,7 +343,6 @@ def autotune_form(
             ),
             subwarp_size=best_cfg.subwarp_size,
             compile_options=copts,
-            warn_on_spills=False,
             kernel_name=kernel_name,
         )
         if benchmark_on_cache_hit:
@@ -399,7 +399,9 @@ def autotune_form(
 
     for cfg in search_space:
         copts = CompileOptions(
+            max_regs_32bit=cfg.max_regs_32bit,
             max_register_count=cfg.max_register_count,
+            warn_on_spills=False,
             cache_dir=root,
             use_cache=True,
         )
@@ -410,13 +412,11 @@ def autotune_form(
                 action_coefficient=action_coefficient,
                 scalar_type=stype,
                 device_id=mesh.device_id,
-                max_regs_32bit=cfg.max_regs_32bit,
                 cells_per_block=cfg.cells_per_block,
                 min_blocks_per_sm=cfg.min_blocks_per_sm,
                 strategy=ExecutionStrategy(cfg.strategy) if cfg.strategy is not None else None,
                 subwarp_size=cfg.subwarp_size,
                 compile_options=copts,
-                warn_on_spills=False,
                 kernel_name=kernel_name,
             )
             if any(

@@ -78,11 +78,25 @@ def default_cache_dir() -> Path:
 
 @dataclass(frozen=True, slots=True)
 class CompileOptions:
-    """Options controlling NVRTC compilation of generated CUDA C++ kernels."""
+    """Options controlling ``cufc`` scheduling, spill warnings, and NVRTC compilation.
+
+    Register-control fields serve distinct stages of compilation:
+      - ``max_regs_32bit``: Register budget (32-bit registers/thread) used by the ``cufc``
+        IR/DAG scheduler and strategy selector *before* CUDA C++ code generation to guide
+        rematerialization and launch-strategy selection. Its effect is already reflected in
+        the emitted CUDA source, so it is excluded from the NVRTC cubin cache key.
+      - ``max_register_count``: Hard NVRTC/``ptxas`` compiler cap (``--maxrregcount``),
+        which forces ``ptxas`` to cap registers even if doing so induces local-memory spills
+        (primarily used by ``autotune_form``). Included in the NVRTC cubin cache key.
+      - ``warn_on_spills``: Whether to emit a ``RuntimeWarning`` when a compiled kernel
+        reports ``local_size_bytes > 0``. Excluded from the NVRTC cubin cache key.
+    """
 
     lineinfo: bool = True
     debug: bool = False
     max_register_count: int | None = None
+    max_regs_32bit: int = 64
+    warn_on_spills: bool = True
     use_fast_math: bool = False
     fma: bool = True
     std: str = "c++17"
@@ -176,7 +190,7 @@ def _compute_cache_key(
         "options": {
             k: str(v) if isinstance(v, Path) else v
             for k, v in asdict(options).items()
-            if k not in {"use_cache", "cache_dir"}
+            if k not in {"use_cache", "cache_dir", "max_regs_32bit", "warn_on_spills"}
         },
     }
     blob = json.dumps(payload, sort_keys=True).encode("utf-8")
@@ -204,14 +218,16 @@ def compile_cuda_kernel(
     device_id: int = 0,
     block_size: int = 128,
     dynamic_shared_bytes: int = 0,
-    warn_on_spills: bool = True,
+    warn_on_spills: bool | None = None,
 ) -> CompiledKernel:
     """Compile a CUDA C++ kernel via NVRTC (with optional disk caching) and inspect resources.
 
     Supports both CUDA 12 (``cuda-core[cu12]``) and CUDA 13 (``cuda-core[cu13]``).
+    When ``warn_on_spills`` is ``None``, uses ``options.warn_on_spills`` (default ``True``).
     """
     cc = _import_cuda_core()
     opts = options or CompileOptions()
+    effective_warn = opts.warn_on_spills if warn_on_spills is None else warn_on_spills
 
     dev = cc.Device(device_id)
     dev.set_current()
@@ -244,7 +260,7 @@ def compile_cuda_kernel(
             and cached.stats.dynamic_shared_bytes == dynamic_shared_bytes
         ):
             stats = cached.stats
-            if warn_on_spills and stats.has_register_spills:
+            if effective_warn and stats.has_register_spills:
                 warnings.warn(
                     f"Kernel '{cached.name}' spills {stats.local_size_bytes} bytes/thread "
                     "to local memory (DRAM/L1). Consider lowering register pressure.",
@@ -258,7 +274,7 @@ def compile_cuda_kernel(
                 block_size=block_size,
                 dynamic_shared_bytes=dynamic_shared_bytes,
                 device_id=device_id,
-                warn_on_spills=warn_on_spills,
+                warn_on_spills=effective_warn,
             )
         return CompiledKernel(
             name=cached.name,
@@ -338,7 +354,7 @@ def compile_cuda_kernel(
         block_size=block_size,
         dynamic_shared_bytes=dynamic_shared_bytes,
         device_id=device_id,
-        warn_on_spills=warn_on_spills,
+        warn_on_spills=effective_warn,
     )
 
     compiled = CompiledKernel(

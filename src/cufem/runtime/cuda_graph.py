@@ -28,6 +28,7 @@ class CapturedOperatorGraph:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         apply_bc_identity: bool = True,
+        apply_bc_mask: bool = True,
     ) -> None:
         self.op = op
         self.mesh = mesh
@@ -45,6 +46,7 @@ class CapturedOperatorGraph:
             trial_mesh=trial_mesh,
             trial_bc_mask=trial_bc_mask,
             apply_bc_identity=apply_bc_identity,
+            apply_bc_mask=apply_bc_mask,
         )
         self._capture_stream.sync()
 
@@ -62,6 +64,7 @@ class CapturedOperatorGraph:
                 trial_mesh=trial_mesh,
                 trial_bc_mask=trial_bc_mask,
                 apply_bc_identity=apply_bc_identity,
+                apply_bc_mask=apply_bc_mask,
             )
             self._graph = self._builder.end_building().complete()
         except Exception:

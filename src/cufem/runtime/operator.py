@@ -284,6 +284,7 @@ class MatrixFreeOperator:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         apply_bc_identity: bool = True,
+        apply_bc_mask: bool = True,
         d_qdata: Any | None = None,
     ) -> None:
         """Launch the compiled matrix-free operator entirely on the GPU."""
@@ -331,6 +332,7 @@ class MatrixFreeOperator:
                             constants_buffer=constants_buffer,
                             trial_mesh=trial_mesh,
                             trial_bc_mask=trial_bc_mask,
+                            use_test_bc_mask=apply_bc_mask,
                             d_qdata=tmp_qd,
                         )
                         grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
@@ -349,6 +351,7 @@ class MatrixFreeOperator:
                     constants_buffer=constants_buffer,
                     trial_mesh=trial_mesh,
                     trial_bc_mask=trial_bc_mask,
+                    use_test_bc_mask=apply_bc_mask,
                     d_qdata=d_qdata,
                 )
                 for n_entities, prefix in batches:
@@ -370,11 +373,13 @@ class MatrixFreeOperator:
                 trial_mesh=trial_mesh,
                 trial_bc_mask=trial_bc_mask,
                 apply_bc_identity=False,
+                apply_bc_mask=apply_bc_mask,
             )
 
         # Enforce Dirichlet BC row identity on square operators (y[bc] = x[bc] or d[bc] = 1)
         if (
             apply_bc_identity
+            and apply_bc_mask
             and mesh.d_bc_mask is not None
             and mesh.d_bc_indices is not None
             and mesh.num_bc_dofs > 0
@@ -534,6 +539,7 @@ class MatrixFreeOperator:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         apply_bc_identity: bool = True,
+        apply_bc_mask: bool = True,
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
         stream: Any | None = None,
@@ -549,6 +555,7 @@ class MatrixFreeOperator:
             trial_mesh=trial_mesh,
             trial_bc_mask=trial_bc_mask,
             apply_bc_identity=apply_bc_identity,
+            apply_bc_mask=apply_bc_mask,
             dynamic_coeff_indices=dynamic_coeff_indices,
             y_nbytes=y_nbytes,
             stream=stream,
@@ -578,19 +585,21 @@ class BoundOperator:
 
     __slots__ = (
         "_bc_add_args",
+        "_bc_add_ker",
         "_bc_cfg",
         "_bc_diag_args",
         "_bc_diag_ker",
-        "_bc_add_ker",
         "_bc_set_args",
         "_bc_set_ker",
         "_cc",
+        "_closed",
         "_cudrv",
         "_mode",
         "_qdata_buffers",
         "_qdata_setup_stages",
         "_stages",
         "apply_bc_identity",
+        "apply_bc_mask",
         "mesh",
         "op",
         "y_nbytes",
@@ -607,6 +616,7 @@ class BoundOperator:
         trial_mesh: MeshGPU | None = None,
         trial_bc_mask: Any | None = None,
         apply_bc_identity: bool = True,
+        apply_bc_mask: bool = True,
         dynamic_coeff_indices: tuple[int, ...] = (),
         y_nbytes: int | None = None,
         stream: Any | None = None,
@@ -620,6 +630,8 @@ class BoundOperator:
         self.mesh = mesh
         self._mode = op.ir.mode
         self.apply_bc_identity = apply_bc_identity
+        self.apply_bc_mask = apply_bc_mask
+        self._closed = False
         if op.ir.mode == "scalar":
             default_out = 1
         elif op.ir.mode == "block_diagonal":
@@ -676,6 +688,7 @@ class BoundOperator:
                         constants_buffer=constants_buffer,
                         trial_mesh=trial_mesh,
                         trial_bc_mask=trial_bc_mask,
+                        apply_bc_mask=False,
                         dyn_set=dyn_set,
                         placeholder=placeholder,
                         d_qdata=None,
@@ -691,6 +704,7 @@ class BoundOperator:
                         constants_buffer=constants_buffer,
                         trial_mesh=trial_mesh,
                         trial_bc_mask=trial_bc_mask,
+                        apply_bc_mask=apply_bc_mask,
                         dyn_set=dyn_set,
                         placeholder=placeholder,
                         d_qdata=d_qd,
@@ -707,6 +721,7 @@ class BoundOperator:
                         constants_buffer=constants_buffer,
                         trial_mesh=trial_mesh,
                         trial_bc_mask=trial_bc_mask,
+                        apply_bc_mask=apply_bc_mask,
                         dyn_set=dyn_set,
                         placeholder=placeholder,
                         d_qdata=None,
@@ -724,6 +739,7 @@ class BoundOperator:
 
         if (
             apply_bc_identity
+            and apply_bc_mask
             and mesh.d_bc_mask is not None
             and mesh.d_bc_indices is not None
             and mesh.num_bc_dofs > 0
@@ -766,6 +782,7 @@ class BoundOperator:
         constants_buffer: Any | None,
         trial_mesh: MeshGPU | None,
         trial_bc_mask: Any | None,
+        apply_bc_mask: bool = True,
         dyn_set: set[int],
         placeholder: Any,
     ) -> list[_BoundStage]:
@@ -781,6 +798,7 @@ class BoundOperator:
             constants_buffer=constants_buffer,
             trial_mesh=trial_mesh,
             trial_bc_mask=trial_bc_mask,
+            apply_bc_mask=apply_bc_mask,
             dyn_set=dyn_set,
             placeholder=placeholder,
             d_qdata=None,
@@ -797,6 +815,7 @@ class BoundOperator:
         constants_buffer: Any | None,
         trial_mesh: MeshGPU | None,
         trial_bc_mask: Any | None,
+        apply_bc_mask: bool = True,
         dyn_set: set[int],
         placeholder: Any,
         d_qdata: Any | None,
@@ -809,10 +828,12 @@ class BoundOperator:
             y_bc_arg: Any = placeholder
             x_bc_arg: Any = placeholder
         else:
-            y_bc_arg = mesh.d_bc_mask if mesh.d_bc_mask is not None else placeholder
+            y_bc_arg = (
+                mesh.d_bc_mask if (apply_bc_mask and mesh.d_bc_mask is not None) else placeholder
+            )
             if trial_bc_mask is not None:
                 x_bc_arg = trial_bc_mask
-            elif mesh.d_bc_mask is not None:
+            elif apply_bc_mask and mesh.d_bc_mask is not None:
                 x_bc_arg = mesh.d_bc_mask
             else:
                 x_bc_arg = placeholder
@@ -918,11 +939,20 @@ class BoundOperator:
             launch_fn(stream, st.config, st.kernel, *args)
 
     def close(self) -> None:
-        """Release any persistent cached Jacobian ``qdata`` device buffers."""
+        """Idempotently release any persistent cached Jacobian ``qdata`` device buffers."""
+        if self._closed:
+            return
+        self._closed = True
         for buf in self._qdata_buffers:
             buf.close()
         self._qdata_buffers.clear()
         self._qdata_setup_stages.clear()
+
+    def __enter__(self) -> BoundOperator:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def launch(
         self,
@@ -1165,18 +1195,25 @@ def compile_form(
     action_coefficient: ufl.Coefficient | None = None,
     scalar_type: ScalarTypeName = "float64",
     device_id: int = 0,
-    max_regs_32bit: int = 64,
+    max_regs_32bit: int | None = None,
     cells_per_block: int | None = None,
     min_blocks_per_sm: int | None = None,
     strategy: ExecutionStrategy | None = None,
     subwarp_size: int | None = None,
     compile_options: CompileOptions | None = None,
-    warn_on_spills: bool = True,
+    warn_on_spills: bool | None = None,
     kernel_name: str | None = None,
     cache_jacobian_data: bool = False,
     use_active_cells: bool = False,
 ) -> MatrixFreeOperator:
-    """Compile a UFL variational form (single or multi-integral) into a ``MatrixFreeOperator``."""
+    """Compile a UFL variational form (single or multi-integral) into a ``MatrixFreeOperator``.
+
+    When ``max_regs_32bit`` or ``warn_on_spills`` are ``None``, their values are read from
+    ``compile_options`` (defaulting to ``64`` and ``True`` respectively).
+    """
+    opts = compile_options or CompileOptions()
+    effective_max_regs = opts.max_regs_32bit if max_regs_32bit is None else max_regs_32bit
+    effective_warn = opts.warn_on_spills if warn_on_spills is None else warn_on_spills
     spec = analyze_form(form, mode=mode, action_coefficient=action_coefficient)
     ops = [
         _compile_single_integral(
@@ -1184,13 +1221,13 @@ def compile_form(
             idx,
             scalar_type=scalar_type,
             device_id=device_id,
-            max_regs_32bit=max_regs_32bit,
+            max_regs_32bit=effective_max_regs,
             cells_per_block=cells_per_block,
             min_blocks_per_sm=min_blocks_per_sm,
             strategy=strategy,
             subwarp_size=subwarp_size,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            compile_options=opts,
+            warn_on_spills=effective_warn,
             kernel_name=kernel_name if idx == 0 else None,
             cache_jacobian_data=cache_jacobian_data,
             use_active_cells=use_active_cells,

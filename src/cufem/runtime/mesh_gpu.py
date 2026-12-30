@@ -680,9 +680,10 @@ class MeshGPU:
         return self._overlap_split
 
     def close(self) -> None:
-        """Release all device buffers owned by this ``MeshGPU``."""
+        """Idempotently release all device buffers owned by this ``MeshGPU``."""
         if self._closed:
             return
+        self._closed = True
         self.d_coords.close()
         if self.d_owned_bc_indices is not None and self.d_owned_bc_indices is not self.d_bc_indices:
             self.d_owned_bc_indices.close()
@@ -694,27 +695,41 @@ class MeshGPU:
             self.d_bc_values.close()
         if self._d_bc_compact is not None:
             self._d_bc_compact.close()
+        self.d_owned_bc_indices = None
+        self.d_bc_indices = None
+        self.d_bc_mask = None
+        self.d_bc_values = None
+        self._d_bc_compact = None
         if self.d_exterior_facets is not None:
             self.d_exterior_facets.close()
+            self.d_exterior_facets = None
         if self.d_interior_facets is not None:
             self.d_interior_facets.close()
+            self.d_interior_facets = None
         for qbuf in self._d_interior_qmaps.values():
             qbuf.close()
+        self._d_interior_qmaps.clear()
         for _, buf in self._cell_subdomains.values():
             if buf is not None:
                 buf.close()
+        self._cell_subdomains.clear()
         for _, buf in self._exterior_facet_subdomains.values():
             if buf is not None:
                 buf.close()
+        self._exterior_facet_subdomains.clear()
         for _, buf, _ in self._interior_facet_subdomains.values():
             if buf is not None:
                 buf.close()
+        self._interior_facet_subdomains.clear()
         for qbuf in self._d_interior_subdomain_qmaps.values():
             qbuf.close()
+        self._d_interior_subdomain_qmaps.clear()
         for buf in self._d_coord_dofmaps.values():
             buf.close()
+        self._d_coord_dofmaps.clear()
         for buf in self._d_test_dofmaps.values():
             buf.close()
+        self._d_test_dofmaps.clear()
         if self._overlap_split is not None:
             _, d_int, _, d_bnd, _, _ = self._overlap_split
             if d_int is not None:
@@ -727,9 +742,9 @@ class MeshGPU:
             self._d_all_cells = None
         for buf in self._d_coeff_dofmaps.values():
             buf.close()
+        self._d_coeff_dofmaps.clear()
         if self._owns_stream:
             self.stream.close()
-        self._closed = True
 
     def __enter__(self) -> MeshGPU:
         return self
