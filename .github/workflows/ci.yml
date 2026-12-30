@@ -92,5 +92,53 @@ jobs:
           print(f'Version parity check passed: {v_pyproject}')
           "
 
+      - name: Run PETSc-free / CUDA-free dry_run unit tests
+        run: uv run pytest -q --tb=short tests/unit/test_dry_run.py
+
       - name: Run CPU-only unit tests
         run: uv run pytest -q --tb=short tests/unit/ -m "not gpu and not petsc and not dolfinx"
+
+  dolfinx-dry-run-examples:
+    name: DOLFINx TestPyPI Pre-Flight Examples (dry_run)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Install MPI runtime (MPICH)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpich-dev mpich
+
+      - name: Install PETSc-free fenics-dolfinx from TestPyPI and cufem (--no-deps)
+        run: |
+          uv venv .venv-dryrun --python 3.13
+          uv pip install --python .venv-dryrun/bin/python \
+            --extra-index-url https://test.pypi.org/simple/ \
+            --index-strategy unsafe-best-match fenics-dolfinx
+          uv pip install --python .venv-dryrun/bin/python --no-deps -e .
+
+      - name: Verify petsc4py and cuda are absent
+        run: |
+          .venv-dryrun/bin/python -c "
+          import importlib.util
+          assert importlib.util.find_spec('petsc4py') is None, 'petsc4py must not be installed'
+          assert importlib.util.find_spec('cuda') is None, 'cuda must not be installed'
+          import cufem, cufem.dolfinx, dolfinx
+          print(f'cufem={cufem.__version__}, dolfinx={dolfinx.__version__}, has_petsc={dolfinx.has_petsc}')
+          "
+
+      - name: Run examples in CUFEM_DEVICE=dry_run mode
+        env:
+          CUFEM_DEVICE: dry_run
+        run: |
+          .venv-dryrun/bin/python examples/run_all.py --backend cufem --quick
+          .venv-dryrun/bin/python examples/poisson.py --pc pmg --backend cufem
+          .venv-dryrun/bin/python examples/linear_elasticity.py --pc pmg --backend cufem
+          .venv-dryrun/bin/python examples/stokes.py --pc pmg --backend cufem
+          .venv-dryrun/bin/python examples/sod_shock_tube_bdf_rv.py --save-every 0

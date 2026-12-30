@@ -226,3 +226,70 @@ Because `dolfinx`, `basix`, `mpi4py`, and CUDA-enabled `petsc4py` must share the
    - Build `mpi4py` with `LDSHARED="$PETSC_PREFIX/bin/mpicc -shared -L$PETSC_PREFIX/lib -Wl,-rpath,$PETSC_PREFIX/lib"` so `-lmpi` links PETSc's MPICH rather than a system OpenMPI in `/usr/lib`.
    - Pass `-DPython3_EXECUTABLE="$PWD/.venv/bin/python"` to CMake when configuring C++ `dolfinx`, and use `.venv/bin/python` / `uv run --no-sync` afterward so `uv` does not overwrite the matching local `basix` build.
 
+---
+
+## 6. CPU-Only Pre-Flight (`dry_run`) Mode
+
+For checking `v0.5.0` `cufem.dolfinx` scripts on CPU-only laptops or workstations (**no NVIDIA GPU, no `cuda-core`, and no `petsc4py`**), `cufem` provides an explicit opt-in **`dry_run`** mode backed by the pure-Python `cufem.cufc.generate_form_sources()` pipeline.
+
+### Installing a PETSc-free `uv` environment
+
+Upstream `fenics-dolfinx` wheels on TestPyPI ship without PETSc (`has_petsc == False`, `has_adios2 == False`, `Requires-Python >= 3.11`). Verified on macOS Apple Silicon / Python `3.13.3` with `fenics-dolfinx==0.12.0`, `fenics-basix==0.12.0`, `fenics-ffcx==0.12.0`, `fenics-ufl==2026.3.0`, `mpi4py==4.1.2`, and `numpy==2.6.0`:
+
+```bash
+uv venv --python 3.13
+uv pip install --extra-index-url https://test.pypi.org/simple/ \
+  --index-strategy unsafe-best-match fenics-dolfinx
+uv pip install --no-deps -e .
+```
+
+- **Platform MPI notes:**
+  - **macOS Apple Silicon:** The TestPyPI `fenics-dolfinx` wheel dynamically links `@rpath/libmpi.40.dylib` (OpenMPI). Install `brew install open-mpi` and prefix runs with `DYLD_LIBRARY_PATH=/opt/homebrew/lib` if your loader does not search `/opt/homebrew/lib` automatically.
+  - **Linux:** Ensure the matching MPI runtime (e.g., `mpich`) is installed on the system library path.
+  - **Windows:** Ensure Intel MPI runtime (`impi-rt`) is available as required by the upstream wheel.
+
+### Opt-in precedence & usage
+
+`dry_run` is **never** a silent fallback. Mode resolution follows strict precedence:
+1. Explicit `device="cuda" | "dry_run"` keyword argument (`mesh_from_dolfinx`, `LinearProblem`, `NonlinearProblem`, `TransientProblem`, `CompiledVector`, `CompiledScalar`, `assemble_vector`, `assemble_scalar`).
+2. `mesh_gpu` cross-check/inheritance (`DryRunMesh` inherits `"dry_run"` when `device is None`; passing a `DryRunMesh` with `device="cuda"` or a `MeshGPU` with `device="dry_run"` raises `ValueError`).
+3. `CUFEM_DEVICE` environment variable (`"cuda"` or `"dry_run"`; any other value raises `ValueError`).
+4. Default: `"cuda"` (so a broken CUDA/PETSc setup on an HPC GPU node always fails fast).
+
+```bash
+# Validate any v0.5.0 script unmodified via environment variable
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/run_all.py --backend cufem --quick
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/poisson.py --pc pmg --backend cufem
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/linear_elasticity.py --pc pmg --backend cufem
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/stokes.py --pc pmg --backend cufem
+CUFEM_DEVICE=dry_run uv run --no-sync python examples/sod_shock_tube_bdf_rv.py --save-every 0
+```
+
+Programmatically, inspect the generated kernels and CUDA C++ source via `prob.dry_run_report()` (raises `RuntimeError` in `"cuda"` mode):
+
+```python
+with cdx.LinearProblem(a, L, bcs=bcs, solver="fgmres", pc=cdx.PMG(), device="dry_run") as prob:
+    assert prob.is_dry_run
+    report = prob.dry_run_report()
+    print(report.summary())           # strategy, dofmap layout, block_dim, smem, est. regs
+    cuda_src = report.sources["action"]
+    prob.solve()                      # returns u unchanged; SolveResult(converged=True, reason=0, dry_run=True)
+    assert prob.kernel_stats() == {}  # no NVRTC/ptxas stats in dry_run
+```
+
+### What `dry_run` validates vs. does not validate
+
+- **Validated:**
+  - All `v0.5.0` API rules, duplicate-knob checks, solver/PC compatibility (`CG`/`MINRES` + `FieldSplit`/`PMG`), nonlinear auto-PMG guards, and `GhostMode.shared_facet` checks for `dS` under MPI.
+  - Real DOLFINx extraction (`extract_form_data`, `extract_bcs`, BC index bounds, exterior/interior facets, `register_meshtags`, `pack_form_constants`).
+  - Real `PMG` auto-derivation (coarse `FunctionSpace`s, `ufl.replace` coarse forms, Basix `entity_dofs` coarse BC projection, `"rigid_body"` / `"constant"` near-nullspace construction, and Basix prolongation/restriction kernel generation).
+  - Full pure-Python `cufc` pipeline (`analyze_form` → IR lowering → `qdata_split` when `cache_jacobian_data=True` → `LaunchPlan` selection with default SM limits → CUDA C++ source generation) for every operator kernel (`action`, `residual`, `diagonal`, `block_diagonal` + `BlockJacobiPC` inversion, `CompiledVector`, `CompiledScalar`).
+  - Control-flow & state-update validation across loops (`update_constants`, `update_coefficients`, `update_bcs`, `mark_coefficients_dirty`, `sync_to_device`/`sync_to_host`, `DryRunVec`/`DryRunBuffer` sizes, idempotent `.close()`).
+  - GPU-only low-level factories (`mat_shell()`, `block_mat_shell()`) and raw PETSc escape hatches (`.ksp`, `.snes`, `.ts`, `get_fieldsplit_is()`) fail fast with a clear `RuntimeError`.
+- **Not validated (requires a real HPC GPU environment):**
+  - NVRTC / `ptxas` compilation errors, exact hardware register counts, local-memory spills, and occupancy.
+  - GPU VRAM capacity, multi-GPU device mismatches, and CUDA stream/race correctness.
+  - Numerical PDE convergence, conditioning, accuracy, or PETSc runtime option validity (no solves are performed; `DryRunVec.min()`/`.max()` return `(0, 0.0)` and `CompiledScalar.evaluate()` returns `0.0`).
+  - Runtime bodies of `TransientProblem` hooks (`pre_step`, `post_step`, `monitor`) and `NonlinearProblem.set_update()` (validated as callable/`None`, stored, not invoked).
+  - ADIOS2 / `VTXWriter` I/O when the TestPyPI wheel ships with `has_adios2 == False` (use `--save-every 0` in examples).
+
