@@ -93,13 +93,16 @@ Reports:
 
 ---
 
-## 3. CEED Bake-Off Benchmarks (`benchmarks/ceed_bp.py`)
+## 3. Benchmarks (`benchmarks/`)
 
-[benchmarks/ceed_bp.py](../benchmarks/ceed_bp.py) implements standard CEED Bake-Off Problems (`BP1`–`BP6`: scalar/vector mass and diffusion across polynomial degrees on 3D hexes) reporting GDOFs/s, bandwidth efficiency, register usage, and spill counts:
-
-```bash
-uv run python benchmarks/ceed_bp.py
-```
+- **[benchmarks/ceed_bp.py](../benchmarks/ceed_bp.py)**: Standard CEED Bake-Off Problems (`BP1`–`BP6`: scalar/vector mass and diffusion across polynomial degrees on 3D hexes) reporting GDOFs/s, bandwidth efficiency, register usage, and spill counts:
+  ```bash
+  uv run python benchmarks/ceed_bp.py
+  ```
+- **[benchmarks/pmg_elasticity_scaling.py](../benchmarks/pmg_elasticity_scaling.py)**: Canonical MPI-capable 3D cantilevered linear elasticity strong-scaling benchmark (`PMultigrid` `[Q1, Qp]` + `PCGAMG` or `BlockJacobiPC`, `cg`/`fcg`/`fgmres`) with optional post-solve `--split`, `--kernel-stats`, and `--json` export:
+  ```bash
+  mpirun -n 4 python benchmarks/pmg_elasticity_scaling.py --n 32 --degree 3 --split --kernel-stats
+  ```
 
 ---
 
