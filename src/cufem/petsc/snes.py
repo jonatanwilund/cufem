@@ -108,9 +108,7 @@ class SNESProblem:
 
         # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
         self._halo: HaloExchange | None = (
-            HaloExchange(mesh, self.comm, stream=self._stream)
-            if comm_size(self.comm) > 1
-            else None
+            HaloExchange(mesh, self.comm, stream=self._stream) if comm_size(self.comm) > 1 else None
         )
         self._use_overlap: bool = (
             self._halo is not None
@@ -316,9 +314,7 @@ class SNESProblem:
         self._bc_res_kernel = compile_snes_bc_residual_kernel(
             self.comm, mesh.device_id, scalar_type
         )
-        self._bc_state = _BCResidualState(
-            mesh, self._stream, self._bc_res_kernel, g_bc=g_bc
-        )
+        self._bc_state = _BCResidualState(mesh, self._stream, self._bc_res_kernel, g_bc=g_bc)
 
         # Build PETSc Jacobian MATPYTHON (VECCUDA)
         n_owned = mesh.num_owned_total_dofs
@@ -552,9 +548,7 @@ class SNESProblem:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``key``."""
         orig_idx, _ = self._resolve_coeff_key(key)
         if orig_idx not in self._orig_coeff_bufs:
-            raise KeyError(
-                f"Coefficient {key!r} was not registered in `coeff_arrays` at init."
-            )
+            raise KeyError(f"Coefficient {key!r} was not registered in `coeff_arrays` at init.")
         return self._orig_coeff_bufs[orig_idx]
 
     def update_coefficient(
@@ -752,9 +746,7 @@ class SNESProblem:
         validate_cuda_vec(y_vec)
         if self._qdata_dirty:
             self._refresh_qdata()
-        st_loc = (
-            {self._jac_state_idx: self._u_jac_vec} if self._jac_state_idx is not None else None
-        )
+        st_loc = {self._jac_state_idx: self._u_jac_vec} if self._jac_state_idx is not None else None
         launch_bound_op(
             self._stream,
             y_vec,

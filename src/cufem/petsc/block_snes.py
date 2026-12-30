@@ -95,8 +95,7 @@ class BlockSNESProblem:
                 "residual_forms, states, and meshes must be non-empty sequences of equal length."
             )
         if jacobian_forms is not None and (
-            len(jacobian_forms) != n_blocks
-            or any(len(row) != n_blocks for row in jacobian_forms)
+            len(jacobian_forms) != n_blocks or any(len(row) != n_blocks for row in jacobian_forms)
         ):
             raise ValueError(f"Expected {n_blocks}x{n_blocks} jacobian_forms matrix.")
         if g_bc is not None and len(g_bc) != n_blocks:
@@ -137,9 +136,7 @@ class BlockSNESProblem:
             rf_i = self.residual_forms[i]
             dev_i = self.meshes[i].device_id
 
-            def _compile_r(
-                rf: ufl.Form = rf_i, dev: int = dev_i
-            ) -> MatrixFreeOperator:
+            def _compile_r(rf: ufl.Form = rf_i, dev: int = dev_i) -> MatrixFreeOperator:
                 return compile_form(
                     rf,
                     mode="residual",
@@ -167,6 +164,7 @@ class BlockSNESProblem:
                     continue
                 assert raw_j is not None
                 j_act_form, dx_coeff = prepare_action_form(raw_j)
+
                 def _compile_j(
                     jf: ufl.Form = j_act_form,
                     dc: Any = dx_coeff,
@@ -189,6 +187,7 @@ class BlockSNESProblem:
                 if i == j:
                     args = raw_j.arguments()
                     if len(args) == 2 and args[0].ufl_element() == args[1].ufl_element():
+
                         def _compile_d(
                             dj: ufl.Form = raw_j, dev: int = dev_i
                         ) -> MatrixFreeOperator:
@@ -570,9 +569,7 @@ class BlockSNESProblem:
             for i in range(self.n_blocks):
                 bound = self._get_bound_res(i)
                 oid = id(self.residual_ops[i])
-                cptrs = (
-                    {red_idx: state_ptrs[k] for k, red_idx in self._op_state_slots[oid]} or None
-                )
+                cptrs = {red_idx: state_ptrs[k] for k, red_idx in self._op_state_slots[oid]} or None
                 halo_i = self._halos[i]
                 if halo_i is not None:
                     y_loc = halo_i.y_local

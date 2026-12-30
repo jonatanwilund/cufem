@@ -83,8 +83,10 @@ def build_problem(
     arc_facets = mesh.locate_entities_boundary(
         msh,
         fdim,
-        lambda p: np.isclose(p[0] ** 2 + p[1] ** 2, 1.0, atol=1e-6)
-        | np.isclose(p[0] ** 2 + p[1] ** 2, 4.0, atol=1e-6),
+        lambda p: (
+            np.isclose(p[0] ** 2 + p[1] ** 2, 1.0, atol=1e-6)
+            | np.isclose(p[0] ** 2 + p[1] ** 2, 4.0, atol=1e-6)
+        ),
     )
     arc_dofs = fem.locate_dofs_topological(V, fdim, arc_facets)
     u_D = fem.Function(V)
@@ -210,9 +212,7 @@ def run(
     if backend not in ("cufem", "dolfinx", "both"):
         raise ValueError(f"Invalid backend={backend!r}; choose 'cufem', 'dolfinx', or 'both'.")
 
-    problem = build_problem(
-        n=n, degree=degree, cell_type=cell_type, discontinuous=discontinuous
-    )
+    problem = build_problem(n=n, degree=degree, cell_type=cell_type, discontinuous=discontinuous)
     comm = problem["msh"].comm
 
     cufem_info: dict[str, Any] | None = None

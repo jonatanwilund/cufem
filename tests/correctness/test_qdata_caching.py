@@ -36,11 +36,7 @@ def _make_mesh_and_dofmap(
         gdim = 3
 
     el_s = basix.ufl.element("Lagrange", cell_name, degree)
-    el = (
-        el_s
-        if block_size == 1
-        else basix.ufl.blocked_element(el_s, shape=(block_size,))
-    )
+    el = el_s if block_size == 1 else basix.ufl.blocked_element(el_s, shape=(block_size,))
     dom = ufl.Mesh(basix.ufl.element("Lagrange", cell_name, 1, shape=(gdim,)))
     V = ufl.FunctionSpace(dom, el)
     dofmap, dof_coords = _build_element_dofmap(coords, cells, el_s.basix_element)
@@ -59,15 +55,13 @@ def _make_mesh_and_dofmap(
         ("hexahedron", 2),
     ],
 )
-def test_qdata_caching_matches_direct_across_elements(
-    cell_name: str, degree: int) -> None:
+def test_qdata_caching_matches_direct_across_elements(cell_name: str, degree: int) -> None:
     """cache_jacobian_data=True matches False to ~1e-12 with 0 B register spills."""
     coords, cells, dofmap, dof_coords, V = _make_mesh_and_dofmap(cell_name, degree)
     u = ufl.Coefficient(V)
     v = ufl.TestFunction(V)
     F = (
-        ufl.exp(0.25 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
-        + (u + 0.3 * u * u * u) * v
+        ufl.exp(0.25 * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) + (u + 0.3 * u * u * u) * v
     ) * ufl.dx(metadata={"quadrature_degree": 2 * degree})
 
     jac_action, dx_c = prepare_jacobian_action_form(F, u)
@@ -176,10 +170,9 @@ def test_snes_qdata_caching_and_dirty_invalidation() -> None:
     kappa = ufl.Coefficient(V)
     alpha = ufl.Constant(V.ufl_domain())
     v = ufl.TestFunction(V)
-    F = (
-        kappa * ufl.exp(0.2 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
-        + alpha * u * v
-    ) * ufl.dx(metadata={"quadrature_degree": 4})
+    F = (kappa * ufl.exp(0.2 * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx(
+        metadata={"quadrature_degree": 4}
+    )
 
     n_dofs = dof_coords.shape[0]
     rng = np.random.default_rng(99)
@@ -269,8 +262,7 @@ def test_ts_qdata_caching_shift_and_bdf_history() -> None:
     v = ufl.TestFunction(V)
     # Nonlinear mass & diffusion so both u and udot enter qdata
     F = (
-        (1.0 + 0.3 * u * u) * udot * v
-        + ufl.exp(0.2 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
+        (1.0 + 0.3 * u * u) * udot * v + ufl.exp(0.2 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
     ) * ufl.dx(metadata={"quadrature_degree": 4})
 
     n_dofs = dof_coords.shape[0]
@@ -459,8 +451,7 @@ def test_qdata_caching_float32(cell_name: str, degree: int) -> None:
     u = ufl.Coefficient(V)
     v = ufl.TestFunction(V)
     F = (
-        ufl.exp(0.25 * u) * ufl.inner(ufl.grad(u), ufl.grad(v))
-        + (u + 0.3 * u * u * u) * v
+        ufl.exp(0.25 * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) + (u + 0.3 * u * u * u) * v
     ) * ufl.dx(metadata={"quadrature_degree": 2 * degree})
     jac_action, dx_c = prepare_jacobian_action_form(F, u)
     opts = CompileOptions()
@@ -559,8 +550,7 @@ def test_qdata_caching_cross_space_dg0_coeff() -> None:
     eps = ufl.Coefficient(V_dg0)
     v = ufl.TestFunction(V)
     F = (
-        (eps + ufl.exp(0.2 * u)) * ufl.inner(ufl.grad(u), ufl.grad(v))
-        + (u + 0.3 * u * u * u) * v
+        (eps + ufl.exp(0.2 * u)) * ufl.inner(ufl.grad(u), ufl.grad(v)) + (u + 0.3 * u * u * u) * v
     ) * ufl.dx(metadata={"quadrature_degree": 4})
     jac_action, dx_c = prepare_jacobian_action_form(F, u)
     opts = CompileOptions()

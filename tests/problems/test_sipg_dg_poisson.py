@@ -73,8 +73,7 @@ def test_problem_2d_sipg_dg_poisson_mms(
 
     def u_exact_np(pts: np.ndarray) -> np.ndarray:
         return (
-            np.sin(np.pi * pts[:, 0]) * np.sin(np.pi * pts[:, 1])
-            + 0.3 * pts[:, 0] ** 2 * pts[:, 1]
+            np.sin(np.pi * pts[:, 0]) * np.sin(np.pi * pts[:, 1]) + 0.3 * pts[:, 0] ** 2 * pts[:, 1]
         )
 
     opts = CompileOptions()

@@ -288,6 +288,7 @@ def test_reciprocal_cse_and_constant_divisor_folding() -> None:
 
     # 5. Numerical parity for a / b, -1 / b, and constant divisor
     vals = {a: 7.5, b: 3.25, c: -4.2}
+
     def _eval(nid: int) -> float:
         nd = g.node(nid)
         if nd.op == OpKind.LITERAL:

@@ -485,9 +485,7 @@ class MeshGPU:
         self._cell_subdomains[int(tag)] = (int(arr.size), buf)
         self.stream.sync()
 
-    def set_cell_subdomains(
-        self, subdomains: Mapping[int, npt.NDArray[np.integer[Any]]]
-    ) -> None:
+    def set_cell_subdomains(self, subdomains: Mapping[int, npt.NDArray[np.integer[Any]]]) -> None:
         """Register multiple tagged cell subdomains at once."""
         for tag, cells in subdomains.items():
             self.set_cell_subdomain(int(tag), cells)
@@ -502,9 +500,7 @@ class MeshGPU:
             )
         return self._cell_subdomains[key]
 
-    def set_exterior_facet_subdomain(
-        self, tag: int, facets: npt.NDArray[np.integer[Any]]
-    ) -> None:
+    def set_exterior_facet_subdomain(self, tag: int, facets: npt.NDArray[np.integer[Any]]) -> None:
         """Register exterior facets of shape ``(N, 2)`` ``(cell, local_facet)`` for ``ds(tag)``."""
         arr = np.ascontiguousarray(facets, dtype=np.int32)
         if arr.size == 0:
@@ -538,9 +534,7 @@ class MeshGPU:
             )
         return self._exterior_facet_subdomains[key]
 
-    def set_interior_facet_subdomain(
-        self, tag: int, facets: npt.NDArray[np.integer[Any]]
-    ) -> None:
+    def set_interior_facet_subdomain(self, tag: int, facets: npt.NDArray[np.integer[Any]]) -> None:
         """Register interior facets of shape ``(N, 4)`` for ``dS(tag)``."""
         arr = np.ascontiguousarray(facets, dtype=np.int32)
         if arr.size == 0:
@@ -597,9 +591,7 @@ class MeshGPU:
         self.stream.sync()
         return buf
 
-    def get_interior_facet_qmap(
-        self, facet_coord_table: Any, *, tag: int | None = None
-    ) -> Any:
+    def get_interior_facet_qmap(self, facet_coord_table: Any, *, tag: int | None = None) -> Any:
         """Return (and cache) GPU ``q_map_minus`` aligning '-' qpoints to '+' physical points."""
         n_qf = int(facet_coord_table.values.shape[1])
         if tag is not None:
@@ -683,9 +675,7 @@ class MeshGPU:
             bnd_sc_dofs = np.empty(0, dtype=np.int32)
             bnd_owned_sc_dofs = bnd_sc_dofs
             d_bnd = None
-        d_int = (
-            to_device(int_cells, device=self.device, stream=self.stream) if n_int > 0 else None
-        )
+        d_int = to_device(int_cells, device=self.device, stream=self.stream) if n_int > 0 else None
         self._overlap_split = (n_int, d_int, n_bnd, d_bnd, bnd_sc_dofs, bnd_owned_sc_dofs)
         return self._overlap_split
 

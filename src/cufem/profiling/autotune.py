@@ -391,9 +391,7 @@ def autotune_form(
         )
 
     search_space = (
-        configs
-        if configs is not None
-        else _generate_candidate_configs(ir, dev_info, stype)
+        configs if configs is not None else _generate_candidate_configs(ir, dev_info, stype)
     )
 
     trials: list[TuneTrial] = []
@@ -456,8 +454,7 @@ def autotune_form(
             r
             for r in valid_runs
             if all(
-                not sub.compiled.stats.has_register_spills
-                for sub in (r[1], *r[1].extra_operators)
+                not sub.compiled.stats.has_register_spills for sub in (r[1], *r[1].extra_operators)
             )
         ]
         if spill_free:

@@ -53,8 +53,10 @@ This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-residen
 
 1. **Lint & format**:
    ```bash
+   uv run ruff format --check src tests benchmarks examples
    uv run ruff check src tests benchmarks examples
    ```
+   - Run `uv run ruff format src tests benchmarks examples` to auto-format.
 2. **Static type checking** (`disallow_untyped_defs = true`):
    ```bash
    uv run mypy src

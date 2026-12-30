@@ -125,7 +125,8 @@ def test_matshell_materialize_multadd_and_diagonal() -> None:
 @pytest.mark.gpu
 @pytest.mark.petsc
 @pytest.mark.parametrize("pc_mode", ["jacobi", "chebyshev_jacobi"])
-def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(pc_mode: str,
+def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
+    pc_mode: str,
 ) -> None:
     coords, coord_dm = _unit_cube_tets(3, 3, 3)
     ct = basix.CellType.tetrahedron
@@ -535,9 +536,7 @@ def test_compact_bc_helpers_and_refresh() -> None:
     u_v, v_v = ufl.TrialFunction(V_v), ufl.TestFunction(V_v)
     a_v = (ufl.inner(ufl.grad(u_v), ufl.grad(v_v)) + u_v[0] * v_v[1] + ufl.inner(u_v, v_v)) * ufl.dx
     with (
-        MeshGPU(
-            coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=bc_left
-        ) as mesh_v,
+        MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=bc_left) as mesh_v,
         MatShell(a_v, mesh_v, compile_options=opts, warn_on_spills=False) as shell_v,
     ):
         bj = BlockJacobiPC(a_v, mesh_v, compile_options=opts, warn_on_spills=False)
@@ -671,9 +670,7 @@ def test_mesh_gpu_set_bcs_bounds_validation() -> None:
     n_tot = n_sc * bs
     valid_bcs = np.array([0, 2, n_tot - 1], dtype=np.int32)
 
-    with MeshGPU(
-        coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=valid_bcs
-    ) as mesh:
+    with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=valid_bcs) as mesh:
         for bad_bcs in (
             np.array([-1], dtype=np.int32),
             np.array([n_tot], dtype=np.int32),
@@ -804,9 +801,7 @@ def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
                 vec.destroy()
     assert mesh_s._closed
 
-    F_ts = (
-        udot * v + kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v
-    ) * ufl.dx
+    F_ts = (udot * v + kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
     P_ts = (
         shift_c * ut * v + kappa * ufl.inner(ufl.grad(ut), ufl.grad(v)) + alpha * ut * v
     ) * ufl.dx

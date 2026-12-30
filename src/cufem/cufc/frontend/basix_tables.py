@@ -120,8 +120,7 @@ def build_quadrature_rule(
     norm_rule = rule_name.lower()
     if norm_rule not in _QUADRATURE_TYPE_MAP:
         raise ValueError(
-            f"Unsupported quadrature rule {rule_name!r}. "
-            f"Supported: {sorted(_QUADRATURE_TYPE_MAP)}."
+            f"Unsupported quadrature rule {rule_name!r}. Supported: {sorted(_QUADRATURE_TYPE_MAP)}."
         )
     qtype = _QUADRATURE_TYPE_MAP[norm_rule]
 
@@ -390,9 +389,7 @@ def build_facet_quadrature_rule(
     geom = np.asarray(basix.geometry(cell_type), dtype=np.float64)
     ftop = basix.topology(cell_type)[tdim - 1]
     fjac = _clamp_zeros(np.asarray(basix.cell.facet_jacobians(cell_type), dtype=np.float64))
-    fnorm = _clamp_zeros(
-        np.asarray(basix.cell.facet_outward_normals(cell_type), dtype=np.float64)
-    )
+    fnorm = _clamp_zeros(np.asarray(basix.cell.facet_outward_normals(cell_type), dtype=np.float64))
     n_facets = len(ftop)
     n_qf = f_quad.num_points
 

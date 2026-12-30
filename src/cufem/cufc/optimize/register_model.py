@@ -208,10 +208,7 @@ def schedule_graph(
             and nid not in root_set
             and span > 1
             and graph.node(nid).op in _CHEAP_REMATERIALIZE_OPS
-            and all(
-                graph.node(c).is_terminal or c in rematerialized
-                for c in graph.node(nid).args
-            )
+            and all(graph.node(c).is_terminal or c in rematerialized for c in graph.node(nid).args)
         ]
         if not candidates:
             break

@@ -288,9 +288,7 @@ def compute_l2_h1_errors(
         grad_ref = np.einsum("sqi,cib->cqbs", tab_p.derivatives, u_cell)
         grad_uh = np.einsum("cqsr,cqbs->cqbr", K, grad_ref)
         grad_ue = grad_exact_fn(pts_flat).reshape(n_cells, n_q, block_size, gdim)
-        h1_semi = float(
-            np.sqrt(np.sum(w_det * np.sum((grad_uh - grad_ue) ** 2, axis=(-1, -2))))
-        )
+        h1_semi = float(np.sqrt(np.sum(w_det * np.sum((grad_uh - grad_ue) ** 2, axis=(-1, -2)))))
     return float(np.sqrt(l2_sq)), h1_semi
 
 
@@ -350,6 +348,5 @@ def assert_zero_spills(*ops: MatrixFreeOperator | None) -> None:
 def convergence_rates(hs: list[float], errs: list[float]) -> list[float]:
     """Compute pairwise convergence orders log(e_i / e_{i+1}) / log(h_i / h_{i+1})."""
     return [
-        float(np.log(errs[i] / errs[i + 1]) / np.log(hs[i] / hs[i + 1]))
-        for i in range(len(hs) - 1)
+        float(np.log(errs[i] / errs[i + 1]) / np.log(hs[i] / hs[i + 1])) for i in range(len(hs) - 1)
     ]

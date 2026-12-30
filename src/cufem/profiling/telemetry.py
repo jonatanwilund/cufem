@@ -127,9 +127,7 @@ def benchmark_operator(
             for ce in sub.ir.coeff_evals:
                 if not ce.is_action_coeff and ce.coeff_index not in c_bufs:
                     n_vals = max(mesh.total_dofs, mesh.num_cells * ce.num_components)
-                    cb = to_device(
-                        np.ones(n_vals, dtype=op.dtype), device=dev, stream=stream
-                    )
+                    cb = to_device(np.ones(n_vals, dtype=op.dtype), device=dev, stream=stream)
                     c_bufs[ce.coeff_index] = cb
                     owned.append(cb)
 

@@ -86,11 +86,7 @@ def apply_owned_bc_identity(
     add: bool = False,
 ) -> None:
     """Apply ``y[bc] = x[bc]`` (or ``+=``) on owned Dirichlet BC DOFs."""
-    if (
-        mesh.d_bc_mask is None
-        or mesh.d_owned_bc_indices is None
-        or mesh.num_owned_bc_dofs == 0
-    ):
+    if mesh.d_bc_mask is None or mesh.d_owned_bc_indices is None or mesh.num_owned_bc_dofs == 0:
         return
     n = mesh.num_owned_bc_dofs
     ker = op._get_bc_helper("add" if add else "set")
@@ -106,11 +102,7 @@ def apply_owned_bc_diagonal(
     stream: Any,
 ) -> None:
     """Set ``d[bc] = 1`` on owned Dirichlet BC DOFs."""
-    if (
-        mesh.d_bc_mask is None
-        or mesh.d_owned_bc_indices is None
-        or mesh.num_owned_bc_dofs == 0
-    ):
+    if mesh.d_bc_mask is None or mesh.d_owned_bc_indices is None or mesh.num_owned_bc_dofs == 0:
         return
     n = mesh.num_owned_bc_dofs
     ker = op._get_bc_helper("diagonal")
@@ -158,13 +150,9 @@ def extract_bc_for_lift(
     if mesh.d_bc_mask is not None and g_source is not None and n > 0:
         if is_petsc:
             with petsc_vec_buffer(g_source, "r") as d_g:
-                extract_kernel.launch(
-                    stream, grid, 256, np.int32(n), mesh.d_bc_mask, d_g, d_g_bc
-                )
+                extract_kernel.launch(stream, grid, 256, np.int32(n), mesh.d_bc_mask, d_g, d_g_bc)
         else:
-            extract_kernel.launch(
-                stream, grid, 256, np.int32(n), mesh.d_bc_mask, g_source, d_g_bc
-            )
+            extract_kernel.launch(stream, grid, 256, np.int32(n), mesh.d_bc_mask, g_source, d_g_bc)
     else:
         d_g_bc.fill(0, stream=stream)
     return d_g_bc, d_g_bc, [], [d_g_bc]

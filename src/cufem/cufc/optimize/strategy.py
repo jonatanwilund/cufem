@@ -76,12 +76,8 @@ def _estimate_occupancy(
     device_info: DeviceInfo | None,
 ) -> float:
     """Analytical hardware SM occupancy estimate (0.0 .. 1.0) using register granules."""
-    max_threads_sm = (
-        device_info.max_threads_per_multiprocessor if device_info is not None else 1536
-    )
-    max_regs_sm = (
-        device_info.max_registers_per_multiprocessor if device_info is not None else 65536
-    )
+    max_threads_sm = device_info.max_threads_per_multiprocessor if device_info is not None else 1536
+    max_regs_sm = device_info.max_registers_per_multiprocessor if device_info is not None else 65536
     max_regs_blk = device_info.max_registers_per_block if device_info is not None else 65536
     max_smem_sm = (
         device_info.max_shared_memory_per_multiprocessor if device_info is not None else 65536
@@ -99,9 +95,7 @@ def _estimate_occupancy(
     max_by_threads = max_threads_sm // max(1, threads_per_block)
     max_by_regs = max_regs_sm // max(1, regs_per_block)
     max_by_smem = (
-        max_smem_sm // shared_bytes_per_block
-        if shared_bytes_per_block > 0
-        else max_by_threads
+        max_smem_sm // shared_bytes_per_block if shared_bytes_per_block > 0 else max_by_threads
     )
     active_blocks = min(16, max_by_threads, max_by_regs, max_by_smem)
     return (active_blocks * threads_per_block) / max(1, max_threads_sm)
@@ -245,25 +239,19 @@ def _score_direct_strategies(
     # Candidate A: ONE_THREAD_PER_CELL (100% active warp lanes, zero/tiny shared memory)
     is_block_diag = kernel_ir.mode == "block_diagonal"
     geom_regs = (
-        (gdim * gdim + 1 if kernel_ir.geometry.is_affine else n_coord * gdim)
-        if needs_coords
-        else 0
+        (gdim * gdim + 1 if kernel_ir.geometry.is_affine else n_coord * gdim) if needs_coords else 0
     )
     coeff_regs = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
     y_acc_regs = 0 if is_qdata_setup else (1 if is_scalar else (n_dofs * out_bs))
     bdiag_regs = n_outputs if is_block_diag else 0
     unroll_regs = (n_dofs * gdim) if (not is_no_test and n_dofs >= 12) else 0
-    est_regs_1tpc = (
-        16
-        + rps
-        * (
-            geom_regs
-            + coeff_regs
-            + y_acc_regs
-            + bdiag_regs
-            + unroll_regs
-            + dag_sched_1tpc.peak_live_scalars
-        )
+    est_regs_1tpc = 16 + rps * (
+        geom_regs
+        + coeff_regs
+        + y_acc_regs
+        + bdiag_regs
+        + unroll_regs
+        + dag_sched_1tpc.peak_live_scalars
     )
     occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, smem_1tpc, device_info)
     score_1tpc = _saturating_occupancy(occ_1tpc) * _spill_penalty(est_regs_1tpc)
@@ -281,10 +269,7 @@ def _score_direct_strategies(
     eta_lanes = 0.7 * eta_q + 0.3 * eta_d
     coop_overhead = 0.45
     score_coop = (
-        _saturating_occupancy(occ_coop)
-        * eta_lanes
-        * coop_overhead
-        * _spill_penalty(est_regs_coop)
+        _saturating_occupancy(occ_coop) * eta_lanes * coop_overhead * _spill_penalty(est_regs_coop)
     )
 
     return cand_1tpc, score_1tpc, cand_subwarp, score_coop, cand_block
@@ -358,9 +343,8 @@ def _build_and_score_sumfact_candidate(
         )
         baseline_regs = 20
     else:
-        use_zsweep = (
-            strategy_override == ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
-            or (strategy_override is None and m1 > 3)
+        use_zsweep = strategy_override == ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT or (
+            strategy_override is None and m1 > 3
         )
         if use_zsweep:
             strategy = ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
@@ -414,14 +398,10 @@ def _build_and_score_sumfact_candidate(
         )
         n_adj_barriers = 1 + 2 * n_diag_groups
     else:
-        n_adj_batches = (
-            len(kernel_ir.diagonal_terms) if is_diag else math.ceil(out_bs / batch_size)
-        )
+        n_adj_batches = len(kernel_ir.diagonal_terms) if is_diag else math.ceil(out_bs / batch_size)
         n_adj_barriers = 3 * n_adj_batches
     n_barriers = (
-        (1 if (needs_coords and n_fwd_batches == 0) else 0)
-        + 3 * n_fwd_batches
-        + n_adj_barriers
+        (1 if (needs_coords and n_fwd_batches == 0) else 0) + 3 * n_fwd_batches + n_adj_barriers
     )
     barrier_eff = 1.0 / (1.0 + 0.06 * n_barriers)
     score_sf = (

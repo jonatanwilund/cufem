@@ -36,9 +36,7 @@ class _ConstantTable:
         self._cc = _import_cuda_core()
         self._values: dict[ufl.Constant, npt.NDArray[Any]] = {}
         # Each entry: (op_constants_tuple, host_arr, host_buf, gpu_buf)
-        self._entries: dict[
-            int, tuple[tuple[ufl.Constant, ...], npt.NDArray[Any], Any, Any]
-        ] = {}
+        self._entries: dict[int, tuple[tuple[ufl.Constant, ...], npt.NDArray[Any], Any, Any]] = {}
         # Reverse index: ufl.Constant -> list of (entry_key, offset, size)
         self._slots: dict[ufl.Constant, list[tuple[int, int, int]]] = {}
 

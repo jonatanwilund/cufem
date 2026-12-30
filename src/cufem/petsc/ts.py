@@ -143,9 +143,7 @@ class TSProblem:
 
         # Build MPI halo exchange helper only when comm.size > 1 (zero serial overhead)
         self._halo: HaloExchange | None = (
-            HaloExchange(mesh, self.comm, stream=self._stream)
-            if comm_size(self.comm) > 1
-            else None
+            HaloExchange(mesh, self.comm, stream=self._stream) if comm_size(self.comm) > 1 else None
         )
         self._use_overlap: bool = (
             self._halo is not None
@@ -505,9 +503,7 @@ class TSProblem:
         # Isolated per-instance PETSc options prefix for BDF order & TSAdapt type
         self._owns_prefix = options_prefix is None
         self._options_prefix = (
-            options_prefix
-            if options_prefix is not None
-            else f"cufc_ts_{next(_TS_PREFIX_COUNTER)}_"
+            options_prefix if options_prefix is not None else f"cufc_ts_{next(_TS_PREFIX_COUNTER)}_"
         )
         self._ts.setOptionsPrefix(self._options_prefix)
         self._set_option_keys: list[str] = []
@@ -535,9 +531,7 @@ class TSProblem:
         self._ifunc_flops = operator_total_flops(self.ifunction_op, mesh)
         self._ijac_flops = operator_total_flops(self.ijac_action_op, mesh)
         self._idiag_flops = operator_total_flops(self.ijac_diag_op, mesh)
-        self._rhs_flops = (
-            operator_total_flops(self.rhs_op, mesh) if self.rhs_op is not None else 0
-        )
+        self._rhs_flops = operator_total_flops(self.rhs_op, mesh) if self.rhs_op is not None else 0
 
         self._cc = _import_cuda_core()
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
@@ -722,9 +716,7 @@ class TSProblem:
 
     def _get_bound_ifunc(self) -> BoundOperator:
         if self._bound_ifunc is None:
-            dyn = tuple(
-                i for i in (self._ifunc_u_idx, self._ifunc_udot_idx) if i is not None
-            )
+            dyn = tuple(i for i in (self._ifunc_u_idx, self._ifunc_udot_idx) if i is not None)
             self._bound_ifunc = self.ifunction_op.bind(
                 self.mesh,
                 coeff_buffers=self._ifunc_coeff_bufs,
@@ -751,9 +743,7 @@ class TSProblem:
 
     def _get_bound_idiag(self) -> BoundOperator:
         if self._bound_idiag is None:
-            dyn = tuple(
-                i for i in (self._idiag_u_idx, self._idiag_udot_idx) if i is not None
-            )
+            dyn = tuple(i for i in (self._idiag_u_idx, self._idiag_udot_idx) if i is not None)
             self._bound_idiag = self.ijac_diag_op.bind(
                 self.mesh,
                 coeff_buffers=self._idiag_coeff_bufs,
@@ -810,9 +800,7 @@ class TSProblem:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``key``."""
         c_obj = self._resolve_coeff_key(key)
         if c_obj not in self._coeff_bufs_by_obj:
-            raise KeyError(
-                f"Coefficient {key!r} was not registered in `coeff_arrays` at init."
-            )
+            raise KeyError(f"Coefficient {key!r} was not registered in `coeff_arrays` at init.")
         return self._coeff_bufs_by_obj[c_obj]
 
     def update_coefficient(self, key: int | ufl.Coefficient, arr: npt.NDArray[Any]) -> None:
@@ -940,11 +928,7 @@ class TSProblem:
         PETSc.Log.logFlops(self._rhs_flops)
 
     def _refresh_qdata(self) -> None:
-        targets = (
-            self._get_bound_ijac_overlap()
-            if self._use_overlap
-            else (self._get_bound_ijac(),)
-        )
+        targets = self._get_bound_ijac_overlap() if self._use_overlap else (self._get_bound_ijac(),)
         if not any(b.has_qdata for b in targets):
             self._qdata_dirty = False
             return
@@ -1014,9 +998,7 @@ class TSProblem:
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
 
-    def _state_local_vecs(
-        self, u_idx: int | None, udot_idx: int | None
-    ) -> dict[int, Any] | None:
+    def _state_local_vecs(self, u_idx: int | None, udot_idx: int | None) -> dict[int, Any] | None:
         st_loc: dict[int, Any] = {}
         if u_idx is not None:
             st_loc[u_idx] = self._u_jac_vec

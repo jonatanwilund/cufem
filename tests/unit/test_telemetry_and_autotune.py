@@ -33,9 +33,7 @@ def test_nvtx_range_noop_or_active() -> None:
 def test_benchmark_operator_telemetry_and_json(tmp_path: Path) -> None:
     coords, coord_dm = _unit_cube_hexes(3, 3, 3, distort=True)
     ct = basix.CellType.hexahedron
-    be = basix.create_tp_element(
-        basix.ElementFamily.P, ct, 3, basix.LagrangeVariant.gll_warped
-    )
+    be = basix.create_tp_element(basix.ElementFamily.P, ct, 3, basix.LagrangeVariant.gll_warped)
     dofmap, dof_coords = _build_element_dofmap(coords, coord_dm, be, coord_degree=1)
     n_dofs = dof_coords.shape[0]
 
@@ -70,9 +68,7 @@ def test_benchmark_operator_telemetry_and_json(tmp_path: Path) -> None:
 def test_autotune_form_searches_caches_and_preserves_numerics(tmp_path: Path) -> None:
     coords, coord_dm = _unit_cube_hexes(3, 3, 3, distort=True)
     ct = basix.CellType.hexahedron
-    be = basix.create_tp_element(
-        basix.ElementFamily.P, ct, 2, basix.LagrangeVariant.gll_warped
-    )
+    be = basix.create_tp_element(basix.ElementFamily.P, ct, 2, basix.LagrangeVariant.gll_warped)
     dofmap, dof_coords = _build_element_dofmap(coords, coord_dm, be, coord_degree=1)
     n_dofs = dof_coords.shape[0]
 

@@ -89,10 +89,12 @@ def build_problem(
     all_bfacets = mesh.locate_entities_boundary(
         msh,
         fdim,
-        lambda p: np.isclose(p[0], 0.0)
-        | np.isclose(p[0], 1.0)
-        | np.isclose(p[1], 0.0)
-        | np.isclose(p[1], 1.0),
+        lambda p: (
+            np.isclose(p[0], 0.0)
+            | np.isclose(p[0], 1.0)
+            | np.isclose(p[1], 0.0)
+            | np.isclose(p[1], 1.0)
+        ),
     )
     bc_dofs = fem.locate_dofs_topological(V, fdim, all_bfacets)
     u_D = fem.Function(V)
@@ -261,9 +263,7 @@ def run(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="2D SUPG convection-diffusion (cufem vs. DOLFINx)"
-    )
+    parser = argparse.ArgumentParser(description="2D SUPG convection-diffusion (cufem vs. DOLFINx)")
     parser.add_argument("--n", type=int, default=32, help="Mesh subdivisions per axis")
     parser.add_argument(
         "--degree",

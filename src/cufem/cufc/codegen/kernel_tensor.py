@@ -175,9 +175,7 @@ def _emit_tp_geometry_at_qpoint(
             )
             lines.append(f"{indent}        sy_b = fma(c_coord_B[qy * {pc} + ay], xr, sy_b);")
             if geom.needs_jacobian or geom.needs_jacobian_inv or geom.needs_jacobian_det:
-                lines.append(
-                    f"{indent}        sy_d = fma(c_coord_D[qy * {pc} + ay], xr, sy_d);"
-                )
+                lines.append(f"{indent}        sy_d = fma(c_coord_D[qy * {pc} + ay], xr, sy_d);")
             lines.append(f"{indent}    }}")
             lines.append(f"{indent}    const {ctype} bx = c_coord_B[qx * {pc} + ax];")
             if geom.needs_spatial_coord:
@@ -249,9 +247,7 @@ def _emit_tp_geometry_at_qpoint(
             lines.append(f"{indent}const {ctype} c00 = J_1_1 * J_2_2 - J_1_2 * J_2_1;")
             lines.append(f"{indent}const {ctype} c01 = J_1_2 * J_2_0 - J_1_0 * J_2_2;")
             lines.append(f"{indent}const {ctype} c02 = J_1_0 * J_2_1 - J_1_1 * J_2_0;")
-            lines.append(
-                f"{indent}const {ctype} detJ = J_0_0 * c00 + J_0_1 * c01 + J_0_2 * c02;"
-            )
+            lines.append(f"{indent}const {ctype} detJ = J_0_0 * c00 + J_0_1 * c01 + J_0_2 * c02;")
             if geom.needs_jacobian_inv:
                 lines.append(f"{indent}const {ctype} inv_detJ = {one} / detJ;")
                 lines.append(f"{indent}const {ctype} K_0_0 = c00 * inv_detJ;")
@@ -397,9 +393,7 @@ def _emit_2d_quad_kernel(
     if needs_geom:
         lines.append(f"    {ctype}* s_coords = s_cell;")
         lines.append(f"    const int lin_t = tx * {M} + ty;")
-        lines.append(
-            f"    if (active) for (int a = lin_t; a < {Pc * Pc}; a += {M * M}) {{"
-        )
+        lines.append(f"    if (active) for (int a = lin_t; a < {Pc * Pc}; a += {M * M}) {{")
         src_a = f"{coord_perm_name}[a]" if coord_perm_name else "a"
         lines.append(f"        const int v = coord_dofmap[cell * {Pc * Pc} + {src_a}];")
         for r in range(gdim):
@@ -408,9 +402,7 @@ def _emit_2d_quad_kernel(
 
     # Stage 1 (G) + Stage 2 (B): DG0 direct register loads & batched 2D sum-factorization
     had_pre_stage3_sync = False
-    non_dg0_indices = [
-        idx for idx, cp in enumerate(sf.coeff_plans) if not cp.is_cell_constant
-    ]
+    non_dg0_indices = [idx for idx, cp in enumerate(sf.coeff_plans) if not cp.is_cell_constant]
     last_non_dg0_idx = non_dg0_indices[-1] if non_dg0_indices else -1
     for cp_idx, cp in enumerate(sf.coeff_plans):
         ci = cp.coeff_index
@@ -446,9 +438,7 @@ def _emit_2d_quad_kernel(
         src_idx = f"{perm_tab}[{tp_idx}]" if perm_tab else tp_idx
         for c0 in range(0, bs_c, batch_size):
             b_comps = list(range(c0, min(bs_c, c0 + batch_size)))
-            is_last_fwd_batch = (
-                cp_idx == last_non_dg0_idx and (c0 + batch_size >= bs_c)
-            )
+            is_last_fwd_batch = cp_idx == last_non_dg0_idx and (c0 + batch_size >= bs_c)
 
             # Gather batch into s_w0 with a single fused coeff_dofmap load per node
             lines.append(f"    if (active && tx < {P} && ty < {P}) {{")
@@ -482,9 +472,7 @@ def _emit_2d_quad_kernel(
                 for b, comp in enumerate(b_comps):
                     bp = _batch_offset_prefix(b, slice_scalars)
                     if cp.needs_value:
-                        lines.append(
-                            f"        w{ci}_val_{comp} = s_w0[{bp}tx * {pad_M} + ty];"
-                        )
+                        lines.append(f"        w{ci}_val_{comp} = s_w0[{bp}tx * {pad_M} + ty];")
                     if cp.needs_grad:
                         lines.append("        #pragma unroll")
                         lines.append(f"        for (int ix = 0; ix < {P}; ++ix) {{")
@@ -513,9 +501,7 @@ def _emit_2d_quad_kernel(
                         lines.append(f"        {ctype} sd_{b} = {zero};")
                     lines.append("        #pragma unroll")
                     lines.append(f"        for (int iy = 0; iy < {P}; ++iy) {{")
-                    lines.append(
-                        f"            const {ctype} uval = s_w0[{bp}tx * {pad_M} + iy];"
-                    )
+                    lines.append(f"            const {ctype} uval = s_w0[{bp}tx * {pad_M} + iy];")
                     lines.append(f"            sb_{b} = fma({b_tab}[ty * {P} + iy], uval, sb_{b});")
                     if cp.needs_grad:
                         lines.append(
@@ -538,9 +524,7 @@ def _emit_2d_quad_kernel(
                     lines.append(f"            const {ctype} dx = {d_tab}[tx * {P} + ix];")
                 for b, comp in enumerate(b_comps):
                     bp = _batch_offset_prefix(b, slice_scalars)
-                    lines.append(
-                        f"            const {ctype} tb_{b} = s_w1[{bp}ix * {pad_M} + ty];"
-                    )
+                    lines.append(f"            const {ctype} tb_{b} = s_w1[{bp}ix * {pad_M} + ty];")
                     if cp.needs_value:
                         lines.append(
                             f"            w{ci}_val_{comp} = fma(bx, tb_{b}, w{ci}_val_{comp});"
@@ -606,11 +590,13 @@ def _emit_2d_quad_kernel(
 
     qd_load_2d = (
         (
-            lambda slot: "qdata["
-            + format_qdata_index(
-                ir.qdata_layout, slot, f"(qx * {Q} + qy)", ent_expr_2d, n_ent_expr_2d, Q * Q
+            lambda slot: (
+                "qdata["
+                + format_qdata_index(
+                    ir.qdata_layout, slot, f"(qx * {Q} + qy)", ent_expr_2d, n_ent_expr_2d, Q * Q
+                )
+                + "]"
             )
-            + "]"
         )
         if ir.num_qdata_slots > 0
         else None
@@ -645,9 +631,7 @@ def _emit_2d_quad_kernel(
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
     if sf.is_diagonal:
         for comp in range(out_bs):
-            comp_terms = [
-                (k, t) for k, t in enumerate(ir.diagonal_terms) if t.component == comp
-            ]
+            comp_terms = [(k, t) for k, t in enumerate(ir.diagonal_terms) if t.component == comp]
             if not comp_terms:
                 continue
             lines.append(f"    {ctype} y_loc_{comp} = {zero};")
@@ -655,8 +639,7 @@ def _emit_2d_quad_kernel(
                 tx_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 0)
                 ty_tab = diag_table_for_axis(term.test_deriv_axis, term.trial_deriv_axis, 1)
                 lines.append(
-                    f"    if (active && tx < {Q} && ty < {Q}) "
-                    f"s_w0[tx * {pad_M} + ty] = out_q_{k};"
+                    f"    if (active && tx < {Q} && ty < {Q}) s_w0[tx * {pad_M} + ty] = out_q_{k};"
                 )
                 lines.append("    __syncthreads();")
                 lines.append(f"    if (active && tx < {Pt} && ty < {Q}) {{")
@@ -842,11 +825,7 @@ def _emit_2d_quad_kernel(
         else:
             y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
             bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
-        wstmt = (
-            f"y[{y_idx}] = y_loc_{comp};"
-            if is_dg
-            else f"atomicAdd(&y[{y_idx}], y_loc_{comp});"
-        )
+        wstmt = f"y[{y_idx}] = y_loc_{comp};" if is_dg else f"atomicAdd(&y[{y_idx}], y_loc_{comp});"
         lines.append(f"        if (!({bc_cond})) {{ {wstmt} }}")
     lines.append("    }")
     lines.append("}")
@@ -939,9 +918,7 @@ def _emit_3d_hex_kernel(
             has_any = any(f.component == comp for f in ir.fluxes)
             if not has_any:
                 continue
-            has_z_b = any(
-                f.component == comp and f.deriv_axis in (None, 0, 1) for f in ir.fluxes
-            )
+            has_z_b = any(f.component == comp and f.deriv_axis in (None, 0, 1) for f in ir.fluxes)
             has_z_d = any(f.component == comp and f.deriv_axis == 2 for f in ir.fluxes)
             if has_z_b:
                 out_z_off[(comp, "B")] = off
@@ -1148,9 +1125,7 @@ def _emit_3d_hex_kernel(
                 if cp.needs_grad:
                     lines.append(f"                {ctype} sd = {zero};")
                 for iz in range(P):
-                    lines.append(
-                        f"                sb = fma({b_tab}[qz * {P} + {iz}], u_{iz}, sb);"
-                    )
+                    lines.append(f"                sb = fma({b_tab}[qz * {P} + {iz}], u_{iz}, sb);")
                     if cp.needs_grad:
                         lines.append(
                             f"                sd = fma({d_tab}[qz * {P} + {iz}], u_{iz}, sd);"
@@ -1307,8 +1282,7 @@ def _emit_3d_hex_kernel(
                 lines.append("            #pragma unroll")
                 lines.append(f"            for (int iy = 0; iy < {P}; ++iy) {{")
                 lines.append(
-                    f"                const {ctype} vbz = "
-                    f"{bz_ptr}[(tx * {M} + iy) * {pad_M} + qz];"
+                    f"                const {ctype} vbz = {bz_ptr}[(tx * {M} + iy) * {pad_M} + qz];"
                 )
                 lines.append(f"                const {ctype} by = {b_tab}[ty * {P} + iy];")
                 lines.append(f"                sy_bb_{b} = fma(by, vbz, sy_bb_{b});")
@@ -1411,11 +1385,13 @@ def _emit_3d_hex_kernel(
 
     qd_load_3d = (
         (
-            lambda slot: "qdata["
-            + format_qdata_index(
-                ir.qdata_layout, slot, q_expr_3d, ent_expr_3d, n_ent_expr_3d, Q * Q * Q
+            lambda slot: (
+                "qdata["
+                + format_qdata_index(
+                    ir.qdata_layout, slot, q_expr_3d, ent_expr_3d, n_ent_expr_3d, Q * Q * Q
+                )
+                + "]"
             )
-            + "]"
         )
         if ir.num_qdata_slots > 0
         else None
@@ -1618,9 +1594,7 @@ def _emit_3d_hex_kernel(
                     for _b, (comp, _fv, _fg0, _fg1, _fg2) in xy_batch:
                         lines.append(f"        {ctype} tx_by_{comp} = {zero};")
                         lines.append(f"        {ctype} tx_dy_{comp} = {zero};")
-                    need_bx = any(
-                        it[1] is not None or it[3] is not None for _b, it in xy_batch
-                    )
+                    need_bx = any(it[1] is not None or it[3] is not None for _b, it in xy_batch)
                     need_dx = any(it[2] is not None for _b, it in xy_batch)
                     lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
                     lines.append("            #pragma unroll")
@@ -1666,9 +1640,7 @@ def _emit_3d_hex_kernel(
                             )
                     lines.append("        }")
                     lines.append("        __syncthreads();")
-                    need_by = any(
-                        it[1] is not None or it[2] is not None for _b, it in xy_batch
-                    )
+                    need_by = any(it[1] is not None or it[2] is not None for _b, it in xy_batch)
                     need_dy = any(it[3] is not None for _b, it in xy_batch)
                     lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
                     for b, _it in xy_batch:
@@ -1703,16 +1675,12 @@ def _emit_3d_hex_kernel(
                     lines.append("        }")
                     lines.append("        __syncthreads();")
 
-                z_batch = [
-                    (b, item) for b, item in enumerate(batch_3d) if item[4] is not None
-                ]
+                z_batch = [(b, item) for b, item in enumerate(batch_3d) if item[4] is not None]
                 if z_batch:
                     lines.append(f"        if (active && tx < {Q} && ty < {Q}) {{")
                     for b, (_comp, _fv, _fg0, _fg1, f_g2_k) in z_batch:
                         bp = _batch_offset_prefix(b, slice_2d)
-                        lines.append(
-                            f"            s_2d_0[{bp}tx * {pad_M} + ty] = out_q_{f_g2_k};"
-                        )
+                        lines.append(f"            s_2d_0[{bp}tx * {pad_M} + ty] = out_q_{f_g2_k};")
                     lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Q}) {{")
@@ -1720,9 +1688,7 @@ def _emit_3d_hex_kernel(
                         lines.append(f"            {ctype} tx_z_{b} = {zero};")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qx = 0; qx < {Q}; ++qx) {{")
-                    lines.append(
-                        f"                const {ctype} bx = c_test_B[qx * {Pt} + tx];"
-                    )
+                    lines.append(f"                const {ctype} bx = c_test_B[qx * {Pt} + tx];")
                     for b, _it in z_batch:
                         bp = _batch_offset_prefix(b, slice_2d)
                         lines.append(
@@ -1732,9 +1698,7 @@ def _emit_3d_hex_kernel(
                     lines.append("            }")
                     for b, _it in z_batch:
                         bp = _batch_offset_prefix(b, slice_2d)
-                        lines.append(
-                            f"            s_2d_1[{bp}tx * {pad_M} + ty] = tx_z_{b};"
-                        )
+                        lines.append(f"            s_2d_1[{bp}tx * {pad_M} + ty] = tx_z_{b};")
                     lines.append("        }")
                     lines.append("        __syncthreads();")
                     lines.append(f"        if (active && tx < {Pt} && ty < {Pt}) {{")
@@ -1742,9 +1706,7 @@ def _emit_3d_hex_kernel(
                         lines.append(f"            {ctype} acc_{b} = {zero};")
                     lines.append("            #pragma unroll")
                     lines.append(f"            for (int qy = 0; qy < {Q}; ++qy) {{")
-                    lines.append(
-                        f"                const {ctype} by = c_test_B[qy * {Pt} + ty];"
-                    )
+                    lines.append(f"                const {ctype} by = c_test_B[qy * {Pt} + ty];")
                     for b, _it in z_batch:
                         bp = _batch_offset_prefix(b, slice_2d)
                         lines.append(
@@ -1785,9 +1747,7 @@ def _emit_3d_hex_kernel(
                 y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
                 bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
             wstmt = (
-                f"y[{y_idx}] = y_acc_{comp};"
-                if is_dg
-                else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
+                f"y[{y_idx}] = y_acc_{comp};" if is_dg else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
             )
             lines.append(f"            if (!({bc_cond})) {{ {wstmt} }}")
     else:
@@ -1837,9 +1797,7 @@ def _emit_3d_hex_kernel(
                 y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
                 bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
             wstmt = (
-                f"y[{y_idx}] = y_acc_{comp};"
-                if is_dg
-                else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
+                f"y[{y_idx}] = y_acc_{comp};" if is_dg else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
             )
             lines.append(f"            if (!({bc_cond})) {{ {wstmt} }}")
 

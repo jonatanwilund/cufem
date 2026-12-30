@@ -55,18 +55,12 @@ def _emit_constant_tables(
     # Test element tables (absent in scalar functional mode)
     emitted_tables: list[tuple[ElementTable, str | None, str | None]] = []
     if ir.test_table is not None:
-        test_needs_val = (
-            any(f.deriv_axis is None for f in ir.fluxes)
-            or any(
-                t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
-            )
+        test_needs_val = any(f.deriv_axis is None for f in ir.fluxes) or any(
+            t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
         )
-        test_needs_grad = (
-            any(f.deriv_axis is not None for f in ir.fluxes)
-            or any(
-                t.test_deriv_axis is not None or t.trial_deriv_axis is not None
-                for t in ir.diagonal_terms
-            )
+        test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes) or any(
+            t.test_deriv_axis is not None or t.trial_deriv_axis is not None
+            for t in ir.diagonal_terms
         )
 
         test_val_name = "c_test_phi" if test_needs_val else None
@@ -228,14 +222,10 @@ def _emit_one_thread_per_cell(
                         f"? {zero} : coeff_vec_{ci}[{idx_expr}];"
                     )
                 else:
-                    lines.append(
-                        f"{b}const {ctype} w{ci}_val_{comp} = coeff_vec_{ci}[{idx_expr}];"
-                    )
+                    lines.append(f"{b}const {ctype} w{ci}_val_{comp} = coeff_vec_{ci}[{idx_expr}];")
             continue
         for i in range(n_c):
-            lines.append(
-                f"{b}const int cdof_{ci}_{i} = coeff_dofmap_{ci}[{i} * num_cells + cell];"
-            )
+            lines.append(f"{b}const int cdof_{ci}_{i} = coeff_dofmap_{ci}[{i} * num_cells + cell];")
             for comp in range(bs_c):
                 idx_expr = f"cdof_{ci}_{i} * {bs_c} + {comp}" if bs_c > 1 else f"cdof_{ci}_{i}"
                 if ce.is_action_coeff and not is_scalar:
@@ -307,8 +297,10 @@ def _emit_one_thread_per_cell(
     n_ent_expr = "num_active_cells" if is_tagged else "num_cells"
     qd_load_fn = (
         (
-            lambda slot: f"qdata["
-            f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr, n_ent_expr, n_q)}]"
+            lambda slot: (
+                f"qdata["
+                f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr, n_ent_expr, n_q)}]"
+            )
         )
         if (ir.num_qdata_slots > 0 and not is_qdata_setup)
         else None
@@ -472,9 +464,7 @@ def _emit_cooperative_cell_kernel(
         0
         if is_no_test
         else (
-            len(ir.diagonal_terms)
-            if ir.mode in ("diagonal", "block_diagonal")
-            else len(ir.fluxes)
+            len(ir.diagonal_terms) if ir.mode in ("diagonal", "block_diagonal") else len(ir.fluxes)
         )
     )
 
@@ -731,8 +721,10 @@ def _emit_cooperative_cell_kernel(
 
     qd_load_fn_c = (
         (
-            lambda slot: f"qdata["
-            f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr_c, n_ent_expr_c, n_q)}]"
+            lambda slot: (
+                f"qdata["
+                f"{format_qdata_index(ir.qdata_layout, slot, 'q', ent_expr_c, n_ent_expr_c, n_q)}]"
+            )
         )
         if ir.num_qdata_slots > 0
         else None
@@ -813,9 +805,7 @@ def _emit_cooperative_cell_kernel(
             y_idx = f"base_dof * {bs_test} + {comp}" if bs_test > 1 else "base_dof"
             bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
         write_stmt = (
-            f"y[{y_idx}] = y_acc_{comp};"
-            if is_dg
-            else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
+            f"y[{y_idx}] = y_acc_{comp};" if is_dg else f"atomicAdd(&y[{y_idx}], y_acc_{comp});"
         )
         lines.append(f"        if (!({bc_cond})) {{ {write_stmt} }}")
 

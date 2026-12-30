@@ -279,9 +279,7 @@ def emit_geometry_computation(
         lines.append(f"{indent}const {ctype} c00 = J_1_1 * J_2_2 - J_1_2 * J_2_1;")
         lines.append(f"{indent}const {ctype} c01 = J_1_2 * J_2_0 - J_1_0 * J_2_2;")
         lines.append(f"{indent}const {ctype} c02 = J_1_0 * J_2_1 - J_1_1 * J_2_0;")
-        lines.append(
-            f"{indent}const {ctype} detJ = J_0_0 * c00 + J_0_1 * c01 + J_0_2 * c02;"
-        )
+        lines.append(f"{indent}const {ctype} detJ = J_0_0 * c00 + J_0_1 * c01 + J_0_2 * c02;")
         if geom.needs_jacobian_inv:
             lines.append(f"{indent}const {ctype} inv_detJ = {one} / detJ;")
             lines.append(f"{indent}const {ctype} K_0_0 = c00 * inv_detJ;")

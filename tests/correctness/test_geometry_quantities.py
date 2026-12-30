@@ -112,8 +112,7 @@ def test_geometry_quantities_interval() -> None:
     "strategy",
     [ExecutionStrategy.ONE_THREAD_PER_CELL, ExecutionStrategy.WARP_PER_CELL],
 )
-def test_geometry_quantities_triangle_strategies(
-    strategy: ExecutionStrategy) -> None:
+def test_geometry_quantities_triangle_strategies(strategy: ExecutionStrategy) -> None:
     """Verify all geometric quantities on stretched triangles across simplex strategies."""
     opts = CompileOptions()
     lx, ly = 2.0, 1.0
@@ -185,9 +184,7 @@ def test_geometry_quantities_triangle_strategies(
         _assert_no_spills(op_int)
         # Diagonal edges: nx*ny; horizontal interior edges: nx*(ny-1); vertical: (nx-1)*ny
         int_expected = (
-            nx * ny * (diag * diag)
-            + nx * (ny - 1) * (hx * hx)
-            + (nx - 1) * ny * (hy * hy)
+            nx * ny * (diag * diag) + nx * (ny - 1) * (hx * hx) + (nx - 1) * ny * (hy * hy)
         )
         assert op_int.scalar_numpy(mesh) == pytest.approx(int_expected, rel=1e-12, abs=1e-12)
     finally:
@@ -199,8 +196,7 @@ def test_geometry_quantities_triangle_strategies(
     "strategy",
     [ExecutionStrategy.BLOCK_3D_SUMFACT, ExecutionStrategy.ONE_THREAD_PER_CELL],
 )
-def test_geometry_quantities_quad_rect_and_distorted(
-    strategy: ExecutionStrategy) -> None:
+def test_geometry_quantities_quad_rect_and_distorted(strategy: ExecutionStrategy) -> None:
     """Verify quad CellVolume, CellDiameter, Min/MaxEdge, FacetArea (incl. inv_perm)."""
     opts = CompileOptions()
     domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
@@ -291,11 +287,7 @@ def test_geometry_quantities_quad_rect_and_distorted(
             op = compile_form(
                 form,
                 mode="scalar",
-                strategy=(
-                    strategy
-                    if form.integrals()[0].integral_type() == "cell"
-                    else None
-                ),
+                strategy=(strategy if form.integrals()[0].integral_type() == "cell" else None),
                 compile_options=opts,
                 warn_on_spills=False,
             )
@@ -405,9 +397,7 @@ def test_geometry_quantities_tetrahedron_and_hexahedron() -> None:
         _assert_no_spills(op_hfa)
         a_xy, a_xz, a_yz = hx * hy, hx * lz_c, hy * lz_c
         h_ext_exp = (
-            2 * nx * ny * (a_xy * a_xy)
-            + 2 * nx * nz * (a_xz * a_xz)
-            + 2 * ny * nz * (a_yz * a_yz)
+            2 * nx * ny * (a_xy * a_xy) + 2 * nx * nz * (a_xz * a_xz) + 2 * ny * nz * (a_yz * a_yz)
         )
         assert op_hfa.scalar_numpy(h_mesh) == pytest.approx(h_ext_exp, rel=1e-11, abs=1e-11)
 

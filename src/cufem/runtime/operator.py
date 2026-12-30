@@ -183,9 +183,7 @@ class MatrixFreeOperator:
                 for tag in sd:
                     n_ent, d_buf = mesh.get_cell_subdomain(tag)
                     if n_ent > 0 and d_buf is not None:
-                        batches.append(
-                            (n_ent, [np.int32(n_ent), d_buf, np.int32(mesh.num_cells)])
-                        )
+                        batches.append((n_ent, [np.int32(n_ent), d_buf, np.int32(mesh.num_cells)]))
         return batches
 
     def _build_kernel_args_tail(
@@ -268,9 +266,7 @@ class MatrixFreeOperator:
             args.append(constants_buffer)
         if self.ir.num_qdata_slots > 0 and self.ir.mode != "qdata_setup":
             if d_qdata is None:
-                raise ValueError(
-                    "Operator with cached Jacobian qdata requires `d_qdata` buffer."
-                )
+                raise ValueError("Operator with cached Jacobian qdata requires `d_qdata` buffer.")
             args.append(d_qdata)
         return args
 
@@ -293,8 +289,7 @@ class MatrixFreeOperator:
         """Launch the compiled matrix-free operator entirely on the GPU."""
         if mesh.scalar_type != self.scalar_type:
             raise ValueError(
-                f"Scalar type mismatch: operator is {self.scalar_type}, "
-                f"mesh is {mesh.scalar_type}."
+                f"Scalar type mismatch: operator is {self.scalar_type}, mesh is {mesh.scalar_type}."
             )
         active_stream = stream if stream is not None else mesh.stream
 
@@ -508,9 +503,7 @@ class MatrixFreeOperator:
             const_buf = constants_buffer
             if constants is not None:
                 if const_buf is not None:
-                    raise ValueError(
-                        "Provide either `constants` or `constants_buffer`, not both."
-                    )
+                    raise ValueError("Provide either `constants` or `constants_buffer`, not both.")
                 const_buf = to_device(
                     np.asarray(constants, dtype=self.dtype), device=dev, stream=stream
                 )
@@ -873,8 +866,7 @@ class BoundOperator:
         if sub_op.ir.num_constants > 0:
             if constants_buffer is None:
                 raise ValueError(
-                    f"Form expects {sub_op.ir.num_constants} constant(s); "
-                    "pass `constants_buffer`."
+                    f"Form expects {sub_op.ir.num_constants} constant(s); pass `constants_buffer`."
                 )
             base_tail.append(constants_buffer)
         if sub_op.ir.num_qdata_slots > 0 and sub_op.ir.mode != "qdata_setup":

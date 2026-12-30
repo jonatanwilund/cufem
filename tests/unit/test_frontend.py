@@ -272,9 +272,7 @@ def test_gll_collocated_identity_detection(degree: int) -> None:
     assert tab_col.tensor_product.is_collocated_identity
 
     # Over-integrated Gauss-Legendre rule must NOT be marked collocated identity
-    q_over = build_quadrature_rule(
-        basix.CellType.hexahedron, degree=2 * degree + 2, rule_name="gl"
-    )
+    q_over = build_quadrature_rule(basix.CellType.hexahedron, degree=2 * degree + 2, rule_name="gl")
     tab_over = tabulate_element(el, q_over)
     assert tab_over.tensor_product is not None
     assert not tab_over.tensor_product.is_collocated_identity

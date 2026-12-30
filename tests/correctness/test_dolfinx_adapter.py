@@ -119,9 +119,7 @@ class FakeMesh:
         self._ufl_domain = ufl.Mesh(basix.ufl.element("Lagrange", cell_type, 1, shape=(gdim,)))
 
         n_owned_cells = int(cells.shape[0])
-        geom_dm = (
-            np.vstack([cells, cells[:extra_ghost_cells]]) if extra_ghost_cells > 0 else cells
-        )
+        geom_dm = np.vstack([cells, cells[:extra_ghost_cells]]) if extra_ghost_cells > 0 else cells
         self.geometry = FakeGeometry(coords, geom_dm)
 
         # Build exact facet topology from cell vertices
@@ -638,9 +636,11 @@ def test_dolfinx_snes_and_ts_problems() -> None:
     bcs = [FakeDirichletBC(u_D, bc_dofs)]
 
     # (1 + |grad u|^2) * grad(u) has zero divergence for linear u_ex -> exact solution!
-    F_nl = (1.0 + ufl.inner(ufl.grad(u_nl), ufl.grad(u_nl))) * ufl.inner(
-        ufl.grad(u_nl), ufl.grad(v)
-    ) * ufl.dx
+    F_nl = (
+        (1.0 + ufl.inner(ufl.grad(u_nl), ufl.grad(u_nl)))
+        * ufl.inner(ufl.grad(u_nl), ufl.grad(v))
+        * ufl.dx
+    )
     with cdx.snes_problem(F_nl, u_nl, bcs=bcs, compile_options=opts, warn_on_spills=False) as prob:
         u_vec = cdx.function_to_cuda_vec(u_nl)
         prob.apply_bc_to_vec(u_vec)
@@ -955,9 +955,7 @@ def test_compiled_vector_scalar_and_sync_device_to_function() -> None:
                 ref_b = np.asarray(fem.assemble_vector(fem.form(L)).array, dtype=np.float64)
                 np.testing.assert_allclose(b_vec.getArray(readonly=True), ref_b, rtol=1e-12)
 
-                ev_v.assemble(
-                    b_vec, coeffs={u: u_vec}, constants={alpha: a_val}, zero_bc_dofs=True
-                )
+                ev_v.assemble(b_vec, coeffs={u: u_vec}, constants={alpha: a_val}, zero_bc_dofs=True)
                 bc_dofs, _ = bc.dof_indices()
                 np.testing.assert_allclose(b_vec.getArray(readonly=True)[bc_dofs], 0.0, atol=1e-14)
 
@@ -1057,18 +1055,18 @@ def test_tier1_nullspace_constants_and_pform() -> None:
                 mesh.locate_entities_boundary(
                     msh,
                     1,
-                    lambda x: np.isclose(x[0], 0.0)
-                    | np.isclose(x[0], 1.0)
-                    | np.isclose(x[1], 0.0)
-                    | np.isclose(x[1], 1.0),
+                    lambda x: (
+                        np.isclose(x[0], 0.0)
+                        | np.isclose(x[0], 1.0)
+                        | np.isclose(x[1], 0.0)
+                        | np.isclose(x[1], 1.0)
+                    ),
                 ),
             ),
             V,
         )
     ]
-    F_nl = (
-        ufl.inner(ufl.grad(u_nl), ufl.grad(v)) + 0.25 * u_nl**3 * v - f_rhs * v
-    ) * ufl.dx
+    F_nl = (ufl.inner(ufl.grad(u_nl), ufl.grad(v)) + 0.25 * u_nl**3 * v - f_rhs * v) * ufl.dx
     alpha_p = fem.Constant(msh, np.float64(1.0))
     P_nl = (alpha_p * ufl.inner(ufl.grad(u_t), ufl.grad(v)) + u_t * v) * ufl.dx
     with cdx.NonlinearProblem(
@@ -1130,9 +1128,7 @@ def test_tier1_nullspace_constants_and_pform() -> None:
     )
     u_b, p_b = ufl.TrialFunctions(W_mix)
     v_b, q_b = ufl.TestFunctions(W_mix)
-    a_blk = (
-        ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * v_b + u_b * q_b
-    ) * ufl.dx
+    a_blk = (ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * v_b + u_b * q_b) * ufl.dx
     P_blk = (ufl.inner(ufl.grad(u_b), ufl.grad(v_b)) + p_b * q_b) * ufl.dx
     with cdx.block_mat_shell(
         a_blk, [V, Q], P=P_blk, compile_options=opts, warn_on_spills=False

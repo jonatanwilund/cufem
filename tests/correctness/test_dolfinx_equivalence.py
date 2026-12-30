@@ -223,10 +223,12 @@ def test_dolfinx_equivalence_snes_ts_and_pmultigrid() -> None:
     bdry_facets = mesh.locate_entities_boundary(
         msh,
         fdim,
-        lambda x: np.isclose(x[0], 0.0)
-        | np.isclose(x[0], 1.0)
-        | np.isclose(x[1], 0.0)
-        | np.isclose(x[1], 1.0),
+        lambda x: (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+        ),
     )
     bc_dofs = fem.locate_dofs_topological(V, fdim, bdry_facets)
 
@@ -401,10 +403,12 @@ def test_dolfinx_equivalence_stokes_block() -> None:
     u_bd_f = mesh.locate_entities_boundary(
         msh,
         1,
-        lambda x: np.isclose(x[0], 0.0)
-        | np.isclose(x[0], 1.0)
-        | np.isclose(x[1], 0.0)
-        | np.isclose(x[1], 1.0),
+        lambda x: (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+        ),
     )
     u_bc_dofs = fem.locate_dofs_topological(V_u, 1, u_bd_f)
     u_in = fem.Function(V_u)
@@ -481,9 +485,7 @@ def test_dolfinx_geometry_quantities_equivalence() -> None:
         mesh.CellType.hexahedron,
     ):
         if cell_type in (mesh.CellType.triangle, mesh.CellType.quadrilateral):
-            msh = mesh.create_rectangle(
-                MPI.COMM_SELF, [(0.0, 0.0), (2.0, 1.0)], [4, 3], cell_type
-            )
+            msh = mesh.create_rectangle(MPI.COMM_SELF, [(0.0, 0.0), (2.0, 1.0)], [4, 3], cell_type)
         else:
             msh = mesh.create_box(
                 MPI.COMM_SELF, [(0.0, 0.0, 0.0), (2.0, 1.5, 1.0)], [2, 2, 2], cell_type
@@ -521,10 +523,12 @@ def test_dolfinx_linear_problem_dynamic_updates() -> None:
     bdry = mesh.locate_entities_boundary(
         msh,
         1,
-        lambda x: np.isclose(x[0], 0.0)
-        | np.isclose(x[0], 1.0)
-        | np.isclose(x[1], 0.0)
-        | np.isclose(x[1], 1.0),
+        lambda x: (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+        ),
     )
     bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
 
@@ -606,10 +610,12 @@ def test_dolfinx_nonlinear_problem_continuation() -> None:
     bdry = mesh.locate_entities_boundary(
         msh,
         1,
-        lambda x: np.isclose(x[0], 0.0)
-        | np.isclose(x[0], 1.0)
-        | np.isclose(x[1], 0.0)
-        | np.isclose(x[1], 1.0),
+        lambda x: (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+        ),
     )
     bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
 
@@ -623,10 +629,9 @@ def test_dolfinx_nonlinear_problem_continuation() -> None:
     g_bc.interpolate(lambda x: 0.3 * x[0] + 0.2 * x[1])
     bcs = [fem.dirichletbc(g_bc, bc_dofs)]
 
-    F = (
-        (1.0 + alpha * u * u) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
-        - lam * f_src * v * ufl.dx
-    )
+    F = (1.0 + alpha * u * u) * ufl.inner(
+        ufl.grad(u), ufl.grad(v)
+    ) * ufl.dx - lam * f_src * v * ufl.dx
 
     with cdx.NonlinearProblem(
         F,
@@ -673,10 +678,12 @@ def test_dolfinx_nonlinear_problem_block_jacobi() -> None:
     bdry = mesh.locate_entities_boundary(
         msh,
         1,
-        lambda x: np.isclose(x[0], 0.0)
-        | np.isclose(x[0], 1.0)
-        | np.isclose(x[1], 0.0)
-        | np.isclose(x[1], 1.0),
+        lambda x: (
+            np.isclose(x[0], 0.0)
+            | np.isclose(x[0], 1.0)
+            | np.isclose(x[1], 0.0)
+            | np.isclose(x[1], 1.0)
+        ),
     )
     bc_dofs = fem.locate_dofs_topological(V, 1, bdry)
 
@@ -964,10 +971,12 @@ def test_dolfinx_equivalence_ufl_variable_and_diff() -> None:
     bdry = mesh.locate_entities_boundary(
         msh,
         1,
-        lambda p: np.isclose(p[0], 0.0)
-        | np.isclose(p[0], 1.0)
-        | np.isclose(p[1], 0.0)
-        | np.isclose(p[1], 1.0),
+        lambda p: (
+            np.isclose(p[0], 0.0)
+            | np.isclose(p[0], 1.0)
+            | np.isclose(p[1], 0.0)
+            | np.isclose(p[1], 1.0)
+        ),
     )
 
     # Part A: Scalar double-well potential differentiated via ufl.variable / ufl.diff
@@ -1095,12 +1104,14 @@ def test_dolfinx_scalable_pmultigrid_gamg_and_coeffs() -> None:
         bd_f = mesh.locate_entities_boundary(
             msh3,
             2,
-            lambda x: np.isclose(x[0], 0.0)
-            | np.isclose(x[0], 1.0)
-            | np.isclose(x[1], 0.0)
-            | np.isclose(x[1], 1.0)
-            | np.isclose(x[2], 0.0)
-            | np.isclose(x[2], 1.0),
+            lambda x: (
+                np.isclose(x[0], 0.0)
+                | np.isclose(x[0], 1.0)
+                | np.isclose(x[1], 0.0)
+                | np.isclose(x[1], 1.0)
+                | np.isclose(x[2], 0.0)
+                | np.isclose(x[2], 1.0)
+            ),
         )
         V1 = fem.functionspace(msh3, ("Lagrange", 1))
         V2 = fem.functionspace(msh3, ("Lagrange", 2))

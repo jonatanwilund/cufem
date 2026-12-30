@@ -111,8 +111,7 @@ def test_scalar_mode_validation() -> None:
 
 
 @pytest.mark.parametrize("n_cells", [1, 7, 31, 33, 127, 129])
-def test_scalar_1d_interval_and_non_multiple_of_32_counts(
-    n_cells: int) -> None:
+def test_scalar_1d_interval_and_non_multiple_of_32_counts(n_cells: int) -> None:
     """Zero-coeff 1D length and coordinate integrals across edge-case cell counts."""
     L = 2.5
     coords, cells = _interval_mesh(n_cells, length=L)
@@ -438,8 +437,7 @@ def test_scalar_ignores_mesh_bc_dofs() -> None:
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_scalar_facets_gauss_divergence_and_multi_integral(
-    cell_name: str) -> None:
+def test_scalar_facets_gauss_divergence_and_multi_integral(cell_name: str) -> None:
     """Verify ds (Gauss divergence theorem), dS (DG jump norm), and combined dx + ds + dS."""
     coords, q_cells = _rect_quads(5, 4, lx=2.0, ly=1.5)
     if cell_name == "triangle":
