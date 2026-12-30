@@ -8,7 +8,7 @@ This document describes **`cufem`**'s automated verification suite, built-in com
 
 ## 1. Automated Test Suite (`tests/`)
 
-The test suite (**416 passed, 6 skipped** on GH200) covers unit, GPU correctness, convergence, end-to-end PDE problem verification, and live serial & 2-rank MPI DOLFINx equivalence tests:
+The test suite (**443 passed, 6 skipped** on GH200) covers unit, GPU correctness, convergence, end-to-end PDE problem verification, and live serial & 2-rank MPI DOLFINx equivalence tests:
 
 ### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, GLL collocation detection, and 1D TP `PTransferMat` factorization/codegen (`test_p_transfer_tp_factorization_and_codegen`).
