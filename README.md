@@ -156,10 +156,11 @@ OMP_NUM_THREADS=1 mpirun -n 2 python examples/poisson.py --n 16 --backend both
 python examples/run_all.py --quick
 ```
 
-### CEED Bake-Off Problems (`BP1`–`BP6`)
+### Benchmarks (`CEED` & 3D `PMultigrid` Scaling)
 
 ```bash
 uv run python benchmarks/ceed_bp.py
+mpirun -n 4 python benchmarks/pmg_elasticity_scaling.py --n 32 --degree 3 --split --kernel-stats
 ```
 
 ## Development & Verification
