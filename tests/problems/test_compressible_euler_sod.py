@@ -119,8 +119,7 @@ def _run_sod_case(
             ts_type="bdf",
             bdf_order=2,
             adapt_type="none",
-            compile_options=opts,
-            warn_on_spills=False,
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as prob:
             prob.snes.setType(PETSc.SNES.Type.NEWTONLS)
             prob.snes.getLineSearch().setType("basic")

@@ -530,7 +530,6 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
             coeff_dofmaps={eps_c: dg0_dm},
             constants={lam_c: float(np.sqrt(gamma))},
             compile_options=opts,
-            warn_on_spills=False,
             autotune=True,
         ) as prob_tuned:
             assert not prob_tuned.autotune_results["ifunction"].from_cache
@@ -561,7 +560,6 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
             coeff_dofmaps={eps_c: dg0_dm},
             constants={lam_c: float(np.sqrt(gamma))},
             compile_options=opts,
-            warn_on_spills=False,
             autotune=True,
         ) as prob_cached:
             assert prob_cached.autotune_results["ifunction"].from_cache
@@ -587,7 +585,6 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
             coeff_dofmaps={eps_c: dg0_dm},
             constants={lam_c: float(np.sqrt(gamma))},
             compile_options=opts,
-            warn_on_spills=False,
             autotune=False,
         ) as prob_base:
             u_vec = prob_base.create_vec()

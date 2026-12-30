@@ -79,7 +79,6 @@ def test_problem_3d_neohookean_hyperelasticity_snes_mms(
     dx_q = ufl.dx(metadata={"quadrature_degree": 3})
     F_res = (ufl.inner(piola1(F_def), ufl.grad(v)) - ufl.inner(body_force, v)) * dx_q
 
-    opts = CompileOptions()
     hs: list[float] = []
     l2_errs: list[float] = []
 
@@ -96,7 +95,9 @@ def test_problem_3d_neohookean_hyperelasticity_snes_mms(
             MeshGPU(
                 coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=3, bc_dofs=bc_dofs
             ) as mesh,
-            SNESProblem(F_res, u, mesh, compile_options=opts, warn_on_spills=False) as prob,
+            SNESProblem(
+                F_res, u, mesh, compile_options=CompileOptions(warn_on_spills=False)
+            ) as prob,
         ):
             prob.snes.setType(PETSc.SNES.Type.NEWTONLS)
             prob.snes.setTolerances(rtol=1e-10, atol=1e-12, max_it=20)

@@ -66,7 +66,6 @@ def test_problem_2d_viscous_burgers_spatial_mms(
         - ufl.inner(f_src, v)
     ) * dx_q
 
-    opts = CompileOptions()
     hs: list[float] = []
     l2_errs: list[float] = []
 
@@ -90,8 +89,7 @@ def test_problem_2d_viscous_burgers_spatial_mms(
                 ts_type="bdf",
                 bdf_order=2,
                 adapt_type="none",
-                compile_options=opts,
-                warn_on_spills=False,
+                compile_options=CompileOptions(warn_on_spills=False),
             ) as prob,
         ):
             assert_zero_spills(prob.ifunction_op, prob.ijac_action_op, prob.ijac_diag_op)
@@ -179,7 +177,6 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
     bc_dofs = select_boundary_dofs(
         dof_coords, full_box_boundary_predicate(((0.0, 1.0), (0.0, 1.0))), block_size=2
     )
-    opts = CompileOptions()
 
     dts = [t_end / 4.0, t_end / 8.0, t_end / 16.0]
     t_errs: list[float] = []
@@ -195,8 +192,7 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
             ts_type=ts_type,
             bdf_order=2,
             adapt_type="none",
-            compile_options=opts,
-            warn_on_spills=False,
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as prob:
             assert_zero_spills(prob.ifunction_op, prob.ijac_action_op, prob.ijac_diag_op)
             prob.snes.setTolerances(rtol=1e-11, atol=1e-13, max_it=15)
@@ -245,8 +241,7 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
                 mesh,
                 ts_type="cn",
                 adapt_type="none",
-                compile_options=opts,
-                warn_on_spills=False,
+                compile_options=CompileOptions(warn_on_spills=False),
             ) as prob_free:
                 assert_zero_spills(
                     prob_free.ifunction_op, prob_free.ijac_action_op, prob_free.ijac_diag_op

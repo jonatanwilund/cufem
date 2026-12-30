@@ -11,7 +11,7 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.frontend.ufl_analysis import prepare_action_form
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._bc import _BCResidualState, compile_snes_bc_residual_kernel
@@ -20,7 +20,9 @@ from cufem.petsc._halo import HaloExchange, launch_bound_op
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    collect_operator_kernel_stats,
     comm_size,
+    copy_value_to_device_buffer,
     create_cuda_vec,
     get_petsc_stream,
     is_cell_everywhere_form,
@@ -94,7 +96,7 @@ class TSProblem:
         mesh: MeshGPU,
         *,
         rhs_form: ufl.Form | None = None,
-        P_form: ufl.Form | None = None,
+        P: ufl.Form | None = None,
         shift_constant: ufl.Constant | None = None,
         time_constant: ufl.Constant | None = None,
         comm: Any | None = None,
@@ -107,10 +109,8 @@ class TSProblem:
         ts_type: str = "bdf",
         bdf_order: int = 2,
         adapt_type: str = "none",
-        options_prefix: str | None = None,
-        max_regs_32bit: int = 64,
+        petsc_options_prefix: str | None = None,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         autotune: bool = False,
         cache_jacobian_data: bool = False,
         owned_meshes: Sequence[MeshGPU] = (),
@@ -125,7 +125,7 @@ class TSProblem:
 
         self.ifunction_form = ifunction_form
         self.rhs_form = rhs_form
-        self.p_form = P_form
+        self.p_form = P
         self.state = state
         self.state_dot = state_dot
         self.time_constant = time_constant
@@ -133,9 +133,7 @@ class TSProblem:
         self.mesh = mesh
         self.comm = comm if comm is not None else PETSc.COMM_SELF
         self.scalar_type = scalar_type
-        self._max_regs_32bit = max_regs_32bit
-        self._compile_options = compile_options
-        self._warn_on_spills = warn_on_spills
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         self._cache_jacobian_data = cache_jacobian_data
         self._qdata_dirty = True
         self._stream = get_petsc_stream()
@@ -269,9 +267,7 @@ class TSProblem:
                     mode="residual",
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                     use_active_cells=self._use_overlap,
                 ),
             )
@@ -303,9 +299,7 @@ class TSProblem:
                     action_coefficient=dx_coeff,
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                     cache_jacobian_data=cache_jacobian_data,
                     use_active_cells=self._use_overlap,
                 ),
@@ -319,9 +313,7 @@ class TSProblem:
                 mode="diagonal",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=self._compile_options,
             ),
         )
 
@@ -334,16 +326,14 @@ class TSProblem:
                     mode="residual",
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             if rhs_form is not None
             else None
         )
 
-        # 5. Optional separate preconditioner form P_form
+        # 5. Optional separate preconditioner form P
         self.ijac_p_action_op: MatrixFreeOperator | None = None
         self.ijac_p_diag_op: MatrixFreeOperator | None = None
         self._p_u_idx: int | None = None
@@ -356,8 +346,8 @@ class TSProblem:
         self._p_coeff_dms: dict[int, Any] = {}
         self._p_diag_coeff_bufs: dict[int, Any] = {}
         self._p_diag_coeff_dms: dict[int, Any] = {}
-        if P_form is not None:
-            p_act_form, p_dx = prepare_action_form(P_form)
+        if P is not None:
+            p_act_form, p_dx = prepare_action_form(P)
             self.ijac_p_action_op = mpi_compile_guard(
                 self.comm,
                 lambda: compile_form(
@@ -366,21 +356,17 @@ class TSProblem:
                     action_coefficient=p_dx,
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             self.ijac_p_diag_op = mpi_compile_guard(
                 self.comm,
                 lambda: compile_form(
-                    P_form,
+                    P,
                     mode="diagonal",
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             self._p_u_idx = self._find_coeff_index(self.ijac_p_action_op, state)
@@ -501,9 +487,11 @@ class TSProblem:
         self._ts.setExactFinalTime(PETSc.TS.ExactFinalTime.MATCHSTEP)
 
         # Isolated per-instance PETSc options prefix for BDF order & TSAdapt type
-        self._owns_prefix = options_prefix is None
+        self._owns_prefix = petsc_options_prefix is None
         self._options_prefix = (
-            options_prefix if options_prefix is not None else f"cufc_ts_{next(_TS_PREFIX_COUNTER)}_"
+            petsc_options_prefix
+            if petsc_options_prefix is not None
+            else f"cufc_ts_{next(_TS_PREFIX_COUNTER)}_"
         )
         self._ts.setOptionsPrefix(self._options_prefix)
         self._set_option_keys: list[str] = []
@@ -533,9 +521,8 @@ class TSProblem:
         self._idiag_flops = operator_total_flops(self.ijac_diag_op, mesh)
         self._rhs_flops = operator_total_flops(self.rhs_op, mesh) if self.rhs_op is not None else 0
 
-        self._cc = _import_cuda_core()
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
-        self._destroyed = False
+        self._closed = False
 
     def _resolve_coeff_key(self, key: int | ufl.Coefficient) -> ufl.Coefficient:
         if isinstance(key, int):
@@ -664,9 +651,7 @@ class TSProblem:
                 self.mesh,
                 comm=self.comm,
                 halo=self._halo,
-                max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
-                warn_on_spills=self._warn_on_spills,
             )
             bj._constants_buf = self._const_table.register_operator(bj.block_diag_op)
             for idx, c_obj in enumerate(bj.block_diag_op.form_spec.coefficients):
@@ -803,26 +788,46 @@ class TSProblem:
             raise KeyError(f"Coefficient {key!r} was not registered in `coeff_arrays` at init.")
         return self._coeff_bufs_by_obj[c_obj]
 
-    def update_coefficient(self, key: int | ufl.Coefficient, arr: npt.NDArray[Any]) -> None:
-        """Update an auxiliary coefficient buffer in-place from a host NumPy array."""
-        buf = self.get_coefficient_buffer(key)
-        host = np.ascontiguousarray(arr, dtype=self.mesh.dtype)
-        hbuf = self._cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        buf.copy_from(hbuf, stream=self._stream)
-        self._stream.sync()
+    def mark_coefficients_dirty(self) -> None:
+        """Mark qdata/PCs dirty and bump PETSc ``stateIncrease()`` on IJacobian and P mats."""
         self._qdata_dirty = True
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
         self._ijac_mat.stateIncrease()
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
 
-    def update_coefficient_device(self, key: int | ufl.Coefficient, src_buf: Any) -> None:
-        """Update an auxiliary coefficient buffer GPU-to-GPU (zero host copies)."""
+    def update_coefficient(
+        self,
+        key: int | ufl.Coefficient,
+        value: Any,
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update an auxiliary coefficient buffer from host array, ``Buffer``, or ``VECCUDA``."""
         buf = self.get_coefficient_buffer(key)
-        buf.copy_from(src_buf, stream=self._stream)
-        self._qdata_dirty = True
-        self._ijac_mat.stateIncrease()
-        if self._p_mat is not None:
-            self._p_mat.stateIncrease()
+        copy_value_to_device_buffer(
+            buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+        )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
+
+    def update_coefficients(
+        self,
+        values: Mapping[Any, Any],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Batch-update auxiliary coefficient buffers from host or GPU values."""
+        for key, value in values.items():
+            buf = self.get_coefficient_buffer(key)
+            copy_value_to_device_buffer(
+                buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+            )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
 
     def set_coefficient_buffer(self, key: int | ufl.Coefficient, d_buf: Any) -> None:
         """Bind an externally owned GPU ``Buffer`` directly to auxiliary coefficient ``key``."""
@@ -834,6 +839,8 @@ class TSProblem:
     def update_constants(
         self,
         constants: Mapping[ufl.Constant, Any] | Sequence[float] | npt.NDArray[Any],
+        *,
+        sync: bool = True,
     ) -> None:
         """Update user UFL constants in-place on GPU across all compiled operators."""
         if isinstance(constants, Mapping):
@@ -852,10 +859,9 @@ class TSProblem:
                 sz = _const_flat_size(c_obj)
                 updates[c_obj] = seq[off : off + sz]
                 off += sz
-        if self._const_table.update_many(updates, sync=True):
-            self._qdata_dirty = True
-            self._ijac_mat.stateIncrease()
-        if self._p_mat is not None:
+        if self._const_table.update_many(updates, sync=sync):
+            self.mark_coefficients_dirty()
+        elif self._p_mat is not None:
             self._p_mat.stateIncrease()
 
     def _get_bound_ifunc_overlap(self) -> tuple[BoundOperator, BoundOperator]:
@@ -1097,11 +1103,27 @@ class TSProblem:
         self._update_ijacobian(self._ts, t, u_vec, udot_vec, shift, self._ijac_mat, self._ijac_mat)
         self._jac_mult(dx_vec, y_vec)
 
-    def destroy(self) -> None:
-        if self._destroyed:
-            return
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return ``KernelStats`` for IFunction, IJacobian, RHS, P, and ``BlockJacobiPC``."""
+        stats: dict[str, KernelStats] = collect_operator_kernel_stats(
+            "ifunction", self.ifunction_op
+        )
+        stats.update(collect_operator_kernel_stats("ijac_action", self.ijac_action_op))
+        stats.update(collect_operator_kernel_stats("ijac_diag", self.ijac_diag_op))
+        stats.update(collect_operator_kernel_stats("rhs", self.rhs_op))
+        stats.update(collect_operator_kernel_stats("p_action", self.ijac_p_action_op))
+        stats.update(collect_operator_kernel_stats("p_diag", self.ijac_p_diag_op))
         if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.destroy()
+            stats.update(self._block_jacobi_pc.kernel_stats())
+        return stats
+
+    def close(self) -> None:
+        """Idempotently destroy PETSc TS/Mats/Vecs and release owned GPU buffers/meshes."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.close()
             self._block_jacobi_pc = None
         for attr in (
             "_bound_ifunc_int",
@@ -1132,20 +1154,19 @@ class TSProblem:
         self._u_jac_vec.destroy()
         self._udot_jac_vec.destroy()
         if self._halo is not None:
-            self._halo.destroy()
+            self._halo.close()
             self._halo = None
-        self._const_table.destroy()
-        self._bc_state.destroy()
+        self._const_table.close()
+        self._bc_state.close()
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()
         for m in self._owned_meshes:
             m.close()
         self._owned_meshes.clear()
-        self._destroyed = True
 
     def __enter__(self) -> TSProblem:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

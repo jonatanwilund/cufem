@@ -10,7 +10,7 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.frontend.ufl_analysis import prepare_action_form, prepare_jacobian_action_form
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._bc import _BCResidualState, compile_snes_bc_residual_kernel
@@ -19,7 +19,9 @@ from cufem.petsc._halo import HaloExchange, launch_bound_op
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    collect_operator_kernel_stats,
     comm_size,
+    copy_value_to_device_buffer,
     create_cuda_vec,
     get_petsc_stream,
     is_cell_everywhere_form,
@@ -73,14 +75,12 @@ class SNESProblem:
         mesh: MeshGPU,
         *,
         comm: Any | None = None,
-        P_form: ufl.Form | None = None,
+        P: ufl.Form | None = None,
         g_bc: npt.NDArray[Any] | None = None,
         coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
         coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
         constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         cache_jacobian_data: bool = False,
         owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
@@ -93,14 +93,12 @@ class SNESProblem:
             )
 
         self.residual_form = residual_form
-        self.p_form = P_form
+        self.p_form = P
         self.state = state
         self.mesh = mesh
         self.comm = comm if comm is not None else PETSc.COMM_SELF
         self.scalar_type = scalar_type
-        self._max_regs_32bit = max_regs_32bit
-        self._compile_options = compile_options
-        self._warn_on_spills = warn_on_spills
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         self._cache_jacobian_data = cache_jacobian_data
         self._qdata_dirty = True
         self._stream = get_petsc_stream()
@@ -124,9 +122,7 @@ class SNESProblem:
                 mode="residual",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=self._compile_options,
                 use_active_cells=self._use_overlap,
             ),
         )
@@ -143,9 +139,7 @@ class SNESProblem:
                 action_coefficient=dx_coeff,
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=self._compile_options,
                 cache_jacobian_data=cache_jacobian_data,
                 use_active_cells=self._use_overlap,
             ),
@@ -159,9 +153,7 @@ class SNESProblem:
                 mode="diagonal",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=self._compile_options,
             ),
         )
 
@@ -171,8 +163,8 @@ class SNESProblem:
         self._p_diag_state_idx: int | None = None
         self._p_const_buf: Any | None = None
         self._p_diag_const_buf: Any | None = None
-        if P_form is not None:
-            p_act_form, p_dx = prepare_action_form(P_form)
+        if P is not None:
+            p_act_form, p_dx = prepare_action_form(P)
             self.p_action_op = mpi_compile_guard(
                 self.comm,
                 lambda: compile_form(
@@ -181,21 +173,17 @@ class SNESProblem:
                     action_coefficient=p_dx,
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             self.p_diag_op = mpi_compile_guard(
                 self.comm,
                 lambda: compile_form(
-                    P_form,
+                    P,
                     mode="diagonal",
                     scalar_type=scalar_type,
                     device_id=mesh.device_id,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 ),
             )
             self._p_state_idx = self._find_coeff_index(self.p_action_op, state)
@@ -360,7 +348,7 @@ class SNESProblem:
         self._diag_flops = operator_total_flops(self.jac_diag_op, mesh)
         self._block_jacobi_pc: BlockJacobiPC | None = None
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
-        self._destroyed = False
+        self._closed = False
 
     def attach_block_jacobi(self, pc: Any) -> BlockJacobiPC:
         """Lazily compile & attach a GPU Point-Block Jacobi PC for coupled vector Jacobians."""
@@ -371,9 +359,7 @@ class SNESProblem:
                 comm=self.comm,
                 halo=self._halo,
                 constants_buffer=None if self._const_table is not None else self._constants_buf,
-                max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
-                warn_on_spills=self._warn_on_spills,
             )
             if self._const_table is not None:
                 bj._constants_buf = self._const_table.register_operator(bj.block_diag_op)
@@ -551,21 +537,8 @@ class SNESProblem:
             raise KeyError(f"Coefficient {key!r} was not registered in `coeff_arrays` at init.")
         return self._orig_coeff_bufs[orig_idx]
 
-    def update_coefficient(
-        self,
-        key: int | ufl.Coefficient,
-        arr: npt.NDArray[Any],
-        *,
-        sync: bool = True,
-    ) -> None:
-        """Update an auxiliary coefficient buffer in-place from a host NumPy array."""
-        buf = self.get_coefficient_buffer(key)
-        cc = _import_cuda_core()
-        host = np.ascontiguousarray(arr, dtype=self.mesh.dtype)
-        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        buf.copy_from(hbuf, stream=self._stream)
-        if sync:
-            self._stream.sync()
+    def mark_coefficients_dirty(self) -> None:
+        """Mark qdata/PCs dirty and bump PETSc ``stateIncrease()`` on Jacobian and P mats."""
         self._qdata_dirty = True
         if self._block_jacobi_pc is not None:
             self._block_jacobi_pc.invalidate()
@@ -573,16 +546,37 @@ class SNESProblem:
         if self._p_mat is not None:
             self._p_mat.stateIncrease()
 
-    def update_coefficient_device(self, key: int | ufl.Coefficient, src_buf: Any) -> None:
-        """Update an auxiliary coefficient buffer GPU-to-GPU (zero host sync / copies)."""
+    def update_coefficient(
+        self,
+        key: int | ufl.Coefficient,
+        value: Any,
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update an auxiliary coefficient buffer from host array, ``Buffer``, or ``VECCUDA``."""
         buf = self.get_coefficient_buffer(key)
-        buf.copy_from(src_buf, stream=self._stream)
-        self._qdata_dirty = True
-        if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.invalidate()
-        self._jac_mat.stateIncrease()
-        if self._p_mat is not None:
-            self._p_mat.stateIncrease()
+        copy_value_to_device_buffer(
+            buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+        )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
+
+    def update_coefficients(
+        self,
+        values: Mapping[Any, Any],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Batch-update auxiliary coefficient buffers from host or GPU values."""
+        for key, value in values.items():
+            buf = self.get_coefficient_buffer(key)
+            copy_value_to_device_buffer(
+                buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+            )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
 
     def set_coefficient_buffer(self, key: int | ufl.Coefficient, d_buf: Any) -> None:
         """Bind an externally owned GPU ``Buffer`` directly to coefficient ``key``."""
@@ -641,12 +635,7 @@ class SNESProblem:
                 self._stream.sync()
         else:
             raise RuntimeError("No `constants` buffer was allocated at init.")
-        self._qdata_dirty = True
-        if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.invalidate()
-        self._jac_mat.stateIncrease()
-        if self._p_mat is not None:
-            self._p_mat.stateIncrease()
+        self.mark_coefficients_dirty()
 
     def _get_bound_res_overlap(self) -> tuple[BoundOperator, BoundOperator]:
         assert self._halo is not None
@@ -832,11 +821,24 @@ class SNESProblem:
         self._refresh_qdata()
         self._jac_mult(dx_vec, y_vec)
 
-    def destroy(self) -> None:
-        if self._destroyed:
-            return
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` for residual, Jacobian, P, and ``BlockJacobiPC``."""
+        stats: dict[str, KernelStats] = collect_operator_kernel_stats("residual", self.residual_op)
+        stats.update(collect_operator_kernel_stats("jac_action", self.jac_action_op))
+        stats.update(collect_operator_kernel_stats("jac_diag", self.jac_diag_op))
+        stats.update(collect_operator_kernel_stats("p_action", self.p_action_op))
+        stats.update(collect_operator_kernel_stats("p_diag", self.p_diag_op))
         if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.destroy()
+            stats.update(self._block_jacobi_pc.kernel_stats())
+        return stats
+
+    def close(self) -> None:
+        """Idempotently destroy PETSc SNES/Mats/Vecs and release owned GPU buffers/meshes."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.close()
             self._block_jacobi_pc = None
         for attr in (
             "_bound_res_int",
@@ -857,22 +859,21 @@ class SNESProblem:
         self._r_vec.destroy()
         self._u_jac_vec.destroy()
         if self._halo is not None:
-            self._halo.destroy()
+            self._halo.close()
             self._halo = None
         if self._const_table is not None:
-            self._const_table.destroy()
+            self._const_table.close()
             self._const_table = None
-        self._bc_state.destroy()
+        self._bc_state.close()
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()
         for m in self._owned_meshes:
             m.close()
         self._owned_meshes.clear()
-        self._destroyed = True
 
     def __enter__(self) -> SNESProblem:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

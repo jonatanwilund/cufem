@@ -171,11 +171,14 @@ def test_3d_neohookean_hyperelasticity_taylor() -> None:
     psi = (mu / 2.0) * (Ic - 3.0) - mu * ufl.ln(J_det) + (lam / 2.0) * (ufl.ln(J_det) ** 2)
     F_res = ufl.derivative(psi * ufl.dx, u, v)
 
-    opts = CompileOptions()
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_scalar, block_size=bs) as mesh,
         SNESProblem(
-            F_res, u, mesh, constants=[1.2, 2.5], compile_options=opts, warn_on_spills=False
+            F_res,
+            u,
+            mesh,
+            constants=[1.2, 2.5],
+            compile_options=CompileOptions(warn_on_spills=False),
         ) as prob,
     ):
         rng = np.random.default_rng(44)

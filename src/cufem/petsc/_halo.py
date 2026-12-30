@@ -114,7 +114,7 @@ class ForwardScatter:
         verify_cuda_vec_device(self.global_template, device_id, label="ForwardScatter.global")
         verify_cuda_vec_device(self.local_vec, device_id, label="ForwardScatter.local")
         self.scatter = _create_global_to_local_scatter(self.global_template, self.local_vec, g_idx)
-        self._destroyed = False
+        self._closed = False
 
     def global_to_local(self, x_global: Any) -> Any:
         PETSc = _import_petsc()
@@ -123,13 +123,13 @@ class ForwardScatter:
         )
         return self.local_vec
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def close(self) -> None:
+        if self._closed:
             return
+        self._closed = True
         self.scatter.destroy()
         self.global_template.destroy()
         self.local_vec.destroy()
-        self._destroyed = True
 
 
 class HaloExchange:
@@ -343,7 +343,7 @@ class HaloExchange:
                 r_cfg = (self._n_recv_owned + 255) // 256
                 self._add_recv_cfg = self._add_zero_ker.get_launch_config(r_cfg, 256)
 
-        self._destroyed = False
+        self._closed = False
 
     def _expand_global_indices(self, entries_per_node: int) -> Any:
         return _expand_global_indices(self._scalar_global_idx, entries_per_node)
@@ -732,9 +732,10 @@ class HaloExchange:
         v.destroy()
         return res
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def close(self) -> None:
+        if self._closed:
             return
+        self._closed = True
         self.mesh.device.set_current()
         for s in (self.stream, self.compute_stream, self._bnd_stream):
             if s is not None:
@@ -779,7 +780,6 @@ class HaloExchange:
         self.global_template.destroy()
         self.x_local.destroy()
         self.y_local.destroy()
-        self._destroyed = True
         if destroy_errors:
             raise RuntimeError("; ".join(destroy_errors))
 

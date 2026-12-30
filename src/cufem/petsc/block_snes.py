@@ -10,7 +10,7 @@ import numpy.typing as npt
 import ufl
 
 from cufem.cufc.frontend.ufl_analysis import prepare_action_form
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._bc import (
@@ -23,7 +23,9 @@ from cufem.petsc._constants import _ConstantTable
 from cufem.petsc._halo import HaloExchange
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    collect_operator_kernel_stats,
     comm_size,
+    copy_value_to_device_buffer,
     create_cuda_vec,
     get_petsc_stream,
     mpi_compile_guard,
@@ -83,9 +85,7 @@ class BlockSNESProblem:
         coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
         coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
         constants: Mapping[ufl.Constant, Any] | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
@@ -121,8 +121,9 @@ class BlockSNESProblem:
         self.n_blocks = n_blocks
         self.comm = comm if comm is not None else PETSc.COMM_SELF
         self.scalar_type = scalar_type
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         self._stream = get_petsc_stream()
-        self._destroyed = False
+        self._closed = False
         self._owned_buffers: list[Any] = []
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
 
@@ -142,9 +143,7 @@ class BlockSNESProblem:
                     mode="residual",
                     scalar_type=scalar_type,
                     device_id=dev,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 )
 
             r_op = mpi_compile_guard(self.comm, _compile_r)
@@ -176,9 +175,7 @@ class BlockSNESProblem:
                         action_coefficient=dc,
                         scalar_type=scalar_type,
                         device_id=dev,
-                        max_regs_32bit=max_regs_32bit,
-                        compile_options=compile_options,
-                        warn_on_spills=warn_on_spills,
+                        compile_options=self._compile_options,
                     )
 
                 j_op = mpi_compile_guard(self.comm, _compile_j)
@@ -196,9 +193,7 @@ class BlockSNESProblem:
                                 mode="diagonal",
                                 scalar_type=scalar_type,
                                 device_id=dev,
-                                max_regs_32bit=max_regs_32bit,
-                                compile_options=compile_options,
-                                warn_on_spills=warn_on_spills,
+                                compile_options=self._compile_options,
                             )
 
                         diag_op = mpi_compile_guard(self.comm, _compile_d)
@@ -507,28 +502,59 @@ class BlockSNESProblem:
         for i, bc_state in enumerate(self._bc_states):
             bc_state.apply_to_vec(sub_vecs[i], owned_only=(self._halos[i] is not None))
 
-    def update_coefficient(
-        self,
-        coeff: ufl.Coefficient,
-        arr: npt.NDArray[Any],
-        *,
-        sync: bool = True,
-    ) -> None:
-        """Update an auxiliary coefficient buffer in-place from a host NumPy array."""
-        if coeff not in self._coeff_bufs_by_obj:
-            raise KeyError(f"Coefficient {coeff!r} was not registered in `coeff_arrays` at init.")
-        buf = self._coeff_bufs_by_obj[coeff]
-        cc = _import_cuda_core()
-        host = np.ascontiguousarray(arr, dtype=self.meshes[0].dtype)
-        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        buf.copy_from(hbuf, stream=self._stream)
-        if sync:
-            self._stream.sync()
+    def mark_coefficients_dirty(self) -> None:
+        """Bump PETSc ``stateIncrease()`` on every Jacobian sub-mat and top-level ``MatNest``."""
         for row in self._jac_sub_mats:
             for sub in row:
                 if sub is not None:
                     sub.stateIncrease()
         self._jac_mat.stateIncrease()
+
+    def update_coefficient(
+        self,
+        coeff: ufl.Coefficient,
+        value: Any,
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Update an auxiliary coefficient buffer from host array, ``Buffer``, or ``VECCUDA``."""
+        if coeff not in self._coeff_bufs_by_obj:
+            raise KeyError(f"Coefficient {coeff!r} was not registered in `coeff_arrays` at init.")
+        buf = self._coeff_bufs_by_obj[coeff]
+        copy_value_to_device_buffer(
+            buf,
+            value,
+            dtype=self.meshes[0].dtype,
+            stream=self._stream,
+            label=f"Coefficient {coeff!r}",
+        )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
+
+    def update_coefficients(
+        self,
+        values: Mapping[ufl.Coefficient, Any],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Batch-update auxiliary coefficient buffers from host or GPU values."""
+        for coeff, value in values.items():
+            if coeff not in self._coeff_bufs_by_obj:
+                raise KeyError(
+                    f"Coefficient {coeff!r} was not registered in `coeff_arrays` at init."
+                )
+            buf = self._coeff_bufs_by_obj[coeff]
+            copy_value_to_device_buffer(
+                buf,
+                value,
+                dtype=self.meshes[0].dtype,
+                stream=self._stream,
+                label=f"Coefficient {coeff!r}",
+            )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
 
     def update_constants(
         self,
@@ -540,11 +566,7 @@ class BlockSNESProblem:
         if self._const_table is None:
             raise RuntimeError("No `constants` table was allocated at init.")
         self._const_table.update_many(constants, sync=sync)
-        for row in self._jac_sub_mats:
-            for sub in row:
-                if sub is not None:
-                    sub.stateIncrease()
-        self._jac_mat.stateIncrease()
+        self.mark_coefficients_dirty()
 
     def _eval_residual(self, snes: Any, u_nest: Any, f_nest: Any) -> None:
         PETSc = _import_petsc()
@@ -706,10 +728,25 @@ class BlockSNESProblem:
         self._update_jacobian(self._snes, u_nest, self._jac_mat, self._jac_mat)
         self._jac_mat.mult(dx_nest, y_nest)
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` across all residual, Jacobian, and diagonal blocks."""
+        stats: dict[str, KernelStats] = {}
+        for i, r_op in enumerate(self.residual_ops):
+            stats.update(collect_operator_kernel_stats(f"residual_{i}", r_op))
+        for i, row in enumerate(self.jac_action_ops):
+            for j, j_op in enumerate(row):
+                if j_op is not None:
+                    stats.update(collect_operator_kernel_stats(f"jac_{i}_{j}", j_op))
+        for i, d_op in enumerate(self.jac_diag_ops):
+            if d_op is not None:
+                stats.update(collect_operator_kernel_stats(f"diag_{i}", d_op))
+        return stats
+
+    def close(self) -> None:
+        """Idempotently destroy PETSc SNES/MatNest/Vecs and release owned GPU buffers/meshes."""
+        if self._closed:
             return
-        self._destroyed = True
+        self._closed = True
         self._snes.destroy()
         self._jac_mat.destroy()
         for row in self._jac_sub_mats:
@@ -721,12 +758,12 @@ class BlockSNESProblem:
             v.destroy()
         for h in self._halos:
             if h is not None:
-                h.destroy()
+                h.close()
         if self._const_table is not None:
-            self._const_table.destroy()
+            self._const_table.close()
             self._const_table = None
         for bc_state in self._bc_states:
-            bc_state.destroy()
+            bc_state.close()
         for buf in self._owned_buffers:
             buf.close()
         self._owned_buffers.clear()
@@ -738,4 +775,4 @@ class BlockSNESProblem:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

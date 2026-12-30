@@ -92,7 +92,7 @@ def test_problem_3d_tet_linear_elasticity_block_jacobi_mms() -> None:
             MeshGPU(
                 coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=3, bc_dofs=bc_dofs
             ) as mesh,
-            MatShell(a, mesh, compile_options=opts, warn_on_spills=False) as shell,
+            MatShell(a, mesh, compile_options=CompileOptions(warn_on_spills=False)) as shell,
         ):
             x_vec, b_vec = shell.create_vecs()
             ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)

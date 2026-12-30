@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -47,6 +48,15 @@ from cufem.runtime.operator import MatrixFreeOperator, compile_form
 
 _LP_PREFIX_COUNTER = itertools.count(1)
 _NLP_PREFIX_COUNTER = itertools.count(1)
+
+
+def _merge_compile_options(
+    compile_options: CompileOptions | None,
+    max_regs_32bit: int,
+    warn_on_spills: bool,
+) -> CompileOptions:
+    base = compile_options or CompileOptions()
+    return replace(base, max_regs_32bit=max_regs_32bit, warn_on_spills=warn_on_spills)
 
 
 def _upload_op_bindings(
@@ -130,9 +140,7 @@ def mat_shell(
             coeff_dofmaps=info.coeff_dofmaps or None,
             constants=info.constants_map or None,
             compile_diagonal=compile_diagonal,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             owned_meshes=owned_meshes,
         )
     except Exception:
@@ -288,6 +296,7 @@ class LinearProblem:
                 if P is not None
                 else None
             )
+            copts = _merge_compile_options(compile_options, max_regs_32bit, warn_on_spills)
             self.shell = MatShell(
                 a,
                 self.mesh_gpu,
@@ -296,9 +305,7 @@ class LinearProblem:
                 coeff_dofmaps=self._info_a.coeff_dofmaps or None,
                 constants=self._info_a.constants_map or None,
                 compile_diagonal=compile_diagonal,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=copts,
             )
             self.p_shell: MatShell | None = (
                 MatShell(
@@ -309,9 +316,7 @@ class LinearProblem:
                     coeff_dofmaps=self._info_p.coeff_dofmaps or None,
                     constants=self._info_p.constants_map or None,
                     compile_diagonal=compile_diagonal,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=copts,
                 )
                 if (P is not None and self._info_p is not None)
                 else None
@@ -521,10 +526,10 @@ class LinearProblem:
                 obj.destroy()
         p_shell = getattr(self, "p_shell", None)
         if p_shell is not None:
-            p_shell.destroy()
+            p_shell.close()
         shell = getattr(self, "shell", None)
         if shell is not None:
-            shell.destroy()
+            shell.close()
         for buf in self._owned_rhs_bufs:
             buf.close()
         self._owned_rhs_bufs.clear()
@@ -701,9 +706,9 @@ class NonlinearProblem:
                     coeff_arrays=coeff_arrays or None,
                     coeff_dofmaps=coeff_dofmaps or None,
                     constants=self._all_consts_map or None,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=_merge_compile_options(
+                        compile_options, max_regs_32bit, warn_on_spills
+                    ),
                 )
                 self.snes = self.problem.snes
                 self.u_vec = self.problem.create_nest_vec()
@@ -788,13 +793,13 @@ class NonlinearProblem:
                 u_single,
                 self.mesh_gpu,
                 comm=self.comm,
-                P_form=P,
+                P=P,
                 coeff_arrays=self._info.coeff_arrays or None,
                 coeff_dofmaps=self._info.coeff_dofmaps or None,
                 constants=constants_single or None,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=_merge_compile_options(
+                    compile_options, max_regs_32bit, warn_on_spills
+                ),
                 cache_jacobian_data=cache_jacobian_data,
             )
             self.snes = self.problem.snes
@@ -966,7 +971,7 @@ class NonlinearProblem:
             u_vec.destroy()
         prob = getattr(self, "problem", None)
         if prob is not None:
-            prob.destroy()
+            prob.close()
         if self._is_nested:
             for m in self._meshes:
                 m.close()
@@ -1038,9 +1043,7 @@ def block_snes_problem(
             coeff_arrays=coeff_arrays or None,
             coeff_dofmaps=coeff_dofmaps or None,
             constants=constants_map or None,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             owned_meshes=meshes,
         )
     except Exception:
@@ -1124,10 +1127,8 @@ def block_mat_shell(
             coeff_arrays=coeff_arrays or None,
             coeff_dofmaps=coeff_dofmaps or None,
             constants=constants_map or None,
-            P_form=P,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            P=P,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             owned_meshes=meshes,
         )
     except Exception:
@@ -1203,13 +1204,11 @@ def snes_problem(
             u,
             mesh_gpu,
             comm=comm,
-            P_form=P_form,
+            P=P_form,
             coeff_arrays=coeff_arrays_idx or None,
             coeff_dofmaps=coeff_dms_idx or None,
             constants=constants_map or None,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             cache_jacobian_data=cache_jacobian_data,
             owned_meshes=owned_meshes,
         )
@@ -1308,7 +1307,7 @@ def ts_problem(
             u_dot,
             mesh_gpu,
             rhs_form=rhs_form,
-            P_form=P_form,
+            P=P_form,
             shift_constant=shift_constant,
             time_constant=time_constant,
             comm=comm,
@@ -1320,10 +1319,8 @@ def ts_problem(
             ts_type=ts_type,
             bdf_order=bdf_order,
             adapt_type=adapt_type,
-            options_prefix=options_prefix,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            petsc_options_prefix=options_prefix,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             autotune=autotune,
             cache_jacobian_data=cache_jacobian_data,
             owned_meshes=owned_meshes,
@@ -1531,11 +1528,9 @@ def p_multigrid(
             coarse_max_it=coarse_max_it,
             cycle_type=cycle_type,
             mg_type=mg_type,
-            options_prefix=options_prefix,
+            petsc_options_prefix=options_prefix,
             petsc_options=petsc_options,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
+            compile_options=_merge_compile_options(compile_options, max_regs_32bit, warn_on_spills),
             owned_meshes=owned_meshes,
         )
         # Ownership of assembled_coarse and owned_meshes transferred to pmg
@@ -1552,7 +1547,7 @@ def p_multigrid(
                     v.destroy()
     except Exception:
         if pmg is not None:
-            pmg.destroy()
+            pmg.close()
         else:
             if assembled_coarse is not None:
                 assembled_coarse.destroy()

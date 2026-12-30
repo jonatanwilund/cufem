@@ -179,6 +179,70 @@ def resolve_device_id(comm: Any | None = None, device_id: int | None = None) -> 
     return 0
 
 
+def is_petsc_cuda_vec(obj: Any) -> bool:
+    """Return True if ``obj`` looks like a PETSc ``VECCUDA`` vector."""
+    return hasattr(obj, "getCUDAHandle") and hasattr(obj, "getLocalSize")
+
+
+def is_cuda_buffer(obj: Any) -> bool:
+    """Return True if ``obj`` looks like a ``cuda.core.Buffer`` device buffer."""
+    return hasattr(obj, "handle") and hasattr(obj, "size")
+
+
+def copy_value_to_device_buffer(
+    dst_buf: Any,
+    value: Any,
+    *,
+    dtype: Any,
+    stream: Any,
+    label: str = "coefficient",
+) -> None:
+    """Copy a host array, ``cuda.core.Buffer``, or PETSc ``VECCUDA`` into ``dst_buf``."""
+    if is_cuda_buffer(value):
+        if int(value.size) != int(dst_buf.size):
+            raise ValueError(
+                f"{label} GPU buffer size ({int(value.size)} bytes) does not match "
+                f"target buffer ({int(dst_buf.size)} bytes)."
+            )
+        dst_buf.copy_from(value, stream=stream)
+        return
+    if is_petsc_cuda_vec(value):
+        validate_cuda_vec(value)
+        with petsc_vec_buffer(value, "r") as d_src:
+            if int(d_src.size) != int(dst_buf.size):
+                raise ValueError(
+                    f"{label} PETSc Vec size ({int(d_src.size)} bytes) does not match "
+                    f"target buffer ({int(dst_buf.size)} bytes)."
+                )
+            dst_buf.copy_from(d_src, stream=stream)
+        return
+    host = np.ascontiguousarray(value, dtype=dtype)
+    if host.nbytes != int(dst_buf.size):
+        raise ValueError(
+            f"{label} array size ({host.nbytes} bytes) does not match "
+            f"GPU buffer ({int(dst_buf.size)} bytes)."
+        )
+    cc = _import_cuda_core()
+    hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
+    dst_buf.copy_from(hbuf, stream=stream)
+
+
+def collect_operator_kernel_stats(prefix: str, op: Any | None) -> dict[str, Any]:
+    """Collect ``KernelStats`` for ``op``, its ``extra_operators``, and ``qdata_setup_op``."""
+    if op is None:
+        return {}
+    stats: dict[str, Any] = {prefix: op.compiled.stats}
+    qsetup = getattr(op, "qdata_setup_op", None)
+    if qsetup is not None:
+        stats[f"{prefix}_qdata_setup"] = qsetup.compiled.stats
+    for idx, extra in enumerate(getattr(op, "extra_operators", ())):
+        stats[f"{prefix}_extra_{idx}"] = extra.compiled.stats
+        eq = getattr(extra, "qdata_setup_op", None)
+        if eq is not None:
+            stats[f"{prefix}_extra_{idx}_qdata_setup"] = eq.compiled.stats
+    return stats
+
+
 def validate_cuda_vec(vec: Any) -> None:
     """Raise ``TypeError`` if ``vec`` is not a GPU-resident PETSc ``VECCUDA`` vector."""
     vec_type = str(vec.getType())

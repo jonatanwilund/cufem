@@ -9,11 +9,12 @@ import numpy as np
 import ufl
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName, cpp_scalar_type
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats, _import_cuda_core
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel
 from cufem.petsc._halo import HaloExchange
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    collect_operator_kernel_stats,
     get_petsc_stream,
     mpi_compile_guard,
     petsc_scalar_type,
@@ -218,9 +219,7 @@ class BlockJacobiPC:
         constants_buffer: Any | None = None,
         state_vec_getter: Callable[[], tuple[int, Any]] | None = None,
         dynamic_vecs_getter: Callable[[], dict[int, Any]] | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = False,
     ) -> None:
         scalar_type = petsc_scalar_type()
         if mesh.scalar_type != scalar_type:
@@ -228,6 +227,7 @@ class BlockJacobiPC:
                 f"MeshGPU scalar_type={mesh.scalar_type!r} does not match "
                 f"PETSc ScalarType={scalar_type!r}."
             )
+        opts = compile_options or CompileOptions()
         self.mesh = mesh
         self.block_size = mesh.block_size
         self.scalar_type = scalar_type
@@ -243,9 +243,7 @@ class BlockJacobiPC:
                 mode="block_diagonal",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=opts,
             )
 
         self.block_diag_op: MatrixFreeOperator = (
@@ -287,20 +285,18 @@ class BlockJacobiPC:
             return compile_cuda_kernel(
                 src,
                 f"cufc_invert_nodal_blocks_b{b}",
-                options=compile_options,
+                options=opts,
                 device_id=mesh.device_id,
                 block_size=inv_tpb,
-                warn_on_spills=True,
             )
 
         def _compile_app() -> Any:
             return compile_cuda_kernel(
                 src,
                 f"cufc_apply_nodal_blocks_b{b}",
-                options=compile_options,
+                options=opts,
                 device_id=mesh.device_id,
                 block_size=256,
-                warn_on_spills=True,
             )
 
         self._invert_ker = (
@@ -318,7 +314,7 @@ class BlockJacobiPC:
         self._last_mat_state: int = -1
         self._inv_scale: float = 1.0
         self._ctx = _BlockJacobiContext(self)
-        self._destroyed = False
+        self._closed = False
 
     def attach(self, pc: Any) -> None:
         """Configure a PETSc ``PC`` to use this GPU Point-Block Jacobi preconditioner."""
@@ -480,9 +476,20 @@ class BlockJacobiPC:
         if self._inv_scale != 1.0:
             y.scale(self._inv_scale)
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` for block-diagonal assembly, invert, and apply."""
+        stats: dict[str, KernelStats] = collect_operator_kernel_stats(
+            "block_diag_asm", self.block_diag_op
+        )
+        stats["block_diag_inv"] = self._invert_ker.stats
+        stats["block_diag_apply"] = self._apply_ker.stats
+        return stats
+
+    def close(self) -> None:
+        """Idempotently release GPU buffers and MPI scatters owned by this preconditioner."""
+        if self._closed:
             return
+        self._closed = True
         if self._block_scatter is not None:
             self._block_scatter.destroy()
             self._block_scatter = None
@@ -495,10 +502,9 @@ class BlockJacobiPC:
         if self._d_blocks is not None:
             self._d_blocks.close()
             self._d_blocks = None
-        self._destroyed = True
 
     def __enter__(self) -> BlockJacobiPC:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

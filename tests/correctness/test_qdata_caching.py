@@ -182,7 +182,6 @@ def test_snes_qdata_caching_and_dirty_invalidation() -> None:
     u1 = 0.3 * rng.standard_normal(n_dofs)
     dx_np = rng.standard_normal(n_dofs)
 
-    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dofmap) as mesh,
         SNESProblem(
@@ -191,9 +190,8 @@ def test_snes_qdata_caching_and_dirty_invalidation() -> None:
             mesh,
             coeff_arrays={kappa: k0},
             constants={alpha: 1.5},
-            compile_options=opts,
+            compile_options=CompileOptions(warn_on_spills=False),
             cache_jacobian_data=False,
-            warn_on_spills=False,
         ) as p_ref,
         SNESProblem(
             F,
@@ -201,9 +199,8 @@ def test_snes_qdata_caching_and_dirty_invalidation() -> None:
             mesh,
             coeff_arrays={kappa: k0},
             constants={alpha: 1.5},
-            compile_options=opts,
+            compile_options=CompileOptions(warn_on_spills=False),
             cache_jacobian_data=True,
-            warn_on_spills=False,
         ) as p_qd,
     ):
         assert p_qd.jac_action_op.qdata_setup_op is not None
@@ -270,7 +267,6 @@ def test_ts_qdata_caching_shift_and_bdf_history() -> None:
     u_init = 0.2 * np.sin(np.pi * dof_coords[:, 0]) * np.sin(np.pi * dof_coords[:, 1])
     dx_np = rng.standard_normal(n_dofs)
 
-    opts = CompileOptions()
     with (
         MeshGPU(coords, cells, dofmap) as mesh,
         TSProblem(
@@ -280,9 +276,8 @@ def test_ts_qdata_caching_shift_and_bdf_history() -> None:
             mesh,
             ts_type="bdf",
             bdf_order=2,
-            compile_options=opts,
+            compile_options=CompileOptions(warn_on_spills=False),
             cache_jacobian_data=False,
-            warn_on_spills=False,
         ) as p_ref,
         TSProblem(
             F,
@@ -291,9 +286,8 @@ def test_ts_qdata_caching_shift_and_bdf_history() -> None:
             mesh,
             ts_type="bdf",
             bdf_order=2,
-            compile_options=opts,
+            compile_options=CompileOptions(warn_on_spills=False),
             cache_jacobian_data=True,
-            warn_on_spills=False,
         ) as p_qd,
     ):
         assert p_qd.ijac_action_op.qdata_setup_op is not None

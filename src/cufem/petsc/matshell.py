@@ -9,7 +9,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufem.cufc.jit.introspection import _import_cuda_core
+from cufem.cufc.jit.introspection import KernelStats
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._bc import (
@@ -22,7 +22,9 @@ from cufem.petsc._halo import HaloExchange, launch_bound_op
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.vec_interop import (
     _import_petsc,
+    collect_operator_kernel_stats,
     comm_size,
+    copy_value_to_device_buffer,
     create_cuda_vec,
     get_petsc_stream,
     is_cell_everywhere_form,
@@ -78,9 +80,7 @@ class MatShell:
         coeff_dofmaps: Mapping[Any, npt.NDArray[Any]] | None = None,
         constants: Mapping[ufl.Constant, Any] | npt.NDArray[Any] | Sequence[float] | None = None,
         compile_diagonal: bool = True,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
@@ -96,9 +96,7 @@ class MatShell:
         self.trial_mesh = trial_mesh if trial_mesh is not None else mesh
         self.comm = comm if comm is not None else PETSc.COMM_SELF
         self.scalar_type = scalar_type
-        self._max_regs_32bit = max_regs_32bit
-        self._compile_options = compile_options
-        self._warn_on_spills = warn_on_spills
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         self._stream = get_petsc_stream()
         mesh.bind_stream(self._stream)
         self.trial_mesh.bind_stream(self._stream)
@@ -132,9 +130,7 @@ class MatShell:
                 mode="action",
                 scalar_type=scalar_type,
                 device_id=mesh.device_id,
-                max_regs_32bit=max_regs_32bit,
-                compile_options=compile_options,
-                warn_on_spills=warn_on_spills,
+                compile_options=self._compile_options,
                 use_active_cells=self._use_overlap,
             ),
         )
@@ -151,9 +147,7 @@ class MatShell:
                         mode="diagonal",
                         scalar_type=scalar_type,
                         device_id=mesh.device_id,
-                        max_regs_32bit=max_regs_32bit,
-                        compile_options=compile_options,
-                        warn_on_spills=warn_on_spills,
+                        compile_options=self._compile_options,
                     ),
                 )
 
@@ -205,7 +199,7 @@ class MatShell:
         self._extract_bc_kernel: Any | None = None
         self._action_flops = operator_total_flops(self.action_op, self.mesh)
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
-        self._destroyed = False
+        self._closed = False
 
     def attach_block_jacobi(self, pc: Any) -> BlockJacobiPC:
         """Lazily compile & attach a GPU Point-Block Jacobi PC for coupled vector operators."""
@@ -216,9 +210,7 @@ class MatShell:
                 comm=self.comm,
                 halo=self._row_halo,
                 constants_buffer=self._constants_buffer,
-                max_regs_32bit=self._max_regs_32bit,
                 compile_options=self._compile_options,
-                warn_on_spills=self._warn_on_spills,
             )
             bj_dms = self._bind_coeff_dms_for_op(bj.block_diag_op)
             if bj_dms:
@@ -376,34 +368,53 @@ class MatShell:
         self._stream.sync()
         self._invalidate_bindings()
 
+    def mark_coefficients_dirty(self) -> None:
+        """Notify PETSc and attached preconditioners that GPU coefficient/constant data changed."""
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.invalidate()
+        self._mat.stateIncrease()
+
     def update_coefficient(
         self,
         key: int | ufl.Coefficient,
-        arr: npt.NDArray[Any],
+        value: Any,
         *,
         sync: bool = True,
     ) -> None:
-        """Update an already-registered coefficient buffer in-place (zero reallocation)."""
+        """Update a registered coefficient buffer from host array, ``Buffer``, or ``VECCUDA``."""
         c_obj = self._resolve_coeff_key(key)
         buf = self._coeff_bufs_by_obj.get(c_obj)
         if buf is None:
             raise KeyError(
                 f"Coefficient {key!r} was not registered via `coeff_arrays`/`set_coefficients`."
             )
-        host = np.ascontiguousarray(arr, dtype=self.mesh.dtype)
-        if host.nbytes != buf.size:
-            raise ValueError(
-                f"Coefficient array size ({host.nbytes} bytes) does not match "
-                f"GPU buffer ({buf.size} bytes)."
-            )
-        cc = _import_cuda_core()
-        hbuf = cc.Buffer.from_handle(host.ctypes.data, host.nbytes, owner=host)
-        buf.copy_from(hbuf, stream=self._stream)
+        copy_value_to_device_buffer(
+            buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+        )
         if sync:
             self._stream.sync()
-        if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.invalidate()
-        self._mat.stateIncrease()
+        self.mark_coefficients_dirty()
+
+    def update_coefficients(
+        self,
+        values: Mapping[Any, Any],
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Batch-update registered coefficient buffers from host or GPU values."""
+        for key, value in values.items():
+            c_obj = self._resolve_coeff_key(key)
+            buf = self._coeff_bufs_by_obj.get(c_obj)
+            if buf is None:
+                raise KeyError(
+                    f"Coefficient {key!r} was not registered via `coeff_arrays`/`set_coefficients`."
+                )
+            copy_value_to_device_buffer(
+                buf, value, dtype=self.mesh.dtype, stream=self._stream, label=f"Coefficient {key!r}"
+            )
+        if sync:
+            self._stream.sync()
+        self.mark_coefficients_dirty()
 
     def update_constants(
         self,
@@ -415,9 +426,7 @@ class MatShell:
         if self._const_table is None:
             raise RuntimeError("No `constants` buffer was allocated at init.")
         self._apply_constants_values(self._const_table, constants, sync=sync)
-        if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.invalidate()
-        self._mat.stateIncrease()
+        self.mark_coefficients_dirty()
 
     def set_nullspace(
         self,
@@ -533,9 +542,7 @@ class MatShell:
                     mode="adjoint_action",
                     scalar_type=self.scalar_type,
                     device_id=self.mesh.device_id,
-                    max_regs_32bit=self._max_regs_32bit,
                     compile_options=self._compile_options,
-                    warn_on_spills=self._warn_on_spills,
                 ),
             )
             if self._const_table is not None:
@@ -607,9 +614,7 @@ class MatShell:
                     mode="diagonal",
                     scalar_type=self.scalar_type,
                     device_id=self.mesh.device_id,
-                    max_regs_32bit=self._max_regs_32bit,
                     compile_options=self._compile_options,
-                    warn_on_spills=self._warn_on_spills,
                 ),
             )
             if self._const_table is not None:
@@ -658,31 +663,12 @@ class MatShell:
             out_vec = ag_vec
         assert ag_vec is not None
 
-        saved_row_mask = self.mesh.d_bc_mask
-        saved_col_mask = self.trial_mesh.d_bc_mask
-        self.mesh.d_bc_mask = None
-        self.trial_mesh.d_bc_mask = None
-        try:
-            with petsc_vec_buffer(out_vec, "w") as d_out:
-                if is_petsc_in:
-                    with petsc_vec_buffer(g_bc_input, "r") as d_g_in:
-                        self.action_op.apply_device(
-                            self.mesh,
-                            d_g_in,
-                            d_out,
-                            stream=self._stream,
-                            coeff_buffers=self._action_coeff_buffers,
-                            coeff_dofmaps=self._action_coeff_dms or None,
-                            constants_buffer=self._constants_buffer,
-                            zero_output=True,
-                            trial_mesh=None if is_sq else self.trial_mesh,
-                            trial_bc_mask=np.uint64(0),
-                            apply_bc_identity=False,
-                        )
-                else:
+        with petsc_vec_buffer(out_vec, "w") as d_out:
+            if is_petsc_in:
+                with petsc_vec_buffer(g_bc_input, "r") as d_g_in:
                     self.action_op.apply_device(
                         self.mesh,
-                        g_bc_input,
+                        d_g_in,
                         d_out,
                         stream=self._stream,
                         coeff_buffers=self._action_coeff_buffers,
@@ -692,15 +678,28 @@ class MatShell:
                         trial_mesh=None if is_sq else self.trial_mesh,
                         trial_bc_mask=np.uint64(0),
                         apply_bc_identity=False,
+                        apply_bc_mask=False,
                     )
-            if self._row_halo is not None:
-                self._row_halo.local_to_global_add(out_vec, ag_vec, zero_output=True)
-            b_vec.axpy(-1.0, ag_vec)
-        finally:
-            self.mesh.d_bc_mask = saved_row_mask
-            self.trial_mesh.d_bc_mask = saved_col_mask
-            if owns_tmp:
-                ag_vec.destroy()
+            else:
+                self.action_op.apply_device(
+                    self.mesh,
+                    g_bc_input,
+                    d_out,
+                    stream=self._stream,
+                    coeff_buffers=self._action_coeff_buffers,
+                    coeff_dofmaps=self._action_coeff_dms or None,
+                    constants_buffer=self._constants_buffer,
+                    zero_output=True,
+                    trial_mesh=None if is_sq else self.trial_mesh,
+                    trial_bc_mask=np.uint64(0),
+                    apply_bc_identity=False,
+                    apply_bc_mask=False,
+                )
+        if self._row_halo is not None:
+            self._row_halo.local_to_global_add(out_vec, ag_vec, zero_output=True)
+        b_vec.axpy(-1.0, ag_vec)
+        if owns_tmp:
+            ag_vec.destroy()
 
     def lift_rhs(self, b: Any, g: Any | None = None) -> None:
         """Apply inhomogeneous Dirichlet lifting ``b <- b - A_raw * g_bc; b[bc] = g[bc]`` on GPU.
@@ -793,12 +792,22 @@ class MatShell:
             for buf in tmp_bufs:
                 buf.close()
 
-    def destroy(self) -> None:
-        """Destroy the PETSc Mat and release any owned auxiliary GPU buffers."""
-        if self._destroyed:
-            return
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` for this shell and any attached ``BlockJacobiPC``."""
+        stats: dict[str, KernelStats] = collect_operator_kernel_stats("action", self.action_op)
+        stats.update(collect_operator_kernel_stats("diagonal", self.diagonal_op))
+        stats.update(collect_operator_kernel_stats("adjoint", self.adjoint_op))
         if self._block_jacobi_pc is not None:
-            self._block_jacobi_pc.destroy()
+            stats.update(self._block_jacobi_pc.kernel_stats())
+        return stats
+
+    def close(self) -> None:
+        """Idempotently destroy the PETSc Mat and release owned GPU buffers/meshes."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.close()
             self._block_jacobi_pc = None
         if self._bound_action_int is not None:
             self._bound_action_int.close()
@@ -807,16 +816,16 @@ class MatShell:
             self._bound_action_bnd.close()
             self._bound_action_bnd = None
         if self._col_halo is not None and self._col_halo is not self._row_halo:
-            self._col_halo.destroy()
+            self._col_halo.close()
         if self._row_halo is not None:
-            self._row_halo.destroy()
+            self._row_halo.close()
         self._row_halo = None
         self._col_halo = None
         for ns in self._nullspaces:
             ns.destroy()
         self._nullspaces.clear()
         if self._const_table is not None:
-            self._const_table.destroy()
+            self._const_table.close()
             self._const_table = None
         self._mat.destroy()
         for buf in self._owned_buffers:
@@ -825,10 +834,9 @@ class MatShell:
         for m in self._owned_meshes:
             m.close()
         self._owned_meshes.clear()
-        self._destroyed = True
 
     def __enter__(self) -> MatShell:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

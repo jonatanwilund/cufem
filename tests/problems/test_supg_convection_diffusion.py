@@ -81,7 +81,10 @@ def test_problem_2d_supg_convection_diffusion_mms_and_adjoint(
         with (
             MeshGPU(coords, cells, dofmap, num_dofs=dof_coords.shape[0], bc_dofs=bc_dofs) as mesh,
             MatShell(
-                a_supg, mesh, constants=[tau_val], compile_options=opts, warn_on_spills=False
+                a_supg,
+                mesh,
+                constants=[tau_val],
+                compile_options=CompileOptions(warn_on_spills=False),
             ) as shell,
         ):
             assert_zero_spills(shell.action_op, shell.diagonal_op)
@@ -169,7 +172,9 @@ def test_problem_2d_supg_suppresses_boundary_layer_oscillations() -> None:
     sols: dict[str, np.ndarray] = {}
     with (
         MeshGPU(coords, cells, dofmap, num_dofs=dof_coords.shape[0], bc_dofs=bc_dofs) as mesh,
-        MatShell(a, mesh, constants=[0.0], compile_options=opts, warn_on_spills=False) as shell,
+        MatShell(
+            a, mesh, constants=[0.0], compile_options=CompileOptions(warn_on_spills=False)
+        ) as shell,
     ):
         assert_zero_spills(shell.action_op, shell.diagonal_op)
         for label, tau_val in (("galerkin", 0.0), ("supg", tau_supg)):

@@ -98,7 +98,10 @@ def test_problem_2d_sipg_dg_poisson_mms(
             mesh.set_exterior_facets(ext_f)
             mesh.set_interior_facets(int_f)
             with MatShell(
-                a_sipg, mesh, constants=[gamma_val], compile_options=opts, warn_on_spills=False
+                a_sipg,
+                mesh,
+                constants=[gamma_val],
+                compile_options=CompileOptions(warn_on_spills=False),
             ) as shell:
                 assert_zero_spills(shell.action_op, shell.diagonal_op)
                 x_vec, b_vec = shell.create_vecs()

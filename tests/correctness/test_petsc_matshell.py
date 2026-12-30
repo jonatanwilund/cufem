@@ -485,7 +485,6 @@ def test_compact_bc_helpers_and_refresh() -> None:
     """Verify compact O(num_bc_dofs) BC helpers (mult, multAdd, diag, BlockJacobi, refresh_bcs)."""
     from cufem.petsc import BlockJacobiPC, SNESProblem
 
-    opts = CompileOptions()
     coords, coord_dm = _unit_square_triangles(4, 4)
     dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 1)
     n_sc = dof_coords.shape[0]
@@ -506,7 +505,7 @@ def test_compact_bc_helpers_and_refresh() -> None:
     a_s = (ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) + u_s * v_s) * ufl.dx
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=left_nodes) as mesh_s,
-        MatShell(a_s, mesh_s, compile_options=opts, warn_on_spills=False) as shell,
+        MatShell(a_s, mesh_s, compile_options=CompileOptions(warn_on_spills=False)) as shell,
     ):
         x, y = shell.create_vecs()
         y2 = shell.create_vecs()[0]
@@ -537,9 +536,9 @@ def test_compact_bc_helpers_and_refresh() -> None:
     a_v = (ufl.inner(ufl.grad(u_v), ufl.grad(v_v)) + u_v[0] * v_v[1] + ufl.inner(u_v, v_v)) * ufl.dx
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_sc, block_size=bs, bc_dofs=bc_left) as mesh_v,
-        MatShell(a_v, mesh_v, compile_options=opts, warn_on_spills=False) as shell_v,
+        MatShell(a_v, mesh_v, compile_options=CompileOptions(warn_on_spills=False)) as shell_v,
     ):
-        bj = BlockJacobiPC(a_v, mesh_v, compile_options=opts, warn_on_spills=False)
+        bj = BlockJacobiPC(a_v, mesh_v, compile_options=CompileOptions(warn_on_spills=False))
         pc_v = PETSc.PC().create(comm=PETSc.COMM_SELF)
         x_v, y_v = shell_v.create_vecs()
         try:
@@ -556,7 +555,7 @@ def test_compact_bc_helpers_and_refresh() -> None:
             x_v.destroy()
             y_v.destroy()
             pc_v.destroy()
-            bj.destroy()
+            bj.close()
 
     # 3. SNESProblem.refresh_bcs() changing BC count (left -> both -> empty)
     w = ufl.Coefficient(V_s)
@@ -566,7 +565,7 @@ def test_compact_bc_helpers_and_refresh() -> None:
         MeshGPU(
             coords, coord_dm, dofmap, num_dofs=n_sc, bc_dofs=left_nodes, bc_values=g_left
         ) as mesh_r,
-        SNESProblem(F, w, mesh_r, compile_options=opts, warn_on_spills=False) as prob,
+        SNESProblem(F, w, mesh_r, compile_options=CompileOptions(warn_on_spills=False)) as prob,
     ):
         prob.snes.setTolerances(rtol=1e-11, atol=1e-12, max_it=20)
         u_sol = prob.create_vec()
@@ -762,7 +761,6 @@ def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
     u_np = rng.standard_normal(n_sc)
     ud_np = rng.standard_normal(n_sc)
     dx_np = rng.standard_normal(n_sc)
-    opts = CompileOptions(use_cache=True)
 
     F_snes = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
     P_snes = (kappa * ufl.inner(ufl.grad(ut), ufl.grad(v)) + alpha * ut * v) * ufl.dx
@@ -771,11 +769,10 @@ def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
         F_snes,
         u,
         mesh_s,
-        P_form=P_snes,
+        P=P_snes,
         coeff_arrays={kappa: kappa_np},
         constants={alpha: 2.0},
-        compile_options=opts,
-        warn_on_spills=False,
+        compile_options=CompileOptions(use_cache=True, warn_on_spills=False),
         owned_meshes=(mesh_s,),
     ) as prob:
         uv, dxv, yj, yp, dj, dp = (prob.create_vec() for _ in range(6))
@@ -811,12 +808,11 @@ def test_snes_and_ts_prebound_p_form_with_coeff_and_const() -> None:
         u,
         udot,
         mesh_t,
-        P_form=P_ts,
+        P=P_ts,
         shift_constant=shift_c,
         coeff_arrays={kappa: kappa_np},
         constants={alpha: 2.0},
-        compile_options=opts,
-        warn_on_spills=False,
+        compile_options=CompileOptions(use_cache=True, warn_on_spills=False),
         owned_meshes=(mesh_t,),
     ) as prob:
         uv, udv, dxv, yj, yp, dj, dp = (prob.create_vec() for _ in range(7))

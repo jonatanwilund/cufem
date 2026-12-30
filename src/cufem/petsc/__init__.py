@@ -3,8 +3,20 @@
 from cufem.petsc.block_jacobi import BlockJacobiPC
 from cufem.petsc.block_matshell import BlockMatShell
 from cufem.petsc.block_snes import BlockSNESProblem
+from cufem.petsc.config import (
+    BDF,
+    PMG,
+    BlockJacobi,
+    FieldSplit,
+    Krylov,
+    Newton,
+    Nullspace,
+    Smoother,
+    TimeMethod,
+)
 from cufem.petsc.matshell import MatShell
 from cufem.petsc.pmultigrid import PMultigrid, PTransferMat
+from cufem.petsc.result import ConvergenceError, SolveResult
 from cufem.petsc.snes import SNESProblem
 from cufem.petsc.ts import TSProblem
 from cufem.petsc.vec_interop import (
@@ -22,14 +34,25 @@ from cufem.petsc.vec_interop import (
 )
 
 __all__ = [
+    "BDF",
+    "PMG",
+    "BlockJacobi",
     "BlockJacobiPC",
     "BlockMatShell",
     "BlockSNESProblem",
+    "ConvergenceError",
+    "FieldSplit",
+    "Krylov",
     "MatShell",
+    "Newton",
+    "Nullspace",
     "PMultigrid",
     "PTransferMat",
     "SNESProblem",
+    "Smoother",
+    "SolveResult",
     "TSProblem",
+    "TimeMethod",
     "comm_size",
     "create_cuda_vec",
     "cuda_pointer_device_id",

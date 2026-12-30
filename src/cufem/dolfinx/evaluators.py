@@ -284,7 +284,7 @@ class _CompiledFormBase:
             return
         self._destroyed = True
         for sc in self._coeff_scatters.values():
-            sc.destroy()
+            sc.close()
         self._coeff_scatters.clear()
         for b in self._owned_bufs:
             b.close()
@@ -541,7 +541,7 @@ class CompiledVector(_CompiledFormBase):
             self._d_zeros.close()
             self._d_zeros = None
         if self._halo is not None:
-            self._halo.destroy()
+            self._halo.close()
             self._halo = None
         super().destroy()
 

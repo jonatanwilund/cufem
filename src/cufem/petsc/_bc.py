@@ -325,7 +325,7 @@ class _BCResidualState:
                 self.mesh.d_bc_values if self.mesh.d_bc_values is not None else np.uint64(0)
             )
 
-    def destroy(self) -> None:
+    def close(self) -> None:
         if self.d_g_bc is not None:
             self.d_g_bc.close()
             self.d_g_bc = None

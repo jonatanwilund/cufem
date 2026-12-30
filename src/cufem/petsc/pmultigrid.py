@@ -14,6 +14,7 @@ import ufl
 
 from cufem.cufc.codegen.cuda_emitter import ScalarTypeName, cpp_scalar_type, emit_constant_array
 from cufem.cufc.frontend.basix_tables import extract_basix_element, extract_tp_1d_factors
+from cufem.cufc.jit.introspection import KernelStats
 from cufem.cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufem.cufc.optimize.strategy import DofmapLayout
 from cufem.petsc._halo import HaloExchange
@@ -768,7 +769,7 @@ class PTransferMat:
         self._mat.setPythonContext(self._ctx)
         self._mat.setVecType(PETSc.Vec.Type.CUDA)
         self._mat.setUp()
-        self._destroyed = False
+        self._closed = False
 
     @property
     def mat(self) -> Any:
@@ -821,24 +822,32 @@ class PTransferMat:
             return
         self._launch_transfer(self.restrict_kernel, x_fine, y_coarse)
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` for prolongation and restriction kernels."""
+        return {
+            "prolong": self.prolong_kernel.stats,
+            "restrict": self.restrict_kernel.stats,
+        }
+
+    def close(self) -> None:
+        """Idempotently destroy PETSc transfer Mat and release owned GPU buffers/halos."""
+        if self._closed:
             return
+        self._closed = True
         if self._coarse_halo is not None:
-            self._coarse_halo.destroy()
+            self._coarse_halo.close()
             self._coarse_halo = None
         if self._fine_halo is not None:
-            self._fine_halo.destroy()
+            self._fine_halo.close()
             self._fine_halo = None
         self._mat.destroy()
         self._d_inv_mult.close()
-        self._destroyed = True
 
     def __enter__(self) -> PTransferMat:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()
 
 
 class PMultigrid:
@@ -885,11 +894,9 @@ class PMultigrid:
         coarse_max_it: int = 100,
         cycle_type: str = "v",
         mg_type: str = "multiplicative",
-        options_prefix: str | None = None,
+        petsc_options_prefix: str | None = None,
         petsc_options: Mapping[str, Any] | None = None,
-        max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
-        warn_on_spills: bool = True,
         owned_meshes: Sequence[MeshGPU] = (),
     ) -> None:
         PETSc = _import_petsc()
@@ -949,7 +956,8 @@ class PMultigrid:
         self.coarse_max_it = coarse_max_it
         self.cycle_type = cycle_type.lower()
         self.mg_type = mg_type.lower()
-        self._options_prefix = options_prefix
+        self._options_prefix = petsc_options_prefix
+        self._compile_options: CompileOptions = compile_options or CompileOptions()
         self._petsc_options: dict[str, Any] = dict(petsc_options) if petsc_options else {}
         self._applied_option_keys: list[str] = []
         self._nullspaces: list[Any] = []
@@ -957,7 +965,7 @@ class PMultigrid:
         self._owned_shells: list[MatShell] = []
         self._owned_meshes: list[MeshGPU] = list(owned_meshes)
         self.transfers: list[PTransferMat] = []
-        self._destroyed = False
+        self._closed = False
 
         try:
             for idx, (form, mesh, _) in enumerate(levels):
@@ -980,9 +988,7 @@ class PMultigrid:
                     coeff_dofmaps=c_dm or None,
                     constants=consts if consts is not None else None,
                     compile_diagonal=True,
-                    max_regs_32bit=max_regs_32bit,
-                    compile_options=compile_options,
-                    warn_on_spills=warn_on_spills,
+                    compile_options=self._compile_options,
                 )
                 self.level_shells.append(sh)
                 self._owned_shells.append(sh)
@@ -999,11 +1005,11 @@ class PMultigrid:
                         levels[i][1],
                         levels[i + 1][1],
                         comm=self.comm,
-                        compile_options=compile_options,
+                        compile_options=self._compile_options,
                     )
                 )
         except Exception:
-            self.destroy()
+            self.close()
             raise
 
     @property
@@ -1195,10 +1201,24 @@ class PMultigrid:
         self.configure_pc(ksp.getPC())
         return ksp
 
-    def destroy(self) -> None:
-        if self._destroyed:
+    def kernel_stats(self) -> dict[str, KernelStats]:
+        """Return compiled ``KernelStats`` across all MG level shells and transfer operators."""
+        stats: dict[str, KernelStats] = {}
+        for idx, sh in enumerate(self.level_shells):
+            if sh is None:
+                continue
+            for k, v in sh.kernel_stats().items():
+                stats[f"level_{idx}_{k}"] = v
+        for idx, tr in enumerate(self.transfers):
+            for k, v in tr.kernel_stats().items():
+                stats[f"transfer_{idx}_{k}"] = v
+        return stats
+
+    def close(self) -> None:
+        """Idempotently release PETSc options, nullspaces, transfers, shells, and owned meshes."""
+        if self._closed:
             return
-        self._destroyed = True
+        self._closed = True
         if self._applied_option_keys:
             PETSc = _import_petsc()
             opts = PETSc.Options()
@@ -1210,10 +1230,10 @@ class PMultigrid:
             ns.destroy()
         self._nullspaces.clear()
         for tr in self.transfers:
-            tr.destroy()
+            tr.close()
         self.transfers.clear()
         for sh in self._owned_shells:
-            sh.destroy()
+            sh.close()
         self._owned_shells.clear()
         if self._owns_coarse_mat and self._coarse_mat is not None:
             self._coarse_mat.destroy()
@@ -1226,4 +1246,4 @@ class PMultigrid:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.destroy()
+        self.close()

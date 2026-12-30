@@ -122,7 +122,7 @@ class _ConstantTable:
             self._stream.sync()
         return changed
 
-    def destroy(self) -> None:
+    def close(self) -> None:
         for _, _, _, gbuf in self._entries.values():
             gbuf.close()
         self._entries.clear()

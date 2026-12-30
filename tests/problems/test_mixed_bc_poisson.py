@@ -109,7 +109,7 @@ def test_problem_2d_mixed_bc_poisson_helmholtz_mms(
 
         with MeshGPU(coords, cells, dofmap, num_dofs=dof_coords.shape[0], bc_dofs=bc_dofs) as mesh:
             mesh.set_exterior_facets(ext_f)
-            with MatShell(a, mesh, compile_options=opts, warn_on_spills=False) as shell:
+            with MatShell(a, mesh, compile_options=CompileOptions(warn_on_spills=False)) as shell:
                 assert_zero_spills(shell.action_op, shell.diagonal_op)
                 b_raw = op_rhs.apply_numpy(mesh)
                 x_vec, b_vec = shell.create_vecs()
@@ -206,7 +206,7 @@ def test_problem_3d_hex_q2_mixed_bc_poisson_mms() -> None:
 
         with MeshGPU(coords, cells, dofmap, num_dofs=dof_coords.shape[0], bc_dofs=bc_dofs) as mesh:
             mesh.set_exterior_facets(ext_f)
-            with MatShell(a, mesh, compile_options=opts, warn_on_spills=False) as shell:
+            with MatShell(a, mesh, compile_options=CompileOptions(warn_on_spills=False)) as shell:
                 assert_zero_spills(shell.action_op, shell.diagonal_op)
                 x_vec, b_vec = shell.create_vecs()
                 g_vec = x_vec.duplicate()
