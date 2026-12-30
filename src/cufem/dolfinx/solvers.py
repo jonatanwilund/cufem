@@ -337,8 +337,7 @@ class LinearProblem:
                 self._owned_rhs_bufs,
             ) = _upload_op_bindings(self.rhs_op, self.mesh_gpu, self._info_L, self._stream)
             self._rhs_coeff_bufs_by_obj = {
-                self.rhs_op.form_spec.coefficients[idx]: buf
-                for idx, buf in self._rhs_cbufs.items()
+                self.rhs_op.form_spec.coefficients[idx]: buf for idx, buf in self._rhs_cbufs.items()
             }
 
             self.x_vec, self.b_vec = self.shell.create_vecs()
@@ -405,9 +404,7 @@ class LinearProblem:
             assert c_p is not None
             self.p_shell.update_constants(c_p, sync=False)
         if self._rhs_const_buf is not None:
-            c_L = pack_form_constants(
-                self.rhs_op.form_spec.constants, dtype=self.mesh_gpu.dtype
-            )
+            c_L = pack_form_constants(self.rhs_op.form_spec.constants, dtype=self.mesh_gpu.dtype)
             assert c_L is not None
             if c_L.nbytes != self._rhs_const_buf.size:
                 raise ValueError(
@@ -720,9 +717,7 @@ class NonlinearProblem:
                 if effective_opts.get("pc_type") == "fieldsplit":
                     pc.setType("fieldsplit")
                     field_iss = self.problem.get_fieldsplit_is()
-                    pc.setFieldSplitIS(
-                        *((str(i), is_i) for i, is_i in enumerate(field_iss))
-                    )
+                    pc.setFieldSplitIS(*((str(i), is_i) for i, is_i in enumerate(field_iss)))
                     for i in range(len(field_iss)):
                         sub_key = f"fieldsplit_{i}_pc_type"
                         if sub_key not in effective_opts:
@@ -852,9 +847,7 @@ class NonlinearProblem:
     def update_coefficients(self, coeffs: Sequence[Any] | None = None) -> None:
         """Re-upload auxiliary DOLFINx ``Function`` coefficients in-place on GPU."""
         targets: tuple[Any, ...] = (
-            self._all_coeff_objs
-            if self._is_nested
-            else tuple(self._info.coeff_arrays.keys())
+            self._all_coeff_objs if self._is_nested else tuple(self._info.coeff_arrays.keys())
         )
         if coeffs is not None:
             targets = tuple(coeffs)
@@ -1056,6 +1049,7 @@ def block_snes_problem(
         raise
 
     return prob
+
 
 def block_mat_shell(
     a: ufl.Form,

@@ -47,12 +47,12 @@ def _rel_and_max_error(comm: Any, V: Any, u_a: Any, u_b: Any) -> tuple[float, fl
 def _zero_mean_pressure_error(comm: Any, V_p: Any, p_a: Any, p_b: Any) -> tuple[float, float]:
     vol_local = float(fem.assemble_scalar(fem.form(1.0 * ufl.dx(domain=V_p.mesh))))
     vol = float(comm.allreduce(vol_local, op=MPI.SUM))
-    mean_a = float(
-        comm.allreduce(float(fem.assemble_scalar(fem.form(p_a * ufl.dx))), op=MPI.SUM)
-    ) / vol
-    mean_b = float(
-        comm.allreduce(float(fem.assemble_scalar(fem.form(p_b * ufl.dx))), op=MPI.SUM)
-    ) / vol
+    mean_a = (
+        float(comm.allreduce(float(fem.assemble_scalar(fem.form(p_a * ufl.dx))), op=MPI.SUM)) / vol
+    )
+    mean_b = (
+        float(comm.allreduce(float(fem.assemble_scalar(fem.form(p_b * ufl.dx))), op=MPI.SUM)) / vol
+    )
     n_owned = int(V_p.dofmap.index_map.size_local)
     pa = p_a.x.array[:n_owned] - mean_a
     pb = p_b.x.array[:n_owned] - mean_b
@@ -115,11 +115,7 @@ def build_problem(
         u_lid.interpolate(
             lambda x: np.vstack(
                 [
-                    256.0
-                    * x[0] ** 2
-                    * (1.0 - x[0]) ** 2
-                    * x[2] ** 2
-                    * (1.0 - x[2]) ** 2,
+                    256.0 * x[0] ** 2 * (1.0 - x[0]) ** 2 * x[2] ** 2 * (1.0 - x[2]) ** 2,
                     np.zeros_like(x[0]),
                     np.zeros_like(x[0]),
                 ]
@@ -293,13 +289,17 @@ def solve_cufem(
             b_nest.destroy()
             x_nest.destroy()
 
-    return u_gpu, p_gpu, {
-        "time_s": t_solve,
-        "compile_s": t_compile,
-        "its": its,
-        "converged_reason": reason,
-        "pc": pc,
-    }
+    return (
+        u_gpu,
+        p_gpu,
+        {
+            "time_s": t_solve,
+            "compile_s": t_compile,
+            "its": its,
+            "converged_reason": reason,
+            "pc": pc,
+        },
+    )
 
 
 def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
@@ -375,11 +375,15 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
     its = int(ref_prob.solver.getIterationNumber())
     reason = int(ref_prob.solver.getConvergedReason())
 
-    return u_ref, p_ref, {
-        "time_s": t_solve,
-        "its": its,
-        "converged_reason": reason,
-    }
+    return (
+        u_ref,
+        p_ref,
+        {
+            "time_s": t_solve,
+            "its": its,
+            "converged_reason": reason,
+        },
+    )
 
 
 def run(

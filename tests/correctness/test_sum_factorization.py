@@ -147,7 +147,8 @@ def _reference_poisson_action_and_diag(
 @pytest.mark.parametrize("degree", [1, 2, 3, 4, 5, 6, 7])
 @pytest.mark.parametrize("use_tp_element", [False, True])
 @pytest.mark.parametrize("quad_mode", ["gl", "gll_collocated"])
-def test_2d_quad_sum_factorization_p1_to_p7(degree: int,
+def test_2d_quad_sum_factorization_p1_to_p7(
+    degree: int,
     use_tp_element: bool,
     quad_mode: str,
 ) -> None:
@@ -258,7 +259,8 @@ def test_2d_quad_sum_factorization_p1_to_p7(degree: int,
         (7, True, "gll_collocated"),
     ],
 )
-def test_3d_hex_sum_factorization_p1_to_p7(degree: int,
+def test_3d_hex_sum_factorization_p1_to_p7(
+    degree: int,
     use_tp_element: bool,
     quad_mode: str,
 ) -> None:
@@ -416,9 +418,12 @@ def test_3d_hex_q3_mms_convergence_petsc_cg() -> None:
 
         tol = 1e-6
         bc_dofs = np.where(
-            (xc <= tol) | (xc >= 1.0 - tol)
-            | (yc <= tol) | (yc >= 1.0 - tol)
-            | (zc <= tol) | (zc >= 1.0 - tol)
+            (xc <= tol)
+            | (xc >= 1.0 - tol)
+            | (yc <= tol)
+            | (yc >= 1.0 - tol)
+            | (zc <= tol)
+            | (zc >= 1.0 - tol)
         )[0].astype(np.int32)
 
         with (
@@ -458,7 +463,8 @@ def test_3d_hex_q3_mms_convergence_petsc_cg() -> None:
 @pytest.mark.parametrize("degree", [2, 3])
 @pytest.mark.parametrize("use_gll", [False, True])
 @pytest.mark.parametrize("mode", ["action", "residual", "diagonal", "block_diagonal"])
-def test_2d_quad_vector_batched_with_dg0_matches_direct(degree: int,
+def test_2d_quad_vector_batched_with_dg0_matches_direct(
+    degree: int,
     use_gll: bool,
     mode: str,
 ) -> None:
@@ -514,12 +520,20 @@ def test_2d_quad_vector_batched_with_dg0_matches_direct(degree: int,
         if mode == "residual":
             form = form_res
             op_sf = compile_form(
-                form, mode="residual", scalar_type="float64", compile_options=opts,
-                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+                form,
+                mode="residual",
+                scalar_type="float64",
+                compile_options=opts,
+                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+                warn_on_spills=False,
             )
             op_ref = compile_form(
-                form, mode="residual", scalar_type="float64", compile_options=opts,
-                strategy=ref_strat, warn_on_spills=False,
+                form,
+                mode="residual",
+                scalar_type="float64",
+                compile_options=opts,
+                strategy=ref_strat,
+                warn_on_spills=False,
             )
             u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
             e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
@@ -530,13 +544,22 @@ def test_2d_quad_vector_batched_with_dg0_matches_direct(degree: int,
             act_dx = ufl.Coefficient(V)
             form = ufl.action(form_jac, act_dx)
             op_sf = compile_form(
-                form, mode="action", action_coefficient=act_dx, scalar_type="float64",
-                compile_options=opts, strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+                form,
+                mode="action",
+                action_coefficient=act_dx,
+                scalar_type="float64",
+                compile_options=opts,
+                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
                 warn_on_spills=False,
             )
             op_ref = compile_form(
-                form, mode="action", action_coefficient=act_dx, scalar_type="float64",
-                compile_options=opts, strategy=ref_strat, warn_on_spills=False,
+                form,
+                mode="action",
+                action_coefficient=act_dx,
+                scalar_type="float64",
+                compile_options=opts,
+                strategy=ref_strat,
+                warn_on_spills=False,
             )
             u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
             e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
@@ -545,12 +568,20 @@ def test_2d_quad_vector_batched_with_dg0_matches_direct(degree: int,
             y_ref = op_ref.apply_numpy(mesh, x=dx_arr, coeff_arrays={u_idx: u_arr, e_idx: eps_arr})
         else:
             op_sf = compile_form(
-                form_jac, mode=mode, scalar_type="float64", compile_options=opts,  # type: ignore[arg-type]
-                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+                form_jac,
+                mode=mode,
+                scalar_type="float64",
+                compile_options=opts,  # type: ignore[arg-type]
+                strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+                warn_on_spills=False,
             )
             op_ref = compile_form(
-                form_jac, mode=mode, scalar_type="float64", compile_options=opts,  # type: ignore[arg-type]
-                strategy=ref_strat, warn_on_spills=False,
+                form_jac,
+                mode=mode,
+                scalar_type="float64",
+                compile_options=opts,  # type: ignore[arg-type]
+                strategy=ref_strat,
+                warn_on_spills=False,
             )
             u_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == u_coeff)
             e_idx = next(i for i, c in enumerate(op_sf.form_spec.coefficients) if c == eps_coeff)
@@ -586,12 +617,20 @@ def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct() -> None:
 
     with MeshGPU(coords2, cdm2, dm2, num_dofs=n2, block_size=2) as mesh2:
         op_sf2 = compile_form(
-            form2, mode="action", scalar_type="float64", compile_options=opts,
-            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+            form2,
+            mode="action",
+            scalar_type="float64",
+            compile_options=opts,
+            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+            warn_on_spills=False,
         )
         op_ref2 = compile_form(
-            form2, mode="action", scalar_type="float64", compile_options=opts,
-            strategy=ExecutionStrategy.ONE_THREAD_PER_CELL, warn_on_spills=False,
+            form2,
+            mode="action",
+            scalar_type="float64",
+            compile_options=opts,
+            strategy=ExecutionStrategy.ONE_THREAD_PER_CELL,
+            warn_on_spills=False,
         )
         e2_idx = next(i for i, c in enumerate(op_sf2.form_spec.coefficients) if c == eps2)
         mesh2.register_coeff_dofmap(e2_idx, dg0_2)
@@ -619,12 +658,20 @@ def test_2d_quad_dg0_only_sync_and_3d_hex_vector_dg0_matches_direct() -> None:
 
     with MeshGPU(coords3, cdm3, dm3, num_dofs=n3, block_size=3) as mesh3:
         op_sf3 = compile_form(
-            form3, mode="action", scalar_type="float64", compile_options=opts,
-            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT, warn_on_spills=False,
+            form3,
+            mode="action",
+            scalar_type="float64",
+            compile_options=opts,
+            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+            warn_on_spills=False,
         )
         op_ref3 = compile_form(
-            form3, mode="action", scalar_type="float64", compile_options=opts,
-            strategy=ExecutionStrategy.WARP_PER_CELL, warn_on_spills=False,
+            form3,
+            mode="action",
+            scalar_type="float64",
+            compile_options=opts,
+            strategy=ExecutionStrategy.WARP_PER_CELL,
+            warn_on_spills=False,
         )
         e3_idx = next(i for i, c in enumerate(op_sf3.form_spec.coefficients) if c == eps3)
         mesh3.register_coeff_dofmap(e3_idx, dg0_3)
@@ -746,9 +793,7 @@ def test_3d_hex_high_order_block_diagonal_zero_spills_and_parity(
         )
         act_coeffs = None
         if u_state is not None:
-            act_u_idx = next(
-                i for i, c in enumerate(op_act.form_spec.coefficients) if c == u_state
-            )
+            act_u_idx = next(i for i, c in enumerate(op_act.form_spec.coefficients) if c == u_state)
             act_coeffs = {act_u_idx: coeffs[u_idx]}  # type: ignore[index]
 
         rtol = 1e-11 if scalar_type == "float64" else 1e-4

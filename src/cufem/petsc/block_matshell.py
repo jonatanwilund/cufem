@@ -55,9 +55,7 @@ class BlockMatShell:
         n_rows = len(blocks)
         n_cols = len(blocks[0])
         if n_rows != len(meshes) or n_cols != len(meshes):
-            raise ValueError(
-                f"Expected {n_rows}x{n_cols} block meshes, got {len(meshes)}."
-            )
+            raise ValueError(f"Expected {n_rows}x{n_cols} block meshes, got {len(meshes)}.")
 
         coeff_arrays_by_obj: dict[ufl.Coefficient, npt.NDArray[Any]] = {}
         if coeff_arrays:
@@ -89,9 +87,7 @@ class BlockMatShell:
                     blk_carrs = {
                         c: arr for c, arr in coeff_arrays_by_obj.items() if c in blk_coeff_set
                     }
-                    blk_cdms = {
-                        c: dm for c, dm in coeff_dms_by_obj.items() if c in blk_coeff_set
-                    }
+                    blk_cdms = {c: dm for c, dm in coeff_dms_by_obj.items() if c in blk_coeff_set}
                     shell = MatShell(
                         blk_form,
                         meshes[i],

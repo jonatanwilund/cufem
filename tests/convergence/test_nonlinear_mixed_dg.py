@@ -102,9 +102,7 @@ def test_nonlinear_plaplacian_taylor_and_snes_solve() -> None:
 
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-        SNESProblem(
-            F, u, mesh, g_bc=g_bc, constants=[0.5], compile_options=opts
-        ) as prob,
+        SNESProblem(F, u, mesh, g_bc=g_bc, constants=[0.5], compile_options=opts) as prob,
     ):
         assert prob.residual_op.compiled.stats.local_size_bytes == 0
         assert prob.jac_action_op.compiled.stats.local_size_bytes == 0

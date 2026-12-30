@@ -90,9 +90,7 @@ def build_problem(
 
     comm = msh.comm
     n_cells = int(comm.allreduce(int(msh.topology.index_map(tdim).size_local), op=MPI.SUM))
-    n_dofs = int(
-        comm.allreduce(int(V.dofmap.index_map.size_local) * int(V.dofmap.bs), op=MPI.SUM)
-    )
+    n_dofs = int(comm.allreduce(int(V.dofmap.index_map.size_local) * int(V.dofmap.bs), op=MPI.SUM))
     return {
         "msh": msh,
         "V": V,

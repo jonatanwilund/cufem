@@ -275,9 +275,7 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str) -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("scalar_type", ["float64", "float32"])
 @pytest.mark.parametrize("block_size", [1, 2, 3, 4, 5])
-def test_block_jacobi_invert_zero_spills_and_accuracy(
-    scalar_type: str, block_size: int
-) -> None:
+def test_block_jacobi_invert_zero_spills_and_accuracy(scalar_type: str, block_size: int) -> None:
     """BlockJacobiPC invert/apply kernels have 0 B spills and match np.linalg.inv exactly."""
     from cufem.cufc.jit.introspection import _import_cuda_core
     from cufem.cufc.jit.nvrtc_backend import compile_cuda_kernel, from_device, to_device
@@ -453,8 +451,7 @@ def _extract_ext_and_int_facets(
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_facet_diagonal_exterior_robin_and_interior_sipg(
-    cell_name: str) -> None:
+def test_facet_diagonal_exterior_robin_and_interior_sipg(cell_name: str) -> None:
     """Verify ds (Robin) and dx+dS+ds (SIPG DG1) mode='diagonal' vs exact column probing."""
     if cell_name == "triangle":
         coords, cells = _unit_square_triangles(3, 3)
@@ -518,8 +515,7 @@ def test_facet_diagonal_exterior_robin_and_interior_sipg(
 
 
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
-def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(
-    cell_name: str) -> None:
+def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(cell_name: str) -> None:
     """Weak-BC Euler (dx IBP + ds Lax-Friedrichs & slip wall): exact block_diag + positive eigs."""
     nx, ny = 8, 2
     if cell_name == "triangle":
@@ -570,10 +566,10 @@ def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(
     dx_q = ufl.dx(metadata={"quadrature_degree": 3})
     ds_q = ufl.ds(metadata={"quadrature_degree": 3})
     R = (
-        (ufl.inner(U, W) - dt_c * ufl.inner(F_u, ufl.grad(W))
-         + dt_c * eps * ufl.inner(ufl.grad(U), ufl.grad(W))) * dx_q
-        + dt_c * ufl.inner(Fn_bc, W) * ds_q
-    )
+        ufl.inner(U, W)
+        - dt_c * ufl.inner(F_u, ufl.grad(W))
+        + dt_c * eps * ufl.inner(ufl.grad(U), ufl.grad(W))
+    ) * dx_q + dt_c * ufl.inner(Fn_bc, W) * ds_q
     J = ufl.derivative(R, U, dU)
 
     opts = CompileOptions()

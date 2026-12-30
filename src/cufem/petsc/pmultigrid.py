@@ -122,9 +122,7 @@ def _select_tp_launch_config(
     m_c, m_f, dim = tp_data.m_c, tp_data.m_f, tp_data.dim
     scalar_bytes = 4 if scalar_type == "float32" else 8
     threads_per_cell = m_f if dim == 2 else m_f * m_f
-    max_smem_scalars = (
-        max(m_c * m_c, m_c * m_f) if dim == 2 else m_c * m_f * m_f + m_c * m_f * m_c
-    )
+    max_smem_scalars = max(m_c * m_c, m_c * m_f) if dim == 2 else m_c * m_f * m_f + m_c * m_f * m_c
 
     for cpb in (32, 16, 8, 4, 2, 1):
         if cpb * threads_per_cell <= 192 and cpb * max_smem_scalars * scalar_bytes <= 16384:
@@ -746,18 +744,14 @@ class PTransferMat:
             try:
                 l_cnt.setArray(counts.astype(fine_mesh.dtype))
                 g_cnt.zeroEntries()
-                sc_cnt.scatter(
-                    l_cnt, g_cnt, PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE
-                )
+                sc_cnt.scatter(l_cnt, g_cnt, PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE)
                 c_owned = np.asarray(g_cnt.getArray(readonly=True), dtype=np.float64)
                 inv_owned = np.where(c_owned > 0, 1.0 / c_owned, 0.0).astype(fine_mesh.dtype)
                 g_cnt.setArray(inv_owned)
                 sc_cnt.scatter(
                     g_cnt, l_cnt, PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
                 )
-                inv_mult = np.array(
-                    l_cnt.getArray(readonly=True), dtype=fine_mesh.dtype, copy=True
-                )
+                inv_mult = np.array(l_cnt.getArray(readonly=True), dtype=fine_mesh.dtype, copy=True)
             finally:
                 sc_cnt.destroy()
                 g_cnt.destroy()
@@ -813,9 +807,7 @@ class PTransferMat:
         if self._coarse_halo is not None and self._fine_halo is not None:
             xc_loc = self._coarse_halo.global_to_local(x_coarse)
             self._launch_transfer(self.prolong_kernel, xc_loc, self._fine_halo.y_local)
-            self._fine_halo.local_to_global_add(
-                self._fine_halo.y_local, y_fine, zero_output=True
-            )
+            self._fine_halo.local_to_global_add(self._fine_halo.y_local, y_fine, zero_output=True)
             return
         self._launch_transfer(self.prolong_kernel, x_coarse, y_fine)
 
@@ -1144,9 +1136,7 @@ class PMultigrid:
                     opts[full_key] = str(val)
             for key, val in self._petsc_options.items():
                 if key == "pc_type" and str(val).lower() != "mg":
-                    raise ValueError(
-                        f"PMultigrid.configure_pc requires pc_type='mg', got {val!r}."
-                    )
+                    raise ValueError(f"PMultigrid.configure_pc requires pc_type='mg', got {val!r}.")
                 full_key = f"{prefix}{key}"
                 if full_key not in self._applied_option_keys:
                     self._applied_option_keys.append(full_key)

@@ -75,7 +75,7 @@ def _make_forms(
 
 def _mass_and_energy(comm: Any, c: Any, lmbda: float) -> tuple[float, float]:
     m_loc = float(fem.assemble_scalar(fem.form(c * ufl.dx)))
-    e_form = (100.0 * c**2 * (1.0 - c) ** 2 + 0.5 * lmbda * ufl.inner(ufl.grad(c), ufl.grad(c)))
+    e_form = 100.0 * c**2 * (1.0 - c) ** 2 + 0.5 * lmbda * ufl.inner(ufl.grad(c), ufl.grad(c))
     e_loc = float(fem.assemble_scalar(fem.form(e_form * ufl.dx)))
     return float(comm.allreduce(m_loc, op=MPI.SUM)), float(comm.allreduce(e_loc, op=MPI.SUM))
 
@@ -203,15 +203,19 @@ def solve_cufem(
             vtx.close()
 
     m1, e1 = _mass_and_energy(comm, c, problem["lmbda"])
-    return c, mu, {
-        "time_s": t_solve,
-        "compile_s": t_compile,
-        "its": total_its,
-        "converged_reason": reason,
-        "mass_drift": abs(m1 - m0) / max(abs(m0), 1e-30),
-        "energy_init": e0,
-        "energy_final": e1,
-    }
+    return (
+        c,
+        mu,
+        {
+            "time_s": t_solve,
+            "compile_s": t_compile,
+            "its": total_its,
+            "converged_reason": reason,
+            "mass_drift": abs(m1 - m0) / max(abs(m0), 1e-30),
+            "energy_init": e0,
+            "energy_final": e1,
+        },
+    )
 
 
 def solve_dolfinx(
@@ -292,14 +296,18 @@ def solve_dolfinx(
     t_solve = time.perf_counter() - t0
 
     m1, e1 = _mass_and_energy(comm, c, problem["lmbda"])
-    return c, mu, {
-        "time_s": t_solve,
-        "its": total_its,
-        "converged_reason": reason,
-        "mass_drift": abs(m1 - m0) / max(abs(m0), 1e-30),
-        "energy_init": e0,
-        "energy_final": e1,
-    }
+    return (
+        c,
+        mu,
+        {
+            "time_s": t_solve,
+            "its": total_its,
+            "converged_reason": reason,
+            "mass_drift": abs(m1 - m0) / max(abs(m0), 1e-30),
+            "energy_init": e0,
+            "energy_final": e1,
+        },
+    )
 
 
 def run(

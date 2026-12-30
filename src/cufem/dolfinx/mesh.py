@@ -258,9 +258,7 @@ def register_meshtags(
     registered_cell: set[int] = set()
     if cell_tags is not None:
         if int(cell_tags.dim) != tdim:
-            raise ValueError(
-                f"cell_tags has dim={cell_tags.dim}, expected topological dim={tdim}."
-            )
+            raise ValueError(f"cell_tags has dim={cell_tags.dim}, expected topological dim={tdim}.")
         for tag_raw in np.unique(cell_tags.values):
             tag = int(tag_raw)
             ents = np.asarray(cell_tags.find(tag), dtype=np.int32).ravel()
@@ -282,9 +280,7 @@ def register_meshtags(
     registered_int: set[int] = set()
     if facet_tags is not None:
         if int(facet_tags.dim) != fdim:
-            raise ValueError(
-                f"facet_tags has dim={facet_tags.dim}, expected facet dim={fdim}."
-            )
+            raise ValueError(f"facet_tags has dim={facet_tags.dim}, expected facet dim={fdim}.")
         for tag_raw in np.unique(facet_tags.values):
             tag = int(tag_raw)
             ents = np.asarray(facet_tags.find(tag), dtype=np.int32).ravel()

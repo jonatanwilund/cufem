@@ -113,9 +113,7 @@ class ForwardScatter:
         )
         verify_cuda_vec_device(self.global_template, device_id, label="ForwardScatter.global")
         verify_cuda_vec_device(self.local_vec, device_id, label="ForwardScatter.local")
-        self.scatter = _create_global_to_local_scatter(
-            self.global_template, self.local_vec, g_idx
-        )
+        self.scatter = _create_global_to_local_scatter(self.global_template, self.local_vec, g_idx)
         self._destroyed = False
 
     def global_to_local(self, x_global: Any) -> Any:
@@ -175,9 +173,7 @@ class HaloExchange:
         self.num_owned_dofs = mesh.num_owned_total_dofs
         self.num_local_dofs = mesh.total_dofs
         self._itemsize = petsc_scalar_itemsize()
-        self._scalar_global_idx = np.ascontiguousarray(
-            mesh.global_dof_indices, dtype=PETSc.IntType
-        )
+        self._scalar_global_idx = np.ascontiguousarray(mesh.global_dof_indices, dtype=PETSc.IntType)
         self._cc = _import_cuda_core()
         self._cudrv = _import_cuda_driver()
 
@@ -481,9 +477,7 @@ class HaloExchange:
         assert self._y_halo_accum is not None
         PETSc = _import_petsc()
 
-        dyn_items: list[tuple[int, Any]] = (
-            list(dyn_global_vecs.items()) if dyn_global_vecs else []
-        )
+        dyn_items: list[tuple[int, Any]] = list(dyn_global_vecs.items()) if dyn_global_vecs else []
         if dyn_items:
             expected_global = self.global_template.getSize()
             for cidx, gvec in dyn_items:
@@ -606,9 +600,7 @@ class HaloExchange:
                     (err,) = cudrv.cuStreamWaitEvent(bnd_h, self._ev_in, 0)
                     _check_cu(err, "cuStreamWaitEvent(bnd, ev_in)")
                 for cidx, lvec in static_items:
-                    bnd_cptrs[cidx] = int(
-                        next(h for v, h in held_reads if v is lvec)
-                    )
+                    bnd_cptrs[cidx] = int(next(h for v, h in held_reads if v is lvec))
 
                 # 4. Launch tiny boundary-cell kernel on high-priority stream (preempts interior!)
                 hy_loc = self._y_bnd_local.getCUDAHandle("rw")

@@ -72,10 +72,12 @@ def build_problem(
     bdry_facets = mesh.locate_entities_boundary(
         msh,
         fdim,
-        lambda p: np.isclose(p[0], 0.0)
-        | np.isclose(p[0], 1.0)
-        | np.isclose(p[1], 0.0)
-        | np.isclose(p[1], 1.0),
+        lambda p: (
+            np.isclose(p[0], 0.0)
+            | np.isclose(p[0], 1.0)
+            | np.isclose(p[1], 0.0)
+            | np.isclose(p[1], 1.0)
+        ),
     )
     u_dofs = fem.locate_dofs_topological(V_u, fdim, bdry_facets)
     bcs_u = [fem.dirichletbc(np.float64(0.0), u_dofs, V_u)]
@@ -194,13 +196,17 @@ def solve_cufem(
             warn_on_spills=warn_on_spills,
         )
     )
-    return w_gpu, u_gpu, {
-        "time_s": t_solve,
-        "compile_s": t_compile,
-        "its": its,
-        "converged_reason": reason,
-        "u_l2_exact_err": float(np.sqrt(max(err_sq, 0.0))),
-    }
+    return (
+        w_gpu,
+        u_gpu,
+        {
+            "time_s": t_solve,
+            "compile_s": t_compile,
+            "its": its,
+            "converged_reason": reason,
+            "u_l2_exact_err": float(np.sqrt(max(err_sq, 0.0))),
+        },
+    )
 
 
 def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
@@ -259,12 +265,16 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
 
     err_loc = float(fem.assemble_scalar(fem.form((u_ref - problem["u_ex"]) ** 2 * ufl.dx)))
     err_sq = float(comm.allreduce(err_loc, op=MPI.SUM))
-    return w_ref, u_ref, {
-        "time_s": t_solve,
-        "its": its,
-        "converged_reason": reason,
-        "u_l2_exact_err": float(np.sqrt(max(err_sq, 0.0))),
-    }
+    return (
+        w_ref,
+        u_ref,
+        {
+            "time_s": t_solve,
+            "its": its,
+            "converged_reason": reason,
+            "u_l2_exact_err": float(np.sqrt(max(err_sq, 0.0))),
+        },
+    )
 
 
 def run(
@@ -332,9 +342,7 @@ def run(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="2D clamped mixed biharmonic (cufem vs. DOLFINx)"
-    )
+    parser = argparse.ArgumentParser(description="2D clamped mixed biharmonic (cufem vs. DOLFINx)")
     parser.add_argument("--n", type=int, default=12, help="Mesh subdivisions per axis")
     parser.add_argument("--degree", type=int, default=2, help="Lagrange polynomial degree")
     parser.add_argument(

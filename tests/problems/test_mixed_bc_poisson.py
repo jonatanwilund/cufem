@@ -75,9 +75,10 @@ def test_problem_2d_mixed_bc_poisson_helmholtz_mms(
     a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * dx_q + ufl.conditional(
         is_robin, beta * u * v, 0.0
     ) * ds_q
-    L = f_rhs * v * dx_q + ufl.conditional(
-        is_neumann, g_n * v, ufl.conditional(is_robin, g_r * v, 0.0)
-    ) * ds_q
+    L = (
+        f_rhs * v * dx_q
+        + ufl.conditional(is_neumann, g_n * v, ufl.conditional(is_robin, g_r * v, 0.0)) * ds_q
+    )
 
     def u_exact_np(pts: np.ndarray) -> np.ndarray:
         return np.sin(np.pi * pts[:, 0]) * np.cos(0.7 * np.pi * pts[:, 1]) + 0.5 * pts[:, 0] ** 2

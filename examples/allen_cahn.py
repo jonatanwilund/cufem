@@ -185,9 +185,7 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     u_var = ufl.variable(u_ref)
     dfdu = ufl.diff(0.25 * (u_var**2 - 1.0) ** 2, u_var)
     F_be = (
-        (u_ref - u_prev) / dt * v
-        + eps**2 * ufl.inner(ufl.grad(u_ref), ufl.grad(v))
-        + dfdu * v
+        (u_ref - u_prev) / dt * v + eps**2 * ufl.inner(ufl.grad(u_ref), ufl.grad(v)) + dfdu * v
     ) * ufl.dx
 
     ref_opts: dict[str, Any] = {

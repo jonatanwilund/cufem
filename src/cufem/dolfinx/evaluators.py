@@ -468,9 +468,7 @@ class CompiledVector(_CompiledFormBase):
             )
 
         tmp_g = self._ensure_tmp_global()
-        self._assemble_into_petsc_vec(
-            tmp_g, cbufs, zero_output=True, zero_bc_dofs=zero_bc_dofs
-        )
+        self._assemble_into_petsc_vec(tmp_g, cbufs, zero_output=True, zero_bc_dofs=zero_bc_dofs)
         if buf_bytes == owned_bytes:
             with petsc_vec_buffer(tmp_g, "r") as d_tmp:
                 out_buf.copy_from(d_tmp, stream=self._stream)

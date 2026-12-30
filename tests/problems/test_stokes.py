@@ -96,9 +96,7 @@ def test_problem_2d_taylor_hood_stokes_mms(
         with (
             MeshGPU(coords, cells, dm_u, num_dofs=dc_u.shape[0], block_size=2, bc_dofs=bc_u) as m_u,
             MeshGPU(coords, cells, dm_p, num_dofs=dc_p.shape[0], block_size=1) as m_p,
-            BlockMatShell(
-                a_stokes, [m_u, m_p], compile_options=opts, warn_on_spills=False
-            ) as blk,
+            BlockMatShell(a_stokes, [m_u, m_p], compile_options=opts, warn_on_spills=False) as blk,
             MatShell(a_mp, m_p, compile_options=opts, warn_on_spills=False) as mp_shell,
         ):
             for row in blk.sub_shells:

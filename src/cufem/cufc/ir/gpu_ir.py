@@ -282,9 +282,7 @@ def lower_integral_to_ir(
         OpKind.ARG_GRAD
     )
     if leftover_args:
-        raise RuntimeError(
-            f"Unfactored Argument terminals remain in qpoint_graph: {leftover_args}"
-        )
+        raise RuntimeError(f"Unfactored Argument terminals remain in qpoint_graph: {leftover_args}")
 
     # Collect required coefficients and their value/gradient usage.
     coeff_val_used: set[int] = set()
@@ -312,10 +310,7 @@ def lower_integral_to_ir(
         elif node.op == OpKind.CELL_VERTEX:
             needs_verts = True
 
-        if (
-            node.dep == DependencyKind.QDATA_INVARIANT
-            and not node.is_terminal
-        ):
+        if node.dep == DependencyKind.QDATA_INVARIANT and not node.is_terminal:
             has_qdata_invariant = True
 
     used_coeffs = sorted(coeff_val_used | coeff_grad_used)
@@ -382,20 +377,14 @@ def lower_integral_to_ir(
     out_bytes = 0 if test_table is None else (scalar_bytes * test_table.num_dofs)
     min_bytes_per_cell = dofmap_bytes + coord_bytes + coeff_bytes + out_bytes
 
-    type_tag = (
-        ""
-        if integral.integral_type == "cell"
-        else f"_{integral.integral_type}"
-    )
+    type_tag = "" if integral.integral_type == "cell" else f"_{integral.integral_type}"
     sd_tag = (
         ""
         if integral.subdomain_id == "everywhere"
         else "_sd" + "_".join(str(t) for t in integral.subdomain_id)
     )
     deg_tag = f"q{quad.degree}" if test_table is None else f"p{test_table.degree}"
-    kernel_name = (
-        name or f"cufc_{form_spec.mode}{type_tag}{sd_tag}_{form_spec.cell_name}_{deg_tag}"
-    )
+    kernel_name = name or f"cufc_{form_spec.mode}{type_tag}{sd_tag}_{form_spec.cell_name}_{deg_tag}"
 
     return KernelIR(
         name=kernel_name,

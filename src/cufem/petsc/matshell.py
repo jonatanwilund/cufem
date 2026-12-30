@@ -290,9 +290,7 @@ class MatShell:
                 bound[red_idx] = dm_by_layout
         return bound
 
-    def set_coefficient_dofmaps(
-        self, coeff_dofmaps: Mapping[Any, npt.NDArray[Any]]
-    ) -> None:
+    def set_coefficient_dofmaps(self, coeff_dofmaps: Mapping[Any, npt.NDArray[Any]]) -> None:
         """Upload custom per-coefficient DOF maps (e.g., DG0 coefficients on a CG2 space)."""
         for key, dm_arr in coeff_dofmaps.items():
             c_obj = self._resolve_coeff_key(key)
@@ -304,9 +302,7 @@ class MatShell:
             self._diag_coeff_dms = self._bind_coeff_dms_for_op(self.diagonal_op)
         self._invalidate_bindings()
 
-    def set_coefficients(
-        self, coeff_arrays: Mapping[Any, npt.NDArray[Any]]
-    ) -> None:
+    def set_coefficients(self, coeff_arrays: Mapping[Any, npt.NDArray[Any]]) -> None:
         """Upload non-action form coefficients to GPU memory.
 
         ``coeff_arrays`` may be keyed either by original form coefficient index ``(0, 1, ...)``

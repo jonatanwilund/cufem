@@ -42,9 +42,7 @@ def _extract_int_tags(subdomain_id: Any) -> tuple[int, ...]:
     if isinstance(subdomain_id, tuple):
         if subdomain_id in (("everywhere",), ("otherwise",)):
             return ()
-        return tuple(
-            int(x) for x in subdomain_id if isinstance(x, int) and not isinstance(x, bool)
-        )
+        return tuple(int(x) for x in subdomain_id if isinstance(x, int) and not isinstance(x, bool))
     return ()
 
 

@@ -422,9 +422,7 @@ def test_gpu_pmultigrid_options_fine_shell_and_block_jacobi() -> None:
                 applied_keys = list(pmg._applied_option_keys)
                 assert applied_keys
                 ksp.destroy()
-                np.testing.assert_allclose(
-                    x_sol.getArray(readonly=True), arr, rtol=1e-8, atol=1e-9
-                )
+                np.testing.assert_allclose(x_sol.getArray(readonly=True), arr, rtol=1e-8, atol=1e-9)
             finally:
                 u_exact.destroy()
                 b.destroy()

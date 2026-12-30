@@ -43,9 +43,7 @@ def _emit_side_geometry(
             lines.append(f"{indent}{ctype} x_phys{sfx}_{r} = {zero};")
             lines.append(f"{indent}#pragma unroll")
             lines.append(f"{indent}for (int a = 0; a < {n_coord}; ++a) {{")
-            lines.append(
-                f"{indent}    const int v = coord_dofmap[{cell_var} * {n_coord} + a];"
-            )
+            lines.append(f"{indent}    const int v = coord_dofmap[{cell_var} * {n_coord} + a];")
             lines.append(
                 f"{indent}    x_phys{sfx}_{r} = fma("
                 f"c_coord_fphi[({lf_var} * {n_qf} + {q_var}) * {n_coord} + a], "
@@ -82,8 +80,7 @@ def _emit_side_geometry(
             lines.append(f"{indent}const {ctype} K{sfx}_0_0 = {one} / detJ{sfx};")
     elif tdim == 2:
         lines.append(
-            f"{indent}const {ctype} detJ{sfx} = "
-            f"J{sfx}_0_0 * J{sfx}_1_1 - J{sfx}_0_1 * J{sfx}_1_0;"
+            f"{indent}const {ctype} detJ{sfx} = J{sfx}_0_0 * J{sfx}_1_1 - J{sfx}_0_1 * J{sfx}_1_0;"
         )
         if geom.needs_jacobian_inv:
             lines.append(f"{indent}const {ctype} inv_detJ{sfx} = {one} / detJ{sfx};")
@@ -93,16 +90,13 @@ def _emit_side_geometry(
             lines.append(f"{indent}const {ctype} K{sfx}_1_1 = J{sfx}_0_0 * inv_detJ{sfx};")
     elif tdim == 3:
         lines.append(
-            f"{indent}const {ctype} c00{sfx} = "
-            f"J{sfx}_1_1 * J{sfx}_2_2 - J{sfx}_1_2 * J{sfx}_2_1;"
+            f"{indent}const {ctype} c00{sfx} = J{sfx}_1_1 * J{sfx}_2_2 - J{sfx}_1_2 * J{sfx}_2_1;"
         )
         lines.append(
-            f"{indent}const {ctype} c01{sfx} = "
-            f"J{sfx}_1_2 * J{sfx}_2_0 - J{sfx}_1_0 * J{sfx}_2_2;"
+            f"{indent}const {ctype} c01{sfx} = J{sfx}_1_2 * J{sfx}_2_0 - J{sfx}_1_0 * J{sfx}_2_2;"
         )
         lines.append(
-            f"{indent}const {ctype} c02{sfx} = "
-            f"J{sfx}_1_0 * J{sfx}_2_1 - J{sfx}_1_1 * J{sfx}_2_0;"
+            f"{indent}const {ctype} c02{sfx} = J{sfx}_1_0 * J{sfx}_2_1 - J{sfx}_1_1 * J{sfx}_2_0;"
         )
         lines.append(
             f"{indent}const {ctype} detJ{sfx} = "
@@ -158,9 +152,7 @@ def _emit_facet_coeff_eval(
     tdim = ir.tdim
 
     used_val = {
-        int(n.meta[0])
-        for n in ir.qpoint_graph.nodes
-        if n.op == OpKind.COEFF_VAL and n.side == side
+        int(n.meta[0]) for n in ir.qpoint_graph.nodes if n.op == OpKind.COEFF_VAL and n.side == side
     }
     used_grad = {
         int(n.meta[0])
@@ -195,9 +187,7 @@ def _emit_facet_coeff_eval(
         if need_g:
             for ax in range(tdim):
                 idx_d = f"(({lf_var} * {tdim} + {ax}) * {n_qf} + {q_var}) * {n_c} + i"
-                lines.append(
-                    f"{indent}    const {ctype} bd_{ax} = c_coeff{ci}_fdphi[{idx_d}];"
-                )
+                lines.append(f"{indent}    const {ctype} bd_{ax} = c_coeff{ci}_fdphi[{idx_d}];")
         for comp in range(bs_c):
             gdof = f"bdof * {bs_c} + {comp}" if bs_c > 1 else "bdof"
             if ce.is_action_coeff:

@@ -344,9 +344,7 @@ class ScalarGraph:
         if existing is not None:
             return existing
         node_id = len(self._nodes)
-        node = ScalarNode(
-            id=node_id, op=op, args=args, value=value, meta=meta, dep=dep, side=side
-        )
+        node = ScalarNode(id=node_id, op=op, args=args, value=value, meta=meta, dep=dep, side=side)
         self._nodes.append(node)
         self._lookup[key] = node_id
         return node_id
@@ -377,9 +375,7 @@ class _UFLScalarLowerer:
     def __init__(self, graph: ScalarGraph, form_spec: FormSpec) -> None:
         self.graph = graph
         self.spec = form_spec
-        self._coeff_map: dict[Any, int] = {
-            c: idx for idx, c in enumerate(form_spec.coefficients)
-        }
+        self._coeff_map: dict[Any, int] = {c: idx for idx, c in enumerate(form_spec.coefficients)}
         self._const_map: dict[Any, int] = {}
         const_offset = 0
         for c in form_spec.constants:
@@ -389,9 +385,7 @@ class _UFLScalarLowerer:
             list(e) for e in basix.topology(form_spec.cell_type)[1]
         ]
         self._ref_cell_vol: float = float(basix.cell.volume(form_spec.cell_type))
-        ft = basix.cell.sub_entity_type(
-            form_spec.cell_type, form_spec.topological_dimension - 1, 0
-        )
+        ft = basix.cell.sub_entity_type(form_spec.cell_type, form_spec.topological_dimension - 1, 0)
         self._ref_facet_vol: float = (
             1.0 if ft == basix.CellType.point else float(basix.cell.volume(ft))
         )
@@ -525,9 +519,7 @@ class _UFLScalarLowerer:
                 elif isinstance(inner, NegativeRestricted):
                     side = 1
                 inner = inner.ufl_operands[0]
-            return self._lower_ref_terminal(
-                inner, comp_indices, deriv_axis=deriv_axis, side=side
-            )
+            return self._lower_ref_terminal(inner, comp_indices, deriv_axis=deriv_axis, side=side)
 
         if isinstance(expr, (Coefficient, Argument)):
             return self._lower_ref_terminal(expr, indices, deriv_axis=None, side=side)
@@ -723,9 +715,7 @@ class _UFLScalarLowerer:
                             OpKind.CELL_FACET_JAC, (c, 0), DependencyKind.PIECEWISE, side=side
                         )
                         tr = self.graph.op(OpKind.ADD, tr, self.graph.op(OpKind.MUL, j_rc, cfj_c0))
-                    norm_sq = self.graph.op(
-                        OpKind.ADD, norm_sq, self.graph.op(OpKind.MUL, tr, tr)
-                    )
+                    norm_sq = self.graph.op(OpKind.ADD, norm_sq, self.graph.op(OpKind.MUL, tr, tr))
                 return self.graph.op(OpKind.SQRT, norm_sq)
             if self.spec.cell_type == basix.CellType.hexahedron:
                 t0: list[int] = []

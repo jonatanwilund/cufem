@@ -389,12 +389,42 @@ def test_launch_strategy_multicomponent_euler_sm86_and_sm90() -> None:
     from cufem.cufc.jit.introspection import DeviceInfo
 
     gh200 = DeviceInfo(
-        0, "GH200", "90", (9, 0), 132, 32, 1024, 2048, 65536, 65536,
-        49152, 232448, 233472, 65536, 1980000, 2619000, 5120,
+        0,
+        "GH200",
+        "90",
+        (9, 0),
+        132,
+        32,
+        1024,
+        2048,
+        65536,
+        65536,
+        49152,
+        232448,
+        233472,
+        65536,
+        1980000,
+        2619000,
+        5120,
     )
     rtx3090 = DeviceInfo(
-        0, "RTX3090", "86", (8, 6), 82, 32, 1024, 1536, 65536, 65536,
-        49152, 101376, 102400, 65536, 1695000, 9751000, 384,
+        0,
+        "RTX3090",
+        "86",
+        (8, 6),
+        82,
+        32,
+        1024,
+        1536,
+        65536,
+        65536,
+        49152,
+        101376,
+        102400,
+        65536,
+        1695000,
+        9751000,
+        384,
     )
 
     def _make_euler_irs(cell_name: str, degree: int) -> tuple[Any, Any]:
@@ -468,12 +498,42 @@ def test_eager_root_sinks_and_neohookean_tet_block_diagonal_strategy() -> None:
     from cufem.cufc.jit.introspection import DeviceInfo
 
     gh200 = DeviceInfo(
-        0, "GH200", "90", (9, 0), 132, 32, 1024, 2048, 65536, 65536,
-        49152, 232448, 233472, 65536, 1980000, 2619000, 5120,
+        0,
+        "GH200",
+        "90",
+        (9, 0),
+        132,
+        32,
+        1024,
+        2048,
+        65536,
+        65536,
+        49152,
+        232448,
+        233472,
+        65536,
+        1980000,
+        2619000,
+        5120,
     )
     rtx3090 = DeviceInfo(
-        0, "RTX3090", "86", (8, 6), 82, 32, 1024, 1536, 65536, 65536,
-        49152, 101376, 102400, 65536, 1695000, 9751000, 384,
+        0,
+        "RTX3090",
+        "86",
+        (8, 6),
+        82,
+        32,
+        1024,
+        1536,
+        65536,
+        65536,
+        49152,
+        101376,
+        102400,
+        65536,
+        1695000,
+        9751000,
+        384,
     )
 
     dom = _domain("tetrahedron")
@@ -542,11 +602,7 @@ def test_tensor_and_simplex_dg0_fast_path_and_batched_barriers() -> None:
     ir_j = lower_integral_to_ir(analyze_form(J_act, mode="action", action_coefficient=dx_c))
     sf_j = plan_sum_factorization(ir_j)
     assert sf_j is not None
-    eps_cp = next(
-        cp
-        for cp in sf_j.coeff_plans
-        if all(n == 1 for n in cp.tp.num_dofs_1d)
-    )
+    eps_cp = next(cp for cp in sf_j.coeff_plans if all(n == 1 for n in cp.tp.num_dofs_1d))
     assert eps_cp.is_cell_constant
 
     plan_j = select_launch_plan(ir_j, scalar_bits=64)
@@ -724,9 +780,7 @@ def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
         )
 
     # 4. High-order vector 3D hex (>48 KB even for 1 cell) falls back cleanly from sum-fact
-    V3_big = ufl.FunctionSpace(
-        dom3, basix.ufl.element("Lagrange", "hexahedron", 5, shape=(6,))
-    )
+    V3_big = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 5, shape=(6,)))
     ub, vb = ufl.TrialFunction(V3_big), ufl.TestFunction(V3_big)
     ab = (ufl.inner(ufl.grad(ub), ufl.grad(vb)) + ufl.inner(ub, vb)) * ufl.dx(
         metadata={"quadrature_degree": 10}
@@ -756,9 +810,7 @@ def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
     assert f"u_{eps_idx}_0_0" not in src_t
 
     # 6. 3D non-collocated vector hex Stage 1 fuses coeff_dofmap loads to P=3 (once per z-layer)
-    V3_vec = ufl.FunctionSpace(
-        dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,))
-    )
+    V3_vec = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,)))
     uv3, vv3 = ufl.TrialFunction(V3_vec), ufl.TestFunction(V3_vec)
     av3 = ufl.inner(ufl.grad(uv3), ufl.grad(vv3)) * ufl.dx(metadata={"quadrature_degree": 5})
     ir_v3 = lower_integral_to_ir(analyze_form(av3, mode="action"), scalar_bytes=8)
@@ -772,4 +824,3 @@ def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
     assert src_v3.count("coeff_dofmap_0[") == 3
     for iz in range(3):
         assert f"const int bdof_{iz} = coeff_dofmap_0[" in src_v3
-

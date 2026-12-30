@@ -176,11 +176,7 @@ def _edmonds_karp_min_vertex_cut(
                 seen[v] = True
                 dq.append(v)
 
-    cut_nodes = [
-        nid
-        for nid in v_cand
-        if seen[2 * idx_of[nid]] and not seen[2 * idx_of[nid] + 1]
-    ]
+    cut_nodes = [nid for nid in v_cand if seen[2 * idx_of[nid]] and not seen[2 * idx_of[nid] + 1]]
     return sorted(cut_nodes)
 
 
@@ -283,11 +279,7 @@ def split_jacobian_qdata(
     if not v_cand:
         return None
     cand_set = set(v_cand)
-    sources = {
-        nid
-        for nid in v_cand
-        if graph.node(nid).op in (OpKind.COEFF_VAL, OpKind.COEFF_GRAD)
-    }
+    sources = {nid for nid in v_cand if graph.node(nid).op in (OpKind.COEFF_VAL, OpKind.COEFF_GRAD)}
     root_set = set(ir.output_roots)
     frontier: set[int] = set(root_set & cand_set)
     for node in graph.nodes:

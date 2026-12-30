@@ -85,8 +85,7 @@ def build_problem(
         + (alpha / h) * u * v * ds_q
     )
     L_sipg = (
-        f_rhs * v * dx_q
-        + (-ufl.dot(ufl.grad(v), normal) * u_ex + (alpha / h) * u_ex * v) * ds_q
+        f_rhs * v * dx_q + (-ufl.dot(ufl.grad(v), normal) * u_ex + (alpha / h) * u_ex * v) * ds_q
     )
 
     comm = msh.comm
@@ -179,9 +178,7 @@ def solve_dolfinx(problem: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     its = int(ref_prob.solver.getIterationNumber())
     reason = int(ref_prob.solver.getConvergedReason())
 
-    err_loc = float(
-        fem.assemble_scalar(fem.form((u_ref - problem["u_ex"]) ** 2 * problem["dx_q"]))
-    )
+    err_loc = float(fem.assemble_scalar(fem.form((u_ref - problem["u_ex"]) ** 2 * problem["dx_q"])))
     err_sq = float(comm.allreduce(err_loc, op=MPI.SUM))
     return u_ref, {
         "time_s": t_solve,

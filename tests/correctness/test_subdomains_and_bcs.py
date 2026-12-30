@@ -141,12 +141,14 @@ def test_cell_subdomains_all_strategies_and_additive_semantics(
     dx_12 = ufl.dx(domain=dom, subdomain_id=(1, 2), metadata={"quadrature_degree": 2 * deg})
 
     # Piecewise diffusivity: 1.0 everywhere + 2.0 extra on left => 3.0 on left, 1.0 on right
-    a_additive = ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_all + 2.0 * ufl.inner(
-        ufl.grad(u), ufl.grad(v)
-    ) * dx_1
-    a_disjoint = 3.0 * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_1 + ufl.inner(
-        ufl.grad(u), ufl.grad(v)
-    ) * dx_2
+    a_additive = (
+        ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_all
+        + 2.0 * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_1
+    )
+    a_disjoint = (
+        3.0 * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_1
+        + ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_2
+    )
     a_tuple = ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_12
     a_full = ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_all
 
@@ -235,11 +237,7 @@ def test_facet_subdomains_exterior_and_interior(cell_name: str) -> None:
     # Select interior facets lying strictly on the vertical midline x = 1.0
     centroids_x = np.mean(coords[cells, 0], axis=1)
     mid_int = np.array(
-        [
-            row
-            for row in all_int
-            if (centroids_x[row[0]] < 1.0) != (centroids_x[row[2]] < 1.0)
-        ],
+        [row for row in all_int if (centroids_x[row[0]] < 1.0) != (centroids_x[row[2]] < 1.0)],
         dtype=np.int32,
     )
     assert mid_int.shape[0] == 4
@@ -413,9 +411,7 @@ def test_block_matshell_inhomogeneous_stokes_lift_rhs() -> None:
     dx_q = ufl.dx(domain=dom, metadata={"quadrature_degree": 4})
 
     # Exact Poiseuille solution: u = (y*(1-y), 0), p = 2 - 2*x => -Delta u + grad p = 0, div u = 0!
-    a = (
-        ufl.inner(ufl.grad(u), ufl.grad(v)) - p * ufl.div(v) - q * ufl.div(u)
-    ) * dx_q
+    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) - p * ufl.div(v) - q * ufl.div(u)) * dx_q
     V_p = ufl.FunctionSpace(dom, el_p)
     p_tr, q_te = ufl.TrialFunction(V_p), ufl.TestFunction(V_p)
     a_mp = (p_tr * q_te) * dx_q
@@ -579,8 +575,7 @@ def test_snes_mesh_bc_values_and_dynamic_update() -> None:
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
 @pytest.mark.parametrize("mode", ["host_fn", "gpu_updater"])
-def test_ts_time_dependent_dirichlet_bcs_host_and_100pct_gpu(
-    mode: str) -> None:
+def test_ts_time_dependent_dirichlet_bcs_host_and_100pct_gpu(mode: str) -> None:
     """Verify time-dependent Dirichlet BCs u(x,y,t) = (1 + t^2)*(x + 2y) with BDF2 & CN."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 

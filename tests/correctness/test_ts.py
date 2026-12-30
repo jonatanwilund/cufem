@@ -14,9 +14,7 @@ from cufem.petsc import TSProblem
 from tests.correctness.test_euler_forms import _extract_ext_and_int_facets, _has_petsc_cuda
 from tests.correctness.test_simplex_mvp import _unit_square_triangles
 
-pytestmark = pytest.mark.skipif(
-    not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable"
-)
+pytestmark = pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
 
 
 def _rect_mesh(
@@ -67,13 +65,11 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal() -> None:
     # Nonlinear mass matrix (1 + 0.5 |u|^2) * udot -> IJacobian depends on BOTH u and udot!
     coupling = ufl.as_vector([u[0] * u[1], -u[0] * u[0] + 0.5 * u[1]])
     F = (
-        (
-            (1.0 + 0.5 * ufl.inner(u, u)) * ufl.inner(udot, v)
-            + kappa * ufl.inner(ufl.grad(u), ufl.grad(v))
-            + (1.0 + t_c) * ufl.inner(coupling, v)
-        )
-        * ufl.dx(metadata={"quadrature_degree": 4})
-        + (2.0 * ufl.inner(u, v)) * ufl.ds(metadata={"quadrature_degree": 3})
+        (1.0 + 0.5 * ufl.inner(u, u)) * ufl.inner(udot, v)
+        + kappa * ufl.inner(ufl.grad(u), ufl.grad(v))
+        + (1.0 + t_c) * ufl.inner(coupling, v)
+    ) * ufl.dx(metadata={"quadrature_degree": 4}) + (2.0 * ufl.inner(u, v)) * ufl.ds(
+        metadata={"quadrature_degree": 3}
     )
 
     opts = CompileOptions()
@@ -183,7 +179,8 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal() -> None:
     ],
 )
 def test_ts_heat_equation_integrators_and_temporal_order(
-    cell_name: str, ts_type: str, bdf_order: int) -> None:
+    cell_name: str, ts_type: str, bdf_order: int
+) -> None:
     """2D heat equation with time_constant forcing across BDF2/CN/BEULER/ROSW/ARKIMEX."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
@@ -195,9 +192,9 @@ def test_ts_heat_equation_integrators_and_temporal_order(
 
     coords, cells = _rect_mesh(12, 12, cell_name)
     x_c, y_c = coords[:, 0], coords[:, 1]
-    bc_dofs = np.where(
-        (x_c < 1e-12) | (x_c > 1.0 - 1e-12) | (y_c < 1e-12) | (y_c > 1.0 - 1e-12)
-    )[0].astype(np.int32)
+    bc_dofs = np.where((x_c < 1e-12) | (x_c > 1.0 - 1e-12) | (y_c < 1e-12) | (y_c > 1.0 - 1e-12))[
+        0
+    ].astype(np.int32)
 
     dom = ufl.Mesh(basix.ufl.element("Lagrange", cell_name, 1, shape=(2,)))
     V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", cell_name, 1))

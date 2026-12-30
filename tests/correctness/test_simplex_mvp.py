@@ -189,7 +189,8 @@ def _assemble_scalar_reference(
     ],
 )
 @pytest.mark.parametrize("scalar_type", ["float64", "float32"])
-def test_variable_poisson_action_and_diagonal(cell_name: str,
+def test_variable_poisson_action_and_diagonal(
+    cell_name: str,
     degree: int,
     scalar_type: Literal["float32", "float64"],
 ) -> None:
