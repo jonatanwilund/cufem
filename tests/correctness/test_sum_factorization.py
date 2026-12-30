@@ -806,3 +806,81 @@ def test_3d_hex_high_order_block_diagonal_zero_spills_and_parity(
                 y_col = op_act.apply_numpy(mesh, x=e_vec, coeff_arrays=act_coeffs)
                 ref_blk[:, col] = y_col[node * block_size : (node + 1) * block_size]
             np.testing.assert_allclose(bd_all[node], ref_blk, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("degree", "block_size", "scalar_type", "form_kind"),
+    [
+        (2, 1, "float64", "mass"),
+        (2, 1, "float32", "mass"),
+        (3, 3, "float64", "mass"),
+        (2, 3, "float64", "grad"),
+        (3, 3, "float32", "grad"),
+        (2, 1, "float64", "mixed"),
+        (2, 3, "float32", "mixed"),
+    ],
+)
+def test_3d_hex_residual_and_pure_value_zero_spills_and_parity(
+    degree: int,
+    block_size: int,
+    scalar_type: str,
+    form_kind: str,
+) -> None:
+    """Verify 3D fused-z, pure-value, and mixed Stage 4 paths match 1TPC with 0 B spills."""
+    coords, cdm = _unit_cube_hexes(2, 2, 2, distort=True)
+    el = basix.ufl.element("Lagrange", "hexahedron", degree, shape=(block_size,))
+    be = basix.ufl.element("Lagrange", "hexahedron", degree).basix_element
+    dofmap, pts = _build_element_dofmap(coords, cdm, be, coord_degree=1)
+    n_nodes = pts.shape[0]
+    n_dofs = n_nodes * block_size
+    dtype = np.float64 if scalar_type == "float64" else np.float32
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,)))
+    V = ufl.FunctionSpace(dom, el)
+    w, v = ufl.Coefficient(V), ufl.TestFunction(V)
+    dx = ufl.dx(metadata={"quadrature_degree": 2 * degree})
+    if form_kind == "mass":
+        F = ufl.inner(w, v) * dx
+    elif form_kind == "grad":
+        F = ufl.inner(ufl.grad(w), ufl.grad(v)) * dx
+    else:
+        F = (ufl.inner(ufl.grad(w), ufl.grad(v)) + 0.7 * ufl.inner(w, v)) * dx
+
+    op_sf = compile_form(
+        F,
+        mode="residual",
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+        strategy=ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
+        warn_on_spills=True,
+    )
+    assert op_sf.compiled.stats.local_size_bytes == 0, op_sf.compiled.stats.summary()
+    if form_kind == "grad" and block_size > 1:
+        assert "tx_z_" in op_sf.source
+    if form_kind == "mass":
+        assert "s_2d_1[" in op_sf.source and "s_2d_2[" not in op_sf.source
+
+    op_ref = compile_form(
+        F,
+        mode="residual",
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+        strategy=ExecutionStrategy.ONE_THREAD_PER_CELL,
+        warn_on_spills=False,
+    )
+
+    rng = np.random.default_rng(700 + degree * 10 + block_size)
+    w_arr = rng.standard_normal(n_dofs).astype(dtype)
+    with MeshGPU(
+        coords,
+        cdm,
+        dofmap,
+        num_dofs=n_nodes,
+        block_size=block_size,
+        scalar_type=scalar_type,  # type: ignore[arg-type]
+    ) as mesh:
+        y_sf = op_sf.apply_numpy(mesh, coeff_arrays={0: w_arr})
+        y_ref = op_ref.apply_numpy(mesh, coeff_arrays={0: w_arr})
+
+    rtol = 1e-11 if scalar_type == "float64" else 1e-4
+    atol = 1e-11 if scalar_type == "float64" else 1e-4
+    np.testing.assert_allclose(y_sf, y_ref, rtol=rtol, atol=atol)

@@ -8,11 +8,11 @@ This document describes **`cufem`**'s automated verification suite, built-in com
 
 ## 1. Automated Test Suite (`tests/`)
 
-The test suite (**407 passed, 6 skipped** on GH200; **89 CPU-only unit tests** in CI) covers unit, GPU correctness, convergence, end-to-end PDE problem verification, and live serial & 2-rank MPI DOLFINx equivalence tests:
+The test suite (**416 passed, 6 skipped** on GH200) covers unit, GPU correctness, convergence, end-to-end PDE problem verification, and live serial & 2-rank MPI DOLFINx equivalence tests:
 
 ### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, GLL collocation detection, and 1D TP `PTransferMat` factorization/codegen (`test_p_transfer_tp_factorization_and_codegen`).
-- **[test_ir_and_register_model.py](../tests/unit/test_ir_and_register_model.py)**: Scalar DAG construction, `COND` folding, register-pressure scheduler & rematerialization, unified strategy selection across simplices & quads/hexes (`Q1` direct/sub-warp vs. `Q2+`/`H1+` sum-factorization), explicit `strategy_override` validation, and `use_active_cells` cell-subset codegen across tensor & simplex kernels.
+- **[test_ir_and_register_model.py](../tests/unit/test_ir_and_register_model.py)**: Scalar DAG construction, `COND` folding, register-pressure scheduler & rematerialization, unified strategy selection across simplices & quads/hexes (warp-lane efficiency, multi-batch sweep cliffs, `Q1` direct/sub-warp vs. `Q2+`/`H1+` sum-factorization), 3D block-planar compact `P × P × Q` slab accounting & staged `__shared__` 1D table parity (`slab_slice_3d`), explicit `strategy_override` validation, and `use_active_cells` cell-subset codegen across tensor & simplex kernels.
 - **[test_jit_smoke.py](../tests/unit/test_jit_smoke.py)**: NVRTC compilation, disk cubin caching (`CUFEM_CACHE_DIR`), in-process kernel cache & `clear_kernel_cache()`, PEP 561 `py.typed` marker, `analyze_form(..., complex_mode=True)` guard, and `cuFuncGetAttribute` introspection smoke tests.
 - **[test_qdata_split.py](../tests/unit/test_qdata_split.py)**: Exact Edmonds–Karp min-vertex-cut `qdata` splitting, `QDataLayout` selection, `scalar_bytes` propagation on `KernelIR`, and reciprocal-CSE safe-range folding.
 - **[test_telemetry_and_autotune.py](../tests/unit/test_telemetry_and_autotune.py)**: `benchmark_operator()` / `ProfileReport` JSON export, multi-strategy `autotune_form()` racing `ONE_THREAD_PER_CELL` vs. `WARP_PER_CELL` vs. `BLOCK_3D_SUMFACT` on distorted (non-affine) `Q1` quads and 3D hexes, spill rejection, and disk cache hits.

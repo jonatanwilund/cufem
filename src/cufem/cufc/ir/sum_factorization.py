@@ -65,6 +65,7 @@ class SumFactSmemLayout:
     total_smem_bytes: int
     min_cell_smem_bytes: int
     diag_region_scalars: int = 0
+    table_scalars: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +226,20 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     )
 
 
-def compute_3d_diag_smem_scalars(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int]:
+def slab_slice_3d(p1d: int, cpb: int, scalar_bytes: int) -> int:
+    """Per-cell 2D slice size for a 3D slab of 1D DOF count ``p1d``.
+
+    In FP64 (16 8B bank-pairs), multi-cell blocks with ``p1d % 4 == 0`` (e.g., ``P=4`` for Q3)
+    would align ``local_cell * p1d * p1d`` onto the same bank phase across cells; adding ``+p1d``
+    eliminates multi-cell ``LD_iy`` conflicts while staying smaller than ``M^2`` slices.
+    """
+    return p1d * p1d + (p1d if (scalar_bytes == 8 and p1d % 4 == 0 and cpb > 1) else 0)
+
+
+def compute_3d_diag_smem_scalars(
+    ir: KernelIR,
+    sf: SumFactPlan,
+) -> tuple[int, int, int]:
     """Return ``(s_y_scalars, s_out_q_scalars, diag_region_scalars)`` for 3D diagonal kernels."""
     n_active_out = len({t.component for t in ir.diagonal_terms})
     n_unique_roots = len(dict.fromkeys(ir.output_roots))
@@ -234,9 +248,8 @@ def compute_3d_diag_smem_scalars(ir: KernelIR, sf: SumFactPlan) -> tuple[int, in
     needs_u_tmp = any(
         (not ce.is_cell_constant) and (not ce.is_collocated_identity) for ce in sf.coeff_plans
     )
-    slab_scalars = sf.m1d * sf.m1d * sf.pad_m1d
     base = s_y_scalars + s_out_q_scalars
-    diag_region_scalars = max(base, slab_scalars) if needs_u_tmp else base
+    diag_region_scalars = max(base, sf.m1d**3) if needs_u_tmp else base
     return s_y_scalars, s_out_q_scalars, diag_region_scalars
 
 
@@ -268,6 +281,92 @@ def count_3d_sumfact_slabs(ir: KernelIR, sf: SumFactPlan) -> tuple[int, int, int
     return n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs
 
 
+def _3d_fixed_smem_scalars(
+    ir: KernelIR,
+    sf: SumFactPlan,
+    *,
+    coord_scalars: int,
+    n_out_slabs: int,
+    cpb: int,
+    scalar_bytes: int,
+) -> tuple[int, int, int]:
+    """Return ``(fixed_scalars, diag_region_scalars, n_extra_utmp_slabs)`` for 3D hex."""
+    q = sf.q1d
+    pt = sf.p1d_test
+    coeff_scalars = 0
+    max_utmp = 0
+    for ce in sf.coeff_plans:
+        if ce.is_cell_constant:
+            continue
+        p_c = ce.tp.num_dofs_1d[0]
+        p_slice = slab_slice_3d(p_c, cpb, scalar_bytes)
+        n_slabs = ce.num_components * (
+            2 if (not ce.is_collocated_identity and ce.needs_grad) else 1
+        )
+        coeff_scalars += n_slabs * p_slice * max(p_c, q)
+        if not ce.is_collocated_identity:
+            max_utmp = max(max_utmp, p_slice * p_c)
+
+    if sf.is_diagonal:
+        # Keep M^3 coeff slabs & existing cell_base/tid indexing to protect 255-reg block_diagonal.
+        n_coeff_slabs = sum(
+            ce.num_components * (2 if (not ce.is_collocated_identity and ce.needs_grad) else 1)
+            for ce in sf.coeff_plans
+            if not ce.is_cell_constant
+        )
+        diag_region = compute_3d_diag_smem_scalars(ir, sf)[2]
+        return coord_scalars + n_coeff_slabs * (sf.m1d**3) + diag_region, diag_region, 0
+
+    out_slab = slab_slice_3d(pt, cpb, scalar_bytes) * max(pt, q)
+    out_scalars = n_out_slabs * out_slab
+    if max_utmp > 0 and not (n_out_slabs > 0 and out_slab >= max_utmp):
+        return coord_scalars + coeff_scalars + out_scalars + max_utmp, 0, 1
+    return coord_scalars + coeff_scalars + out_scalars, 0, 0
+
+
+def shared_table_specs_3d(
+    ir: KernelIR, sf: SumFactPlan
+) -> list[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], bool]]:
+    """Deduplicated ``(B_1d, D_1d, needs_D)`` tables staged in block ``__shared__`` for 3D qz."""
+    if sf.dim != 3 or sf.is_diagonal:
+        return []
+    seen: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], bool]] = []
+
+    def _add(b1: npt.NDArray[np.float64], d1: npt.NDArray[np.float64], need_d: bool) -> None:
+        for idx, (pb, pd, pnd) in enumerate(seen):
+            if (
+                b1.shape == pb.shape
+                and np.allclose(b1, pb, atol=1e-14)
+                and np.allclose(d1, pd, atol=1e-14)
+            ):
+                if need_d and not pnd:
+                    seen[idx] = (pb, pd, True)
+                return
+        seen.append((b1, d1, need_d))
+
+    if sf.test_tp is not None:
+        _add(sf.test_tp.basis_1d[0], sf.test_tp.deriv_1d[0], sf.test_needs_grad)
+    for cp in sf.coeff_plans:
+        if cp.is_cell_constant:
+            continue
+        if cp.is_collocated_identity and not cp.needs_grad:
+            continue
+        _add(cp.tp.basis_1d[0], cp.tp.deriv_1d[0], cp.needs_grad)
+    geom = ir.geometry
+    needs_jac = geom.needs_jacobian or geom.needs_jacobian_inv or geom.needs_jacobian_det
+    if needs_jac or geom.needs_spatial_coord:
+        _add(sf.coord_tp.basis_1d[0], sf.coord_tp.deriv_1d[0], needs_jac)
+    return seen
+
+
+def count_3d_shared_table_scalars(ir: KernelIR, sf: SumFactPlan) -> int:
+    """Block-level ``__shared__`` scalar count for 3D qz-loop 1D basis/derivative tables."""
+    return sum(
+        int(b1.size + (d1.size if need_d else 0))
+        for b1, d1, need_d in shared_table_specs_3d(ir, sf)
+    )
+
+
 def compute_sumfact_smem(
     ir: KernelIR,
     sf: SumFactPlan,
@@ -285,27 +384,41 @@ def compute_sumfact_smem(
     bs_test = 1 if ir.test_table is None else ir.test_table.block_size
 
     coord_scalars = ((pc**sf.dim) * gdim) if needs_geometry(ir) else 0
-    slice_scalars = m1 * pad_m1
     if sf.dim == 2:
+        table_scalars = 0
+        slice_scalars = m1 * pad_m1
         slab_scalars = 0
         n_coeff_slabs = 0
         n_out_slabs = 0
         n_extra_utmp_slabs = 0
         diag_region_scalars = 0
         fixed_scalars = coord_scalars
+        base_fixed = fixed_scalars
         max_fwd_bs = max(
             (cp.num_components for cp in sf.coeff_plans if not cp.is_cell_constant),
             default=1,
         )
     else:
-        slab_scalars = m1 * m1 * pad_m1
-        n_coeff_slabs, n_out_slabs, n_extra_utmp_slabs = count_3d_sumfact_slabs(ir, sf)
-        diag_region_scalars = compute_3d_diag_smem_scalars(ir, sf)[2] if sf.is_diagonal else 0
-        fixed_scalars = (
-            coord_scalars
-            + (n_coeff_slabs + n_out_slabs + n_extra_utmp_slabs) * slab_scalars
-            + diag_region_scalars
+        # 3D kernels use compact P*P*Q block-planar slabs in natural thread order
+        # (ty * P + tx), M*M 2D scratch slices (ty * M + tx), and block-level
+        # __shared__ 1D tables to avoid thread-varying LDC serialization inside qz.
+        table_scalars = count_3d_shared_table_scalars(ir, sf)
+        slice_scalars = m1 * m1
+        slab_scalars = (
+            sf.m1d**3
+            if sf.is_diagonal
+            else slab_slice_3d(sf.p1d_test, 1, scalar_bytes) * max(sf.p1d_test, sf.q1d)
         )
+        n_coeff_slabs, n_out_slabs, _ = count_3d_sumfact_slabs(ir, sf)
+        base_fixed, diag_region_scalars, n_extra_utmp_slabs = _3d_fixed_smem_scalars(
+            ir,
+            sf,
+            coord_scalars=coord_scalars,
+            n_out_slabs=n_out_slabs,
+            cpb=1,
+            scalar_bytes=scalar_bytes,
+        )
+        fixed_scalars = base_fixed
         max_fwd_bs = max(
             (
                 cp.num_components
@@ -315,7 +428,9 @@ def compute_sumfact_smem(
             default=1,
         )
 
-    base_cell_scalars = max(1, fixed_scalars + 3 * slice_scalars)
+    table_bytes = table_scalars * scalar_bytes
+    cell_smem_target = max(1, max_smem_target - table_bytes)
+    base_cell_scalars = max(1, base_fixed + 3 * slice_scalars)
     base_cell_smem_bytes = base_cell_scalars * scalar_bytes
 
     tpc = m1 * m1
@@ -324,24 +439,49 @@ def compute_sumfact_smem(
     else:
         max_by_threads = max(1, 256 // max(1, tpc))
         max_by_smem = (
-            max(1, max_smem_target // max(1, base_cell_smem_bytes))
+            max(1, cell_smem_target // max(1, base_cell_smem_bytes))
             if base_cell_smem_bytes > 0
             else 32
         )
         target = max(1, min(32, 128 // max(1, tpc)))
         cells_per_block = max(1, min(target, max_by_threads, max_by_smem, 64))
 
+    if sf.dim == 3:
+        while True:
+            slab_scalars = (
+                sf.m1d**3
+                if sf.is_diagonal
+                else slab_slice_3d(sf.p1d_test, cells_per_block, scalar_bytes)
+                * max(sf.p1d_test, sf.q1d)
+            )
+            fixed_scalars, diag_region_scalars, n_extra_utmp_slabs = _3d_fixed_smem_scalars(
+                ir,
+                sf,
+                coord_scalars=coord_scalars,
+                n_out_slabs=n_out_slabs,
+                cpb=cells_per_block,
+                scalar_bytes=scalar_bytes,
+            )
+            if (
+                cells_per_block_override is not None
+                or cells_per_block <= 1
+                or cells_per_block * (fixed_scalars + 3 * slice_scalars) * scalar_bytes
+                <= cell_smem_target
+            ):
+                break
+            cells_per_block -= 1
+
     max_adj_bs = bs_test if (not is_no_test and not sf.is_diagonal) else 1
     max_bs = max(1, max_fwd_bs, max_adj_bs)
     if max_bs <= 1 or slice_scalars <= 0:
         batch_size = 1
     else:
-        budget_scalars = max_smem_target // max(1, cells_per_block * scalar_bytes)
+        budget_scalars = cell_smem_target // max(1, cells_per_block * scalar_bytes)
         avail_scalars = max(0, budget_scalars - fixed_scalars)
         batch_size = max(1, min(max_bs, avail_scalars // (3 * slice_scalars)))
 
     cell_scalars = max(1, fixed_scalars + 3 * batch_size * slice_scalars)
-    total_smem_scalars = cells_per_block * cell_scalars
+    total_smem_scalars = cells_per_block * cell_scalars + table_scalars
     return SumFactSmemLayout(
         coord_scalars=coord_scalars,
         slice_scalars=slice_scalars,
@@ -356,8 +496,9 @@ def compute_sumfact_smem(
         cell_scalars=cell_scalars,
         total_smem_scalars=total_smem_scalars,
         total_smem_bytes=total_smem_scalars * scalar_bytes,
-        min_cell_smem_bytes=base_cell_smem_bytes,
+        min_cell_smem_bytes=base_cell_smem_bytes + table_bytes,
         diag_region_scalars=diag_region_scalars,
+        table_scalars=table_scalars,
     )
 
 

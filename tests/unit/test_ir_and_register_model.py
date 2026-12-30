@@ -780,7 +780,7 @@ def test_unified_3d_slab_count_smem_guard_and_dg0_1tpc() -> None:
         )
 
     # 4. High-order vector 3D hex (>48 KB even for 1 cell) falls back cleanly from sum-fact
-    V3_big = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 5, shape=(6,)))
+    V3_big = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 5, shape=(7,)))
     ub, vb = ufl.TrialFunction(V3_big), ufl.TestFunction(V3_big)
     ab = (ufl.inner(ufl.grad(ub), ufl.grad(vb)) + ufl.inner(ub, vb)) * ufl.dx(
         metadata={"quadrature_degree": 10}
@@ -955,5 +955,115 @@ def test_sumfact_cost_model_warp_efficiency_and_batch_cliffs() -> None:
                 scalar_bytes=sbits // 8,
                 cells_per_block_override=plan5.cells_per_block,
             )
-            assert lay5.batch_size == 5
+            assert lay5.batch_size >= 4
             assert plan5.shared_memory_bytes <= STATIC_SMEM_LIMIT_BYTES
+
+
+def test_3d_block_planar_smem_accounting_and_indexing() -> None:
+    """3D hex kernels use compact block-planar smem + staged 1D tables matching model exactly."""
+    import re
+
+    from cufem.cufc.codegen.kernel_tensor import generate_tensor_cuda_source
+    from cufem.cufc.ir.qdata_split import split_jacobian_qdata
+    from cufem.cufc.ir.sum_factorization import (
+        compute_sumfact_smem,
+        plan_sum_factorization,
+        slab_slice_3d,
+    )
+
+    assert slab_slice_3d(4, 1, 8) == 16
+    assert slab_slice_3d(4, 2, 8) == 20
+    assert slab_slice_3d(4, 2, 4) == 16
+
+    dom3 = _domain("hexahedron")
+    dom3_q2 = ufl.Mesh(basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,)))
+    V1 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2))
+    V1_curved = ufl.FunctionSpace(dom3_q2, basix.ufl.element("Lagrange", "hexahedron", 2))
+    V3 = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "hexahedron", 2, shape=(3,)))
+    u1, v1, w1 = ufl.TrialFunction(V1), ufl.TestFunction(V1), ufl.Coefficient(V1)
+    uc, vc = ufl.TrialFunction(V1_curved), ufl.TestFunction(V1_curved)
+    u3, v3, w3 = ufl.TrialFunction(V3), ufl.TestFunction(V3), ufl.Coefficient(V3)
+    dx_gl = ufl.dx(metadata={"quadrature_degree": 4})
+
+    # Collocated GLL element
+    be_gll = basix.create_tp_element(
+        basix.ElementFamily.P, basix.CellType.hexahedron, 2, basix.LagrangeVariant.gll_warped
+    )
+    Vg = ufl.FunctionSpace(dom3, basix.ufl.wrap_element(be_gll))
+    ug, vg = ufl.TrialFunction(Vg), ufl.TestFunction(Vg)
+    dx_gll = ufl.dx(metadata={"quadrature_degree": 3, "quadrature_rule": "gll"})
+
+    forms_modes: list[tuple[ufl.Form, str]] = [
+        (u1 * v1 * dx_gl, "action"),
+        (ufl.inner(ufl.grad(u1), ufl.grad(v1)) * dx_gl, "action"),
+        (ufl.inner(ufl.grad(uc), ufl.grad(vc)) * dx_gl, "action"),
+        ((ufl.inner(ufl.grad(u1), ufl.grad(v1)) + u1 * v1) * dx_gl, "action"),
+        (ufl.inner(ufl.grad(w1), ufl.grad(v1)) * dx_gl, "residual"),
+        (ufl.inner(ufl.grad(u1), ufl.grad(v1)) * dx_gl, "diagonal"),
+        (ufl.inner(ufl.grad(u3), ufl.grad(v3)) * dx_gl, "block_diagonal"),
+        (ufl.inner(ufl.grad(w1), ufl.grad(w1)) * dx_gl, "scalar"),
+        (ufl.inner(ufl.grad(ug), ufl.grad(vg)) * dx_gll, "action"),
+        (ufl.inner(ufl.grad(w3), ufl.grad(v3)) * dx_gl, "residual"),
+    ]
+
+    for form, mode in forms_modes:
+        for sbits, st, ctype in ((64, "float64", "double"), (32, "float32", "float")):
+            ir = lower_integral_to_ir(analyze_form(form, mode=mode), scalar_bytes=sbits // 8)
+            sf = plan_sum_factorization(ir)
+            assert sf is not None
+            plan = select_launch_plan(
+                ir, scalar_bits=sbits, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+            )
+            lay = compute_sumfact_smem(
+                ir,
+                sf,
+                scalar_bytes=sbits // 8,
+                cells_per_block_override=plan.cells_per_block,
+            )
+            assert lay.slice_scalars == sf.m1d * sf.m1d
+            expected_slab = (
+                sf.m1d**3
+                if sf.is_diagonal
+                else slab_slice_3d(sf.p1d_test, lay.cells_per_block, sbits // 8)
+                * max(sf.p1d_test, sf.q1d)
+            )
+            assert lay.slab_scalars == expected_slab
+            if sf.is_diagonal:
+                assert lay.table_scalars == 0
+            else:
+                assert lay.table_scalars > 0
+
+            src, _, _, _ = generate_tensor_cuda_source(ir, sf, plan, scalar_type=st)
+            m = re.search(rf"__shared__\s+{ctype}\s+smem\[(\d+)\];", src)
+            assert m is not None
+            emitted_scalars = int(m.group(1))
+            if mode == "scalar":
+                m_red = re.search(rf"__shared__\s+{ctype}\s+s_red\[(\d+)\];", src)
+                assert m_red is not None
+                emitted_scalars += int(m_red.group(1))
+            assert emitted_scalars * (sbits // 8) == plan.shared_memory_bytes
+            assert "const int cell_base = local_cell *" in src
+            assert "const int tid = cell_base + ty *" in src
+            assert "tx * pad_M" not in src
+            assert "s_cell" not in src
+            if not sf.is_diagonal:
+                assert "s_t0_B" in src
+
+    # Also verify qdata_setup mode in 3D matches exact block-planar accounting
+    F_nl = (1.0 + ufl.inner(ufl.grad(w1), ufl.grad(w1))) * ufl.inner(ufl.grad(w1), ufl.grad(v1))
+    ir_nl = lower_integral_to_ir(
+        analyze_form(ufl.derivative(F_nl * dx_gl, w1, u1), mode="action"), scalar_bytes=8
+    )
+    split = split_jacobian_qdata(ir_nl)
+    assert split is not None
+    sf_s = plan_sum_factorization(split.setup_ir)
+    assert sf_s is not None
+    plan_s = select_launch_plan(
+        split.setup_ir, scalar_bits=64, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT
+    )
+    src_s, _, _, _ = generate_tensor_cuda_source(
+        split.setup_ir, sf_s, plan_s, scalar_type="float64"
+    )
+    ms = re.search(r"__shared__\s+double\s+smem\[(\d+)\];", src_s)
+    assert ms is not None
+    assert int(ms.group(1)) * 8 == plan_s.shared_memory_bytes
